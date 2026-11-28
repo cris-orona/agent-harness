@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """prod-op: production steps that a session runs only after the owner's Go in the approval app (Polar).
 
-  prod-op request script --name DIR --why "..."      # $PROD_OP_SCRIPT_ROOT/DIR/run.sh, modes: dry | apply
+  prod-op request script --name DIR --why "..." --explain-file FILE   # $PROD_OP_SCRIPT_ROOT/DIR/run.sh, modes: dry | apply
   prod-op run ID                                     # only after Go in Polar; runs once
   prod-op show ID | list
+
+Every `request` needs `--explain-file FILE`, a Markdown text for the owner with four headings (any `#` level):
+"What it does", "Who it affects / what it sends", "Real example", "How to undo" (the Spanish set when
+AGENT_BUS_LANG=es). At least 200 characters. The Go card shows this text, the dry run (first 20 lines), the file
+list and `prod-op show ID`: the owner must understand the step from the card alone. Say who gets a message, in
+which channel, with what text.
 
 `request` pins everything (a copy of the script folder and its file hashes) and sends one Polar decision card
 whose title ends with the hash of the pinned request. `run` checks that the owner chose Go on that card, that
@@ -87,10 +93,14 @@ LANG = 'es' if (os.environ.get('AGENT_BUS_LANG') or 'en').lower().startswith('es
 TEXTS = {
     'en': {'title': 'Production: ', 'exact': 'Exact change: ', 'go': 'Run in production', 'no': 'Do not run',
            'why_err': '--why: one plain line for the owner',
-           'script_detail': 'Script {name}, files: {names}. Read it first: prod-op show ID'},
+           'script_detail': 'Script {name}, files: {names}. Read it first: prod-op show ID',
+           'dry_head': 'Dry run (first 20 lines)', 'no_output': '(no output)', 'files_head': 'Files',
+           'read_first': 'Read first:'},
     'es': {'title': 'Producción: ', 'exact': 'Cambio exacto: ', 'go': 'Correr en producción', 'no': 'No correr',
            'why_err': '--why: one plain line in Spanish for the owner',
-           'script_detail': 'Script {name}, archivos: {names}. Ver antes: prod-op show ID'},
+           'script_detail': 'Script {name}, archivos: {names}. Ver antes: prod-op show ID',
+           'dry_head': 'Prueba en seco (primeras 20 líneas)', 'no_output': '(sin salida)', 'files_head': 'Archivos',
+           'read_first': 'Ver antes:'},
 }
 
 
@@ -255,7 +265,45 @@ def polar(args):
     return json.loads(out[i:j + 1])
 
 
+EXPLAIN_HEADINGS = {
+    'en': ('What it does', 'Who it affects / what it sends', 'Real example', 'How to undo'),
+    'es': ('Qué hace', 'A quién afecta / qué manda', 'Ejemplo real', 'Cómo se deshace'),
+}
+EXPLAIN_MIN = 200
+
+
+def read_explain(path):
+    """The owner's explanation of the step (the --explain-file text). Refuses a missing file, a missing heading, or
+    a text under EXPLAIN_MIN characters, with what to write."""
+    wanted = EXPLAIN_HEADINGS[LANG]
+    how = ('Write a Markdown file for the owner with these headings: '
+           + ', '.join(f'"{h}"' for h in wanted)
+           + f' (at least {EXPLAIN_MIN} characters). Say what the step does, who it affects or what it sends '
+             '(which channel, which text), one real example, and how to undo it. Pass it as --explain-file FILE.')
+    if not path:
+        raise Refuse('--explain-file is required. ' + how)
+    try:
+        text = Path(path).expanduser().read_text()
+    except OSError as e:
+        raise Refuse(f'--explain-file {path}: {e.strerror or e}. ' + how)
+    heads = {re.sub(r'[\s*_:]+$', '', re.sub(r'^[\s#*_]+', '', l)).lower()
+             for l in text.splitlines() if l.lstrip().startswith(('#', '**'))}
+    missing = [h for h in wanted if h.lower() not in heads]
+    if missing:
+        raise Refuse('--explain-file lacks the heading ' + ', '.join(f'"{h}"' for h in missing) + '. ' + how)
+    if len(text.strip()) < EXPLAIN_MIN:
+        raise Refuse(f'--explain-file has {len(text.strip())} characters; at least {EXPLAIN_MIN}. ' + how)
+    return redact(text.strip())
+
+
+def card_text(explain, dry, files, op_id):
+    lines = redact(dry).rstrip('\n').splitlines()[:20]
+    return (explain + '\n\n## ' + txt('dry_head') + '\n```\n' + ('\n'.join(lines) or txt('no_output'))
+            + '\n```\n\n## ' + txt('files_head') + f'\n{files}\n\n' + txt('read_first') + f' prod-op show {op_id}\n')
+
+
 def cmd_request(a):
+    explain = read_explain(getattr(a, 'explain_file', None))
     why = ' '.join((a.why or '').split())
     if not why:
         raise Refuse(txt('why_err'))
@@ -274,7 +322,9 @@ def cmd_request(a):
         if room < 40:
             line2, room = line2[:200] + '…', 79
         context = (why if len(why) <= room else why[:room - 1] + '…') + '\n' + line2
-        card = polar(['ask', 'decision', '--title', title, '--context', context, '--force-context',
+        files = ', '.join(sorted(spec['files'])) if spec.get('files') else detail
+        (d / 'card.md').write_text(card_text(explain, dry, files, op_id))
+        card = polar(['ask', 'decision', '--text-file', str(d / 'card.md'), '--title', title, '--context', context, '--force-context',
                       '--expires-hours', str(GO_HOURS),
                       '--requester', f'prod-op {op_id} {a.requester or own_requester()}'.strip(),
                       '--requester-label', a.requester_label or f'prod-op {a.kind}',
@@ -372,6 +422,7 @@ def main(argv=None):
     for kind in sorted(BUILD):
         k = rk.add_parser(kind)
         k.add_argument('--why', required=True)
+        k.add_argument('--explain-file')
         k.add_argument('--requester')
         k.add_argument('--requester-label')
         ARGS[kind](k)

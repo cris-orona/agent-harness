@@ -80,7 +80,7 @@ def register(op):
 paths) in your own config file, not in this repo.
 
 ```
-prod-op request script --name backfill-orders --why "fill 120 missing rows"   # needs $PROD_OP_SCRIPT_ROOT/backfill-orders/run.sh dry|apply
+prod-op request script --name backfill-orders --why "fill 120 missing rows" --explain-file why.md   # needs $PROD_OP_SCRIPT_ROOT/backfill-orders/run.sh dry|apply
 prod-op run <id>          # only after Go; refuses a second run
 prod-op show <id> | list
 ```

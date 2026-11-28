@@ -59,8 +59,8 @@ Read the `## Rollout` section of each PR body too.
 
 ## Limits
 - No production config, flag write, backfill or data change outside `prod-op`. Those steps belong to the feature
-  session. If no session owns a `ready` row any more, you may run it through `prod-op request` and, after the
-  owner's Go, `prod-op run <id>`. Never call a database CLI or an admin function for a production write yourself.
+  session. If no session owns a `ready` row any more, you may run it through `prod-op request --explain-file <md>` (four
+  headings, see `prod-op --help`) and, after the owner's Go, `prod-op run <id>`. Never call a database CLI or an admin function for a production write yourself.
 - Keep read access narrow: read with `gh`, your host's CLI and read-only API wrappers. Never print a token or a
   database password.
 - A check that needs a browser or the laptop: ask a laptop session through the approval app's handoff and wait for
