@@ -1796,15 +1796,20 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
 def server_start_dir(cwd):
     """The folder (shell-quoted) where a server tmux starts Claude. Never the home folder: there Claude asks the
     trust question every time, and the owner said no card for it (owner, 2026-11-25). A missing folder under ~/work
-    (a removed worktree) is made again, so `--resume` finds its transcript; it is then pre-trusted. Any other missing
-    or outside folder falls back to ~/work. Returns (quoted dir, remade)."""
+    (a removed worktree) is made again, so `--resume` finds its transcript; it is then pre-trusted. A folder outside
+    ~/work that exists (for example ~/tools) is kept as is: the session needs its own folder and CLAUDE.md.
+    A missing outside folder falls back to ~/work. Returns (quoted dir, remade)."""
     import shlex
     home = os.path.expanduser("~")
     real = os.path.realpath(cwd) if cwd and cwd.startswith("/") else ""
     work = os.path.join(home, "work")
-    if not real or real == home or not (real == work or real.startswith(work + os.sep)):
+    if not real or real == home:
         return '"$HOME/work"', False
     q = shlex.quote(real)
+    if not (real == work or real.startswith(work + os.sep)):
+        rc, out = ssh(f"[ -d {q} ] && echo here")
+        here = rc == 0 and isinstance(out, str) and out.strip().endswith("here")
+        return (q if here else '"$HOME/work"'), False
     rc, out = ssh(f'if [ -d {q} ]; then echo here; else mkdir -p {q} && echo made; fi; '
                   f'"$HOME/.local/bin/agent-bus" trust {q} >/dev/null 2>&1; true')
     out = (out or "").strip() if isinstance(out, str) else ""
@@ -1817,8 +1822,11 @@ def handoff_spawn_remote(c, old, new, s, text, ready_timeout=60, poll=2, model_t
     """`model`: the model to pass (None: the rule on `model_text`)."""
     import shlex
     name = "task-w" + new[:8]
-    cdir, _ = server_start_dir(s["cwd"])
+    cdir, remade = server_start_dir(s["cwd"])
     mflag = flag_of(model) if model is not None else model_flag(model_text or text)
+    if remade:  # as in wake_remote: the new session must know its folder is empty
+        text = (f"Nota del bus: tu carpeta {s['cwd']} ya no existía (worktree borrado); la hice de nuevo vacía. "
+                "Haz el worktree otra vez antes de editar.\n\n") + text
     inner = ('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin" POLAR_SESSION_ID=%s '
              '"$HOME/.local/bin/claude" --session-id %s %s%s') % (new, new, mflag, shlex.quote(text))
     rc, _ = ssh(f"{SERVER_TMUX} new-session -d -s {name} -c {cdir} {shlex.quote(inner)}")

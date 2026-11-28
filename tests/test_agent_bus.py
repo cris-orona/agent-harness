@@ -4224,9 +4224,10 @@ class TrustFolderTest(unittest.TestCase):
 
 
 class ServerStartDirTest(unittest.TestCase):
-    """The folder of a the server tmux start (owner, 2026-11-25): never the home folder, where Claude asks the trust
+    """The folder of a server tmux start (owner, 2026-11-25): never the home folder, where Claude asks the trust
     question every time. A missing folder under ~/work (a removed worktree) is made again and trusted, so `--resume`
-    finds its transcript. Any other folder starts in ~/work."""
+    finds its transcript. A folder outside ~/work that exists (for example ~/tools) is kept as is, not made
+    and not trusted. A missing outside folder, the home folder, an empty or a relative cwd start in ~/work."""
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = os.path.realpath(self.tmp.name)  # macOS: /var is a link; ~ on the two hosts has no link
@@ -4277,27 +4278,59 @@ class ServerStartDirTest(unittest.TestCase):
         self.assertTrue(self.trusted(repo))
         self.assertEqual(bus.server_start_dir(self.work), (shlex.quote(self.work), False))
 
-    def test_home_and_other_folders_start_in_work(self):
-        outside = os.path.join(self.home, 'other-dir')
-        os.makedirs(outside)
-        for cwd in (self.home, self.home + '/', outside, os.path.join(self.home, 'gone'),
-                    os.path.join(self.home, 'work-evil', 'x'), '/tmp', '/', '', None, 'work/x'):
+    def test_home_empty_and_relative_start_in_work(self):
+        for cwd in (self.home, self.home + '/', '', None, 'work/x', 'other-dir'):
             self.assertEqual(bus.server_start_dir(cwd), ('"$HOME/work"', False), cwd)
-        self.assertEqual(self.cmds, [])  # nothing made, nothing trusted
-        self.assertFalse(os.path.exists(os.path.join(self.home, 'gone')))
+        self.assertEqual(self.cmds, [])  # no ssh: nothing checked, made or trusted
         self.assertFalse(os.path.exists(self.cfg))
 
-    def test_a_link_out_of_work_starts_in_work(self):
+    def test_an_existing_outside_folder_is_kept_as_is(self):
+        """The session needs its own folder and CLAUDE.md. Only a `[ -d ]` check: nothing made, nothing trusted."""
+        kept = [os.path.join(self.home, 'other-dir'), os.path.join(self.home, 'tools'),
+                os.path.join(self.home, '.local', 'share', 'agent-tasks', 'task-a'),
+                os.path.join(self.home, 'work-evil', 'x')]  # a name that only starts with "work" is outside
+        for d in kept:
+            os.makedirs(d)
+            self.assertEqual(bus.server_start_dir(d), (shlex.quote(d), False), d)
+            self.assertEqual(bus.server_start_dir(d + '/'), (shlex.quote(d), False), d)
+        self.assertEqual(len(self.cmds), 2 * len(kept), self.cmds)
+        self.assertTrue(all(c.startswith('[ -d ') for c in self.cmds), self.cmds)
+        self.assertFalse(any('mkdir' in c or ' trust ' in c for c in self.cmds), self.cmds)
+        self.assertFalse(os.path.exists(self.cfg))
+
+    def test_a_missing_outside_folder_starts_in_work(self):
+        gone = [os.path.join(self.home, 'gone'), os.path.join(self.home, 'work-evil', 'x'),
+                os.path.join(self.home, '.local', 'share', 'agent-tasks', 'old-task')]
+        for d in gone:
+            self.assertEqual(bus.server_start_dir(d), ('"$HOME/work"', False), d)
+            self.assertFalse(os.path.exists(d), d)  # not made again: only a ~/work folder is
+        self.assertEqual(len(self.cmds), len(gone), self.cmds)
+        self.assertFalse(any('mkdir' in c or ' trust ' in c for c in self.cmds), self.cmds)
+        self.assertFalse(os.path.exists(self.cfg))
+
+    def test_a_link_out_of_work_starts_in_its_real_folder(self):
+        """A link under ~/work to an outside folder is an outside folder: its real folder when it exists, not
+        trusted; ~/work when the target is gone."""
         out = os.path.join(self.home, 'secret')
         os.makedirs(out)
-        os.symlink(out, os.path.join(self.work, 'link'))
-        self.assertEqual(bus.server_start_dir(os.path.join(self.work, 'link')), ('"$HOME/work"', False))
-        self.assertEqual(self.cmds, [])
+        link = os.path.join(self.work, 'link')
+        os.symlink(out, link)
+        self.assertEqual(bus.server_start_dir(link), (shlex.quote(out), False))
+        os.rmdir(out)
+        self.assertEqual(bus.server_start_dir(link), ('"$HOME/work"', False))
+        self.assertFalse(os.path.exists(out))
+        os.symlink(self.home, os.path.join(self.work, 'home-link'))  # a link to home is the home folder
+        self.assertEqual(bus.server_start_dir(os.path.join(self.work, 'home-link')), ('"$HOME/work"', False))
+        self.assertFalse(any('mkdir' in c or ' trust ' in c for c in self.cmds), self.cmds)
+        self.assertFalse(os.path.exists(self.cfg))
 
     def test_a_failed_or_empty_answer_starts_in_work(self):
-        for res in ((255, ''), (0, ''), (0, None)):
+        outside = os.path.join(self.home, 'other-dir')
+        os.makedirs(outside)
+        for res in ((255, ''), (0, ''), (0, None), (1, 'here'), (255, 'here')):
             bus.ssh = lambda cmd, timeout=40, res=res: res
             self.assertEqual(bus.server_start_dir(os.path.join(self.work, 'x')), ('"$HOME/work"', False), res)
+            self.assertEqual(bus.server_start_dir(outside), ('"$HOME/work"', False), res)
 
     def test_handoff_spawn_from_home_starts_in_work(self):
         bus.ssh = self.no_tmux
@@ -4313,6 +4346,34 @@ class ServerStartDirTest(unittest.TestCase):
         self.assertFalse(ok, msg)
         self.assertTrue(os.path.isdir(gone) and self.trusted(gone))
         self.assertIn(f'-c {shlex.quote(gone)} ', self.cmds[-1])
+
+    def test_handoff_spawn_into_a_remade_folder_puts_the_bus_note_first(self):
+        """As in wake_remote: the new session must know its folder is empty, before the handoff text."""
+        gone = os.path.join(self.work, 'repo-b-wt', 'feat-y')
+        bus.ssh = self.no_tmux
+        bus.handoff_spawn_remote(None, A, 'c' * 36, {'cwd': gone}, 'go on', model='opus')
+        new = self.cmds[-1]
+        note = f'Nota del bus: tu carpeta {gone} ya no existía (worktree borrado); la hice de nuevo vacía. '
+        self.assertIn(note, new)
+        self.assertIn('Haz el worktree otra vez antes de editar.', new)
+        self.assertLess(new.index(note), new.index('go on'))
+        self.assertIn('--session-id cccccccc', new)  # the note is in the text, not in the flags
+        self.assertIn('--model opus ', new)
+
+    def test_handoff_spawn_into_an_existing_folder_has_no_note(self):
+        repo = os.path.join(self.work, 'repo-a')
+        outside = os.path.join(self.home, 'other-dir')
+        os.makedirs(repo)
+        os.makedirs(outside)
+        bus.ssh = self.no_tmux
+        for cwd, start in ((repo, shlex.quote(repo)), (outside, shlex.quote(outside)),
+                           (os.path.join(self.home, 'gone'), '"$HOME/work"')):
+            self.cmds.clear()
+            bus.handoff_spawn_remote(None, A, 'c' * 36, {'cwd': cwd}, 'go on', model='opus')
+            new = self.cmds[-1]
+            self.assertIn(f'new-session -d -s task-wcccccccc -c {start} ', new)
+            self.assertNotIn('Nota del bus', new)
+        self.assertFalse(self.trusted(outside))
 
 
 class InitiativeTest(BusBase):
