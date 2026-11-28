@@ -11,9 +11,13 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus owners thread mail:<gmail thread id> [--all]   (a mail thread; --all: also old and closed owners)
   agent-bus owners dm D0000000001          (sessions that asked in this 1:1 DM in the last 7 days, newest first)
   agent-bus who [SESSION]
-  agent-bus notmine pr app-db#2601
+  agent-bus notmine pr app-db#2601 [--thread C:T]   (also blocks this session for that Slack thread: `route` skips it)
+  agent-bus route --channel C --ts T [--thread TT] [--sender U] [--name "Ana"] [--text-file -]
+      (JSON {decision exact|sticky|profile|tie|none, owner, candidates[]}: thread claim, then the session that got
+      the previous message of this sender in this chat in the last 24 h, then initiative/area/last card/waits words)
+  agent-bus settle <kind> <key> [--session ID]   (name one primary owner of a key; JSON {owner, others}; exit 3: none)
   agent-bus sessions [--json [--days 3]]   (--json: one line per session seen in the last days, with host, pane,
-      tmux, cwd, state live|parked|closed)
+      tmux, cwd, state live|parked|closed, and initiative, area, last_card, waits for the router)
   agent-bus dead-sweep [--dry-run]   (close live rows whose handoff successor runs, tmux (server) or Herdr pane
       (laptop) is gone; prints one JSON line per row; --dry-run closes nothing; pull runs it too)
   agent-bus unpark-sweep [--dry-run]   (unpark closed rows with no open wait, quiet 10 min; prints one id a line;
@@ -60,6 +64,7 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   --host server marks a session that runs on server (tmux). the task runner replays the server shim calls with it.
   agent-bus deliver <session id | router> --text-file - [--wait polar:<id>] [--ref KEY] [--from NAME] [--place P]
                     [--if-live] [--channel NAME] [--kind slack|polar|router|task|other]
+                    [--sender <Slack user id> --thread <ts>]   (with --ref slack:C:ts: remember the sender for `route`)
       hand a session one message: typed into its tmux (server) or Herdr pane (laptop), queued for the laptop,
       or (parked / closed) its wait met and the session resumed; nowhere to type -> the router inbox.
       --ref: a second deliver with the same session and KEY does nothing. --place: the requester's pane or tmux,
@@ -232,6 +237,12 @@ CREATE TABLE IF NOT EXISTS followups(id INTEGER PRIMARY KEY AUTOINCREMENT, sessi
   label TEXT, phrase TEXT, text TEXT, card TEXT, title TEXT, by TEXT, created_at TEXT, met_at TEXT,
   delivered_at TEXT, delivered_to TEXT, delivery_id INTEGER, cancelled_at TEXT, cancelled_by TEXT);
 CREATE INDEX IF NOT EXISTS followups_open ON followups(delivered_at, cancelled_at);
+CREATE TABLE IF NOT EXISTS session_cards(session_id TEXT PRIMARY KEY, card TEXT, title TEXT, at TEXT);
+CREATE TABLE IF NOT EXISTS route_memory(id INTEGER PRIMARY KEY AUTOINCREMENT, ref TEXT UNIQUE, channel TEXT, sender TEXT,
+  thread TEXT, session_id TEXT, at TEXT);
+CREATE INDEX IF NOT EXISTS route_memory_who ON route_memory(channel, sender, at);
+CREATE TABLE IF NOT EXISTS route_blocks(channel TEXT, thread TEXT, session_id TEXT, at TEXT,
+  PRIMARY KEY(channel, thread, session_id));
 """
 INIT_STATES = ("active", "waiting", "paused", "done")
 NOTE_FRESH_H = 12  # park wants an initiative note from the session that is at most this old
@@ -1024,6 +1035,177 @@ def dm_owners(c, channel):
     return out
 
 
+def remember_card(c, sid, row):
+    """Keep the title of the newest Polar card a session sent: the router matches a message against it."""
+    title, at = (row.get("title") or "").strip(), row.get("created_at") or now()
+    if not title:
+        return
+    old = c.execute("SELECT at FROM session_cards WHERE session_id=?", (sid,)).fetchone()
+    if old and (old["at"] or "") > at:
+        return
+    with c:
+        c.execute("INSERT OR REPLACE INTO session_cards(session_id, card, title, at) VALUES(?,?,?,?)",
+                  (sid, str(row.get("id") or ""), title[:200], at))
+
+
+# ---- routing: what each session exposes, same-person memory, «no es mío» ------------------------------------------
+# 2026-11-27: 5 misrouted messages, 8 «no es mío», 52 guesses (about 6 wrong) since 11-25. The router guessed from the
+# title and the folder. Now `sessions --json` carries the initiative, the area, the last Polar card and the open waits
+# of each session, and `agent-bus route` ranks the candidates: thread owner, then the session that got the previous
+# message of this person in this chat (24 h), then the profile match. A «no es mío» blocks that session for the thread.
+ROUTE_STICKY_DAYS = 1
+ROUTE_BLOCK_DAYS = 3
+ROUTE_STOP = set("para como pero esto esta este estas estos esos esas porque cuando donde sobre entre desde hasta "
+                 "tiene tienen hacer favor gracias hola buen buenos dias tardes noche ahora algo todo todos nada "
+                 "with from that this have what when where there about please thanks hello the and for".split())
+NOT_ROUTABLE = ("slack-router", "release-desk", "router-tick")
+
+
+def words(text):
+    """Lower-case words of 4+ characters without accents; ids such as #2559 or pr0290179 stay whole."""
+    import unicodedata
+    t = unicodedata.normalize("NFKD", str(text or "").lower())
+    t = "".join(ch for ch in t if not unicodedata.combining(ch))
+    return {w.strip(".-_") for w in re.findall(r"[#a-z0-9][a-z0-9_.#-]{3,}", t)} - ROUTE_STOP
+
+
+def session_profile(c, s):
+    """What a session exposes to the router: its initiative(s), area, last Polar card title and open waits."""
+    sid = s["session_id"]
+    ini = [dict(r) for r in c.execute(
+        """SELECT i.slug, i.title FROM claims cl JOIN initiatives i ON i.slug=cl.key
+           WHERE cl.kind='initiative' AND cl.session_id=? AND cl.released_at IS NULL AND i.state!='done'
+           ORDER BY cl.at DESC""", (sid,))]
+    card = c.execute("SELECT title, at FROM session_cards WHERE session_id=?", (sid,)).fetchone()
+    waits = [{"kind": w["kind"], "key": w["key"], "about": w["about"] or ""} for w in c.execute(
+        "SELECT kind, key, about FROM waits WHERE session_id=? AND met_at IS NULL AND cancelled_at IS NULL "
+        "ORDER BY id DESC LIMIT 6", (sid,))]
+    cwd = (s["cwd"] or "").rstrip("/")
+    return {"initiative": ini,
+            "area": {"repo": s["repo"] or "", "branch": s["branch"] or "", "dir": os.path.basename(cwd)},
+            "last_card": card["title"] if card else "", "waits": waits}
+
+
+def profile_words(p, title=""):
+    """(weight, words) pairs of one profile. A wait is the strongest sign: the session asked for this answer."""
+    parts = [(3, " ".join(f"{w['key']} {w['about']}" for w in p["waits"])),
+             (2, " ".join(f"{i['slug']} {i['title']}" for i in p["initiative"])),
+             (2, p["last_card"]), (1, f"{p['area']['repo']} {p['area']['branch']} {p['area']['dir']} {title}")]
+    return [(w, words(t)) for w, t in parts]
+
+
+def route_blocked(c, sid, channel, thread):
+    return bool(thread) and c.execute("SELECT 1 FROM route_blocks WHERE channel=? AND thread=? AND session_id=? AND at>=?",
+                                      (channel, thread, sid, ago(ROUTE_BLOCK_DAYS))).fetchone() is not None
+
+
+def route_block(c, sid, channel, thread):
+    if channel and thread:
+        c.execute("INSERT OR REPLACE INTO route_blocks VALUES(?,?,?,?)", (channel, thread, sid, now()))
+
+
+def route_remember(c, sid, ref, sender, thread):
+    """A Slack message went to `sid`: the next message of the same sender in the same chat goes there too."""
+    m = re.fullmatch(r"slack:([A-Z0-9]+):([\d.]+)", ref or "")
+    if not (m and sender and sid):
+        return
+    with c:
+        c.execute("INSERT OR IGNORE INTO route_memory(ref, channel, sender, thread, session_id, at) VALUES(?,?,?,?,?,?)",
+                  (ref, m.group(1), sender, thread or m.group(2), sid, now()))
+
+
+def route_forget_for(c, sid, key_kind, key, thread=None):
+    """`notmine`: block `sid` for the Slack thread behind the key (--thread C:T, a thread key, or the newest message
+    this session got in the last 6 h)."""
+    ch = th = None
+    if thread and ":" in thread:
+        ch, th = thread.split(":", 1)
+    elif key_kind == "thread" and ":" in key:
+        ch, th = key.split(":", 1)
+    else:
+        r = c.execute("SELECT channel, thread FROM route_memory WHERE session_id=? AND at>=? ORDER BY id DESC LIMIT 1",
+                      (sid, ago(0.25))).fetchone()
+        if r:
+            ch, th = r["channel"], r["thread"]
+    route_block(c, sid, ch, th)
+    return ch, th
+
+
+def route(c, channel, ts, thread=None, sender=None, text="", name=""):
+    """Rank the sessions for one Slack message. {decision, owner, candidates[]}. decision: exact (a claim on the
+    thread), sticky (the same sender in the same chat within 24 h), profile (words match), none. Every candidate has
+    session_id, state live|parked|closed, why, score. A closed one is resumed by `deliver` (never use --if-live)."""
+    root = thread or ts
+    seen, cands = set(), []
+    since = ago(LIVE_DAYS)
+
+    def add(sid, why, score, kind):
+        sid = successor(c, sid)
+        if sid in seen:
+            return
+        s = c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        if not s or any(n in f"{s['title'] or ''} {s['cwd'] or ''}" for n in NOT_ROUTABLE):
+            return
+        if route_blocked(c, sid, channel, root):
+            return
+        seen.add(sid)
+        state = "parked" if s["parked_at"] else "closed" if s["ended_at"] else "live"
+        cands.append({"session_id": sid, "state": state, "host": s["host"] or "local", "title": s["title"] or "",
+                      "why": why, "score": score, "kind": kind, "last_seen": s["last_seen"]})
+
+    if thread:
+        for o in owners(c, "thread", f"{channel}:{thread}"):
+            add(o["session_id"], "claim on this thread", 100, "exact")
+    if sender:
+        for r in c.execute("SELECT session_id, thread, at FROM route_memory WHERE channel=? AND sender=? AND at>=? "
+                           "ORDER BY id DESC", (channel, sender, ago(ROUTE_STICKY_DAYS))):
+            if route_blocked(c, r["session_id"], channel, r["thread"]):
+                continue  # it said «no es mío» for the thread of that earlier message
+            add(r["session_id"], f"got the previous message of this person in this chat at {r['at']}", 50, "sticky")
+    if text or name:
+        mw = words(f"{text} {name}")
+        scored = []
+        for s in c.execute("SELECT * FROM sessions WHERE last_seen>=? ORDER BY last_seen DESC", (since,)):
+            p = session_profile(c, s)
+            hits, score = [], 0
+            for weight, pw in profile_words(p, s["title"] or ""):
+                common = mw & pw
+                if common:
+                    score += weight * min(len(common), 3)
+                    hits += sorted(common)[:3]
+            if score >= 2:
+                scored.append((score, s["session_id"], ", ".join(dict.fromkeys(hits))))
+        for score, sid, hit in sorted(scored, reverse=True)[:5]:
+            add(sid, "profile words: " + hit, score, "profile")
+    first = cands[0]["kind"] if cands else "none"
+    if first == "profile" and len(cands) > 1 and cands[0]["score"] - cands[1]["score"] < 3:
+        first = "tie"  # two sessions match: settle one owner (agent-bus settle) before you deliver
+    return {"decision": first, "owner": cands[0]["session_id"] if cands and first != "tie" else None,
+            "candidates": cands}
+
+
+def settle(c, kind, key, sid=None):
+    """Name ONE primary owner of a key: `sid`, else the primary now, else the first live one. The others stay `also`
+    (information only: the router sends the message to the owner alone). Returns {owner, others}."""
+    rows = owners(c, kind, key)
+    if not rows:
+        return {"owner": None, "others": []}
+    ids = [r["session_id"] for r in rows]
+    if sid:
+        sid = successor(c, sid)
+        if sid not in ids:
+            return {"owner": None, "others": ids, "error": f"{sid[:8]} holds no claim on {kind}:{key}"}
+        owner = sid
+    else:
+        live = [r["session_id"] for r in rows if not r["ended_at"]]
+        prim = [r["session_id"] for r in rows if r["role"] == "primary"]
+        owner = (prim[:1] or live[:1] or ids[:1])[0]
+    with c:
+        claim(c, kind, key, owner, "primary")
+        event(c, owner, "settle", {"kind": kind, "key": key, "others": [i for i in ids if i != owner]})
+    return {"owner": owner, "others": [i for i in ids if i != owner]}
+
+
 # ---- hook -------------------------------------------------------------------
 PR_URL = re.compile(r"github\.com/" + re.escape(GH_ORG) + r"/([\w.-]+)/pull/(\d+)")
 PR_CMD = re.compile(r"gh\s+pr\s+(?:checks|view|merge|ready)\s+(\d+)")
@@ -1298,6 +1480,7 @@ def sync_polar(c, text=None):
         req = (row.get("requester") or "").split()
         if not req or not re.fullmatch(r"[0-9a-f-]{36}", req[0]):
             continue
+        remember_card(c, req[0], row)
         ch, ts = polar_thread(row)
         if not ch:
             continue
@@ -6207,7 +6390,8 @@ def positional(args):
             skip = False
         elif a in ("--role", "--session", "--wait", "--about", "--note-file", "--max", "--host", "--pane", "--cwd", "--title",
                    "--tmux", "--new-session", "--text-file", "--text", "--ref", "--from", "--budget", "--summary", "--place",
-                   "--days", "--pmo", "--state", "--next", "--waits", "--source", "--channel", "--kind", "--who", "--outcome"):
+                   "--days", "--pmo", "--state", "--next", "--waits", "--source", "--channel", "--kind", "--who", "--outcome",
+                   "--sender", "--thread", "--ts", "--name"):
             skip = True
         elif not a.startswith("--"):
             out.append(a)
@@ -6282,9 +6466,25 @@ def cli(argv):
         with c:
             release(c, pos[0], pos[1], sid)
             event(c, sid, "notmine", {"kind": pos[0], "key": pos[1]})
+            route_forget_for(c, sid, pos[0], pos[1], flag(args, "--thread"))
             router_log_add(c, flag(args, "--channel") or (pos[1].split(":")[0] if pos[0] == "thread" else ""),
                            flag(args, "--who") or "", "no es mío", f"{pos[0]} {pos[1]}")
         print("ok")
+    elif cmd == "route":
+        if not flag(args, "--channel") or not flag(args, "--ts"):
+            sys.exit("agent-bus: route needs --channel <id> --ts <ts> [--thread <ts>] [--sender <user id>] "
+                     "[--name <person>] [--text-file <file|->]")
+        tf = flag(args, "--text-file")
+        text = (sys.stdin.read() if tf == "-" else open(os.path.expanduser(tf)).read()) if tf else (flag(args, "--text") or "")
+        print(json.dumps(route(c, flag(args, "--channel"), flag(args, "--ts"), flag(args, "--thread"),
+                               flag(args, "--sender"), text, flag(args, "--name") or ""), ensure_ascii=False))
+    elif cmd == "settle":
+        if len(pos) < 2:
+            sys.exit("agent-bus: settle needs <kind> <key> [--session ID]")
+        msid = flag(args, "--session")
+        r = settle(c, pos[0], pos[1], resolve_session(c, msid) if msid else None)
+        print(json.dumps(r))
+        sys.exit(0 if r["owner"] else 3)
     elif cmd == "initiative":
         sub, slug = (pos + ["", ""])[:2]
         if sub == "show":
@@ -6346,7 +6546,8 @@ def cli(argv):
                 d = dict(r)
                 d["host"] = d["host"] or "local"
                 d["state"] = "parked" if d["parked_at"] else "closed" if d["ended_at"] else "live"
-                print(json.dumps(d))
+                d.update(session_profile(c, r))  # initiative, area, last_card, waits: the router matches on them
+                print(json.dumps(d, ensure_ascii=False))
         else:
             rows = [dict(r) for r in c.execute("SELECT * FROM sessions ORDER BY last_seen DESC")]
             print(table(rows, ["session_id", "host", "pane", "repo", "branch", "title", "last_seen", "ended_at"]))
@@ -6465,8 +6666,12 @@ def cli(argv):
         if not text.strip():
             sys.exit("agent-bus: deliver needs a message")
         target = "" if pos[0] == "router" else resolve_session(c, pos[0])
-        print(deliver(c, target, text, flag(args, "--ref"), flag(args, "--wait"), flag(args, "--from"),
-                      flag(args, "--place"), "--if-live" in args, flag(args, "--channel"), flag(args, "--kind")))
+        out = deliver(c, target, text, flag(args, "--ref"), flag(args, "--wait"), flag(args, "--from"),
+                      flag(args, "--place"), "--if-live" in args, flag(args, "--channel"), flag(args, "--kind"))
+        print(out)
+        if not str(out).startswith(("not delivered", "router inbox")):  # --sender/--thread: the same-person memory
+            route_remember(c, successor(c, target) if target else "", flag(args, "--ref"), flag(args, "--sender"),
+                           flag(args, "--thread"))
     elif cmd == "router-log":
         outcome = flag(args, "--outcome") or ""
         if outcome not in ROUTER_OUTCOMES:
