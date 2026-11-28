@@ -13,6 +13,8 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus notmine pr app-db#2601
   agent-bus sessions [--json [--days 3]]   (--json: one line per session seen in the last days, with host, pane,
       tmux, cwd, state live|parked|closed)
+  agent-bus dead-sweep [--dry-run]   (close live rows whose handoff successor runs, tmux (server) or Herdr pane
+      (laptop) is gone; prints one JSON line per row; --dry-run closes nothing; pull runs it too)
   agent-bus sync-polar
   agent-bus initiatives [--json] [--all]   (the owner's top-level goals; --all: also the done ones)
   agent-bus initiative join <slug> | show <slug>
@@ -4675,6 +4677,102 @@ def reap_taken_over(c, panes=None, agents=None):
     return out
 
 
+DEAD_QUIET_S = 1800     # s: a row must be silent this long before the dead sweep closes it
+DEAD_SUCCESSOR_S = 600  # s: a handoff successor must be this old before its predecessor is closed
+DEAD_MAX_PER_RUN = 5
+
+
+def dead_ps():
+    """Command lines of every process on this machine, or None when `ps` fails. Tests replace this."""
+    try:
+        p = subprocess.run(["ps", "-axo", "command"], capture_output=True, text=True, timeout=20)
+        return p.stdout if p.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def dead_server_names():
+    """Names of the tmux sessions on the server (this machine), or None when tmux or ps does not answer."""
+    rc, out = ssh(f"{SERVER_TMUX} list-sessions -F '#S' 2>/dev/null")
+    return set((out or "").split()) if rc == 0 else None
+
+
+def dead_server_ps():
+    rc, out = ssh("ps -axo command")
+    return out if rc == 0 and out else None
+
+
+def dead_laptop_panes():
+    """Pane ids Herdr lists, or None when the call failed or listed no pane."""
+    panes = herdr_json("pane", "list").get("panes")
+    ids = {p.get("pane_id") for p in panes} if isinstance(panes, list) else set()
+    return ids or None
+
+
+def dead_laptop_agents():
+    """Session ids of the Herdr agents, or None when the call failed."""
+    agents = herdr_json("agent", "list").get("agents")
+    if not isinstance(agents, list):
+        return None
+    return {(a.get("agent_session") or {}).get("value") for a in agents} - {None, ""}
+
+
+def dead_candidates(c):
+    """[(sid, host, reason)] of live rows that look dead. Each machine looks at its own host's rows. Any failed
+    outside call drops that rule for this run (no close from a doubt)."""
+    role = bus_role()
+    rows = [dict(r) for r in c.execute("SELECT * FROM sessions WHERE ended_at IS NULL AND parked_at IS NULL")]
+    out, seen = [], set()
+    for r in rows:  # a: a successor that is older than 10 min took over
+        sid, host = r["session_id"], r["host"] or "local"
+        succ = c.execute("SELECT session_id, started_at FROM sessions WHERE handoff_from=? ORDER BY started_at LIMIT 1",
+                         (sid,)).fetchone()
+        if succ and succ["started_at"] and older_than(succ["started_at"], DEAD_SUCCESSOR_S):
+            out.append((sid, host, f"handoff successor {succ['session_id'][:8]} runs"))
+            seen.add(sid)
+    if role == "server":
+        mine = [r for r in rows if (r["host"] or "local") == SERVER_LABEL and r["tmux"] and r["session_id"] not in seen
+                and r["last_seen"] and older_than(r["last_seen"], DEAD_QUIET_S)]
+        if mine:
+            names, text = dead_server_names(), dead_server_ps()
+            if names is not None and text is not None:
+                for r in mine:
+                    if r["tmux"] not in names and r["session_id"] not in text:
+                        out.append((r["session_id"], SERVER_LABEL, f"tmux {r['tmux']} is gone, no process"))
+    elif role == "client" or role == "local":
+        mine = [r for r in rows if (r["host"] or "local") == "local" and r["pane"] and r["session_id"] not in seen
+                and r["last_seen"] and older_than(r["last_seen"], DEAD_QUIET_S)]
+        if mine:
+            panes = dead_laptop_panes()
+            agents = dead_laptop_agents() if panes is not None else None
+            text = dead_ps() if agents is not None else None
+            if panes is not None and agents is not None and text is not None:
+                for r in mine:
+                    if r["pane"] not in panes and r["session_id"] not in agents and r["session_id"] not in text:
+                        out.append((r["session_id"], "local", f"pane {r['pane']} is gone, no agent, no process"))
+    return out
+
+
+def dead_sweep(c, dry=False):
+    """Close the live rows that are dead (see dead_candidates). Same write as SessionEnd (ended_at) plus a
+    dead-closed event. At most DEAD_MAX_PER_RUN closes. Returns the candidates [(sid, host, reason)]; dry=True
+    changes nothing."""
+    cands = dead_candidates(c)
+    if dry:
+        return cands
+    done = []
+    for sid, host, reason in cands[:DEAD_MAX_PER_RUN]:
+        with c:
+            n = c.execute("UPDATE sessions SET ended_at=? WHERE session_id=? AND ended_at IS NULL AND parked_at IS NULL",
+                          (now(), sid)).rowcount
+            if n:
+                event(c, sid, "dead-closed", {"reason": reason, "host": host})
+        if n:
+            log_line(f"closed dead row {sid[:8]} ({host}): {reason}")
+            done.append((sid, host, reason))
+    return done
+
+
 def laptop_polar_notice(title, body, sid):
     """Laptop: one Polar report card with the laptop `polar` CLI. True when sent."""
     polar = polar_bin()
@@ -5105,6 +5203,13 @@ def pull(c, max_n=5, budget=60.0):
             raise
         except Exception as e:
             log_line(f"pull laptop steps: {e}")
+    if role in ("client", "server"):
+        try:
+            dead_sweep(c)
+        except BusOffline:
+            raise
+        except Exception as e:
+            log_line(f"dead sweep: {e}")
     if role == "server" and laptop_away(c):  # slice 5b: a message for a staged laptop session may take it over
         where, a = ("(host=? OR (host='local' AND created_at<?))", [SERVER_LABEL, ago_s(TAKEOVER_AFTER_S)])
     else:
@@ -5718,9 +5823,14 @@ def cli(argv):
         r = c.execute("SELECT session_id, host, pane, tmux, title, cwd, parked_at, ended_at, last_seen FROM sessions"
                       " WHERE session_id=?", (nsid,)).fetchone() if pos else None
         d = dict(r) if r else {}
+        if d:
+            d["state"] = "parked" if d["parked_at"] else "closed" if d["ended_at"] else "live"
         if d and nsid != pos[0]:
             d["handoff_of"] = pos[0]
         print(json.dumps(d))
+    elif cmd == "dead-sweep":  # live rows that look dead: JSON lines; --dry-run closes nothing
+        for sid, host, reason in dead_sweep(c, dry="--dry-run" in args):
+            print(json.dumps({"session_id": sid, "host": host, "reason": reason}, ensure_ascii=False))
     elif cmd == "sync-polar":
         print(f"claimed {sync_polar(c)}")
     elif cmd == "park":

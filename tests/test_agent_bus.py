@@ -6473,3 +6473,147 @@ class NoTranscriptWakeTest(BusBase):
         self.assertEqual(self.cards, [])
         self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE session_id=? AND type='wake-no-transcript'",
                                         (A,)).fetchone()[0], 1)
+
+
+class SessionStateTest(BusBase):
+    def test_session_cli_has_state(self):
+        d = json.loads(self.cli('session', A))
+        self.assertEqual(d['state'], 'live')
+        with self.c:
+            self.c.execute("UPDATE sessions SET ended_at='2026-01-01T00:00:00Z' WHERE session_id=?", (A,))
+        self.assertEqual(json.loads(self.cli('session', A))['state'], 'closed')
+        self.assertEqual(json.loads(self.cli('session', 'zzzzzzzz-nope'))  , {})
+
+
+class DeadSweepTest(BusBase):
+    OLD = '2026-01-01T00:00:00Z'
+
+    def setUp(self):
+        super().setUp()
+        names = ('dead_server_names', 'dead_server_ps', 'dead_laptop_panes', 'dead_laptop_agents', 'dead_ps')
+        saved = {n: getattr(bus, n) for n in names}
+        self.addCleanup(lambda: [setattr(bus, n, v) for n, v in saved.items()])
+        self.tmux, self.sps, self.panes, self.agents, self.ps = {'other'}, 'proc a\nproc b', {'w1:p9'}, set(), 'zsh\nvim'
+        bus.dead_server_names = lambda: self.tmux
+        bus.dead_server_ps = lambda: self.sps
+        bus.dead_laptop_panes = lambda: self.panes
+        bus.dead_laptop_agents = lambda: self.agents
+        bus.dead_ps = lambda: self.ps
+        self.role = os.environ.get('AGENT_BUS_ROLE')
+        self.addCleanup(lambda: os.environ.pop('AGENT_BUS_ROLE', None) if self.role is None
+                        else os.environ.__setitem__('AGENT_BUS_ROLE', self.role))
+
+    def row(self, sid=A, host='local', pane=None, tmux=None, seen=None, **kw):
+        with self.c:
+            self.c.execute("UPDATE sessions SET host=?, pane=?, tmux=?, last_seen=?, ended_at=?, parked_at=? "
+                           "WHERE session_id=?", (host, pane, tmux, seen or self.OLD, kw.get('ended'), kw.get('parked'), sid))
+
+    def ended(self, sid=A):
+        return self.c.execute("SELECT ended_at FROM sessions WHERE session_id=?", (sid,)).fetchone()[0]
+
+    def set_role(self, role):
+        os.environ['AGENT_BUS_ROLE'] = role
+
+    # a: successor
+    def succ(self, started):
+        with self.c:
+            self.c.execute("UPDATE sessions SET handoff_from=?, started_at=? WHERE session_id=?", (A, started, B))
+
+    def test_a_successor_older_than_10_min_closes_any_role(self):
+        for role in ('local', 'server', 'client'):
+            self.set_role(role)
+            self.row(A, host='server', tmux='x', seen=bus.now())
+            self.succ(self.OLD)
+            self.assertEqual([x[0] for x in bus.dead_sweep(self.c)], [A], role)
+            self.assertTrue(self.ended())
+            self.assertEqual(len(self.c.execute("SELECT 1 FROM events WHERE type='dead-closed' AND session_id=?", (A,)).fetchall()), 1)
+            with self.c:
+                self.c.execute("DELETE FROM events"); self.c.execute("UPDATE sessions SET ended_at=NULL")
+
+    def test_a_young_successor_keeps_it(self):
+        self.row(A, seen=bus.now())
+        self.succ(bus.now())
+        self.assertEqual(bus.dead_sweep(self.c), [])
+        self.assertIsNone(self.ended())
+
+    # b: server
+    def test_b_server_gone_tmux_closes(self):
+        self.set_role('server')
+        self.row(A, host='server', tmux='task-wa')
+        self.assertEqual([x[0] for x in bus.dead_sweep(self.c)], [A])
+        self.assertTrue(self.ended())
+
+    def test_b_server_keep_cases(self):
+        self.set_role('server')
+        cases = [
+            ('tmux present', dict(tmux='task-wa'), lambda: setattr(self, 'tmux', {'task-wa'})),
+            ('process has id', dict(tmux='task-wa'), lambda: setattr(self, 'sps', 'claude --resume ' + A)),
+            ('recent', dict(tmux='task-wa', seen=bus.now()), lambda: None),
+            ('no tmux', dict(tmux=None), lambda: None),
+            ('empty tmux', dict(tmux=''), lambda: None),
+            ('tmux call failed', dict(tmux='task-wa'), lambda: setattr(self, 'tmux', None)),
+            ('ps failed', dict(tmux='task-wa'), lambda: setattr(self, 'sps', None)),
+            ('parked', dict(tmux='task-wa', parked='2026-01-01T00:00:00Z'), lambda: None),
+            ('other host', dict(host='local', pane='w1:p1', tmux='task-wa'), lambda: None),
+        ]
+        for name, kw, prep in cases:
+            self.tmux, self.sps = {'other'}, 'proc'
+            kw.setdefault('host', 'server')
+            self.row(A, **kw)
+            prep()
+            self.assertEqual(bus.dead_sweep(self.c), [], name)
+            self.assertIsNone(self.ended(), name)
+
+    # c: laptop
+    def test_c_laptop_gone_pane_closes(self):
+        self.set_role('client')
+        self.row(A, pane='w1:p1')
+        self.assertEqual([x[0] for x in bus.dead_sweep(self.c)], [A])
+        self.assertTrue(self.ended())
+
+    def test_c_laptop_keep_cases(self):
+        self.set_role('client')
+        cases = [
+            ('pane present', dict(pane='w1:p1'), lambda: setattr(self, 'panes', {'w1:p1'})),
+            ('agent has id', dict(pane='w1:p1'), lambda: setattr(self, 'agents', {A})),
+            ('process has id', dict(pane='w1:p1'), lambda: setattr(self, 'ps', 'claude --resume ' + A)),
+            ('recent', dict(pane='w1:p1', seen=bus.now()), lambda: None),
+            ('no pane', dict(pane=None), lambda: None),
+            ('no panes listed', dict(pane='w1:p1'), lambda: setattr(self, 'panes', None)),
+            ('agent call failed', dict(pane='w1:p1'), lambda: setattr(self, 'agents', None)),
+            ('ps failed', dict(pane='w1:p1'), lambda: setattr(self, 'ps', None)),
+            ('parked', dict(pane='w1:p1', parked='2026-01-01T00:00:00Z'), lambda: None),
+            ('other host', dict(host='server', pane='w1:p1'), lambda: None),
+        ]
+        for name, kw, prep in cases:
+            self.panes, self.agents, self.ps = {'w1:p9'}, set(), 'zsh'
+            self.row(A, **kw)
+            prep()
+            self.assertEqual(bus.dead_sweep(self.c), [], name)
+            self.assertIsNone(self.ended(), name)
+
+    def test_cap_of_five(self):
+        self.set_role('client')
+        with self.c:
+            for i in range(7):
+                sid = f'{i:08d}-0000-0000-0000-' + '0' * 12
+                bus.touch(self.c, sid)
+                self.c.execute("UPDATE sessions SET host='local', pane='w1:p1', last_seen=? WHERE session_id=?", (self.OLD, sid))
+            self.c.execute("UPDATE sessions SET last_seen=? WHERE session_id IN (?,?)", (bus.now(), A, B))
+        self.assertEqual(len(bus.dead_sweep(self.c)), 5)
+
+    def test_dry_run_changes_nothing(self):
+        self.set_role('client')
+        self.row(A, pane='w1:p1')
+        self.assertEqual([x[0] for x in bus.dead_sweep(self.c, dry=True)], [A])
+        self.assertIsNone(self.ended())
+        self.assertEqual(self.c.execute("SELECT 1 FROM events WHERE type='dead-closed'").fetchall(), [])
+
+    def test_cli_dead_sweep_dry_run_prints_json(self):
+        with self.c:
+            self.c.execute("UPDATE sessions SET handoff_from=?, started_at=? WHERE session_id=?", (A, self.OLD, B))
+        out = [json.loads(l) for l in self.cli('dead-sweep', '--dry-run').splitlines()]
+        self.assertEqual([o['session_id'] for o in out], [A])
+        self.assertIsNone(self.ended())
+        self.cli('dead-sweep')
+        self.assertTrue(self.ended())
