@@ -347,23 +347,46 @@ def lineage_of(sid):
     return lin if isinstance(lin, list) and sid in lin else [sid]
 
 
-def typed_and_stayed(card_id, sid, row):
-    """True when the bus shows the follow-up text of card `card_id` was typed into session `sid`, and the session
-    stayed up at least TYPED_STAY s after (it ended later than that, or it is live and was seen later than that)."""
-    rc, out = bus("deliveries", "--json", "--session", sid, "--max", "200", timeout=60)
-    try:
-        rows = json.loads(out.splitlines()[-1]) if rc == 0 and out else []
-    except (ValueError, IndexError):
-        return False
-    if not isinstance(rows, list):
-        return False
-    for d in rows:
-        if not str(d.get("ref") or "").startswith(f"polar:{card_id}:") or not d.get("done_at"):
+def follow_up_deliveries(card_id, lin):
+    """Done delivery rows of the follow-up text of card `card_id` (ref polar:<id>:…), in any session of the lineage
+    `lin`. Each row is a dict with the bus fields. Empty when the bus does not answer."""
+    out_rows = []
+    for sid in lin:
+        rc, out = bus("deliveries", "--json", "--session", sid, "--max", "200", timeout=60)
+        try:
+            rows = json.loads(out.splitlines()[-1]) if rc == 0 and out else []
+        except (ValueError, IndexError):
             continue
+        for d in rows if isinstance(rows, list) else []:
+            if str(d.get("ref") or "").startswith(f"polar:{card_id}:") and d.get("done_at"):
+                out_rows.append(dict(d, session_id=d.get("session_id") or sid))
+    return out_rows
+
+
+def reached_session(d):
+    """The delivery row says the text reached the session: typed («delivered to …») or put in a resume prompt.
+    «left in the input box» is typed but not submitted: not enough."""
+    o = d.get("outcome") or ""
+    return o.startswith("delivered to ") or o.startswith("met ")
+
+
+def typed_and_stayed(card_id, sid, row, lin=None):
+    """True when the bus shows the follow-up text of card `card_id` was typed into session `sid` (or a successor in
+    its lineage `lin`), and that session stayed up at least TYPED_STAY s after (it ended later than that, or it is
+    live and was seen later than that). A text that was left unsubmitted does not count."""
+    lin = lin or [sid]
+    for d in follow_up_deliveries(card_id, lin):
         o = d.get("outcome") or ""
-        if not (o.startswith("delivered to ") or o.startswith("left in the input box")) or "resume text" in o:
+        if not o.startswith("delivered to ") or "resume text" in o:
             continue
-        end = row.get("ended_at") or row.get("last_seen") or ""
+        r = row
+        if d["session_id"] != sid:
+            rc, out = bus("session", d["session_id"], timeout=60)
+            try:
+                r = json.loads(out.splitlines()[-1]) if rc == 0 and out else {}
+            except (ValueError, IndexError):
+                r = {}
+        end = (r or {}).get("ended_at") or (r or {}).get("last_seen") or ""
         a, b = iso_age(d["done_at"], datetime.now(timezone.utc)), iso_age(end, datetime.now(timezone.utc))
         if a is not None and b is not None and a - b >= TYPED_STAY:
             return True
@@ -400,7 +423,12 @@ def rescue_revise(reqs, st, now=None):
         # A card from the session or from any successor (handoff, fresh wake: a new session id) is its answer. A
         # follow-up (via=next) ends with a silent report: that counts too. A plain «Pedir cambios» ignores silent ones.
         lin = lineage_of(parts[0])
-        if any(sid_ in lin and at > r["decided_at"] and (r.get("via") == "next" or not silent)
+        reached = None  # when the follow-up text reached the session (via=next): a silent card counts after that
+        if r.get("via") == "next":
+            times = [d["done_at"] for d in follow_up_deliveries(r["id"], lin) if reached_session(d)]
+            reached = min(times) if times else None
+        if any(sid_ in lin and at > r["decided_at"]
+               and (not silent or (reached is not None and at > reached))
                for sid_, at, silent in cards):
             done[r["id"]] = stamp
             continue
@@ -415,7 +443,7 @@ def rescue_revise(reqs, st, now=None):
         if not row:
             done[r["id"]] = stamp  # the bus does not know the session: handle() sent the card to the router
             continue
-        if typed_and_stayed(r["id"], parts[0], row):
+        if typed_and_stayed(r["id"], parts[0], row, lin):
             done[r["id"]] = stamp  # its text was typed in and the session stayed up: it acted on it
             continue
         ended = row.get("ended_at") or ""

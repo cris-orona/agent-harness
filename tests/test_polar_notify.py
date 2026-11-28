@@ -172,15 +172,46 @@ class RescueReviseTest(NotifyStubBase):
         self.assertEqual(self.fake.named('deliver'), [])
         self.assertIn(CARD, st['rescued'])
 
-    def test_a_silent_card_counts_only_for_a_follow_up(self):
+    def test_a_silent_card_counts_only_for_a_follow_up_after_its_delivery(self):
         silent = card(id='n3', status='sent', silent=True, created_at='2026-11-19T10:10:00Z')
-        self.run_with([card(status='revise', via='next', instructions='x', created_at='2026-11-19T09:00:00Z'), silent],
-                      lambda a: None)
+        nxt = card(status='revise', via='next', instructions='x', created_at='2026-11-19T09:00:00Z')
+        dv = lambda outcome, at='2026-11-19T10:05:00Z': (lambda a: (0, json.dumps(
+            [{'ref': f'polar:{CARD}:revise', 'done_at': at, 'outcome': outcome}])) if a[0] == 'deliveries' else None)
+        # the text reached the session at 10:05, the silent card came at 10:10: answered
+        self.run_with([nxt, silent], dv('delivered to abc in w4:p1'), ended='2026-11-19T10:08:00Z')
         self.assertEqual(self.fake.named('deliver'), [])
+        # no delivery row: the silent card may be older work, so the follow-up is not answered
+        self.fake.calls.clear()
+        self.run_with([nxt, silent], lambda a: None)
+        self.assertEqual(len(self.fake.named('deliver')), 1)
+        # the silent card came BEFORE the text reached the session
+        self.fake.calls.clear()
+        self.run_with([nxt, silent], dv('delivered to abc in w4:p1', '2026-11-19T10:20:00Z'),
+                      ended='2026-11-19T10:22:00Z')
+        self.assertEqual(len(self.fake.named('deliver')), 1)
+        # a plain «Pedir cambios» ignores silent cards
         self.fake.calls.clear()
         self.run_with([card(status='revise', instructions='x', created_at='2026-11-19T09:00:00Z'), silent],
                       lambda a: None)
         self.assertEqual(len(self.fake.named('deliver')), 1)
+
+    def test_left_in_the_box_is_not_typed_and_a_successor_delivery_counts(self):
+        succ = 'f' * 8 + '-1111-2222-3333-' + '4' * 12
+        reqs = [card(status='revise', via='next', instructions='x', created_at='2026-11-19T09:00:00Z')]
+        rows = lambda o: [{'ref': f'polar:{CARD}:revise', 'done_at': '2026-11-19T10:00:00Z', 'outcome': o}]
+
+        def reply(o, on):
+            def f(a):
+                if a[0] == 'lineage':
+                    return 0, json.dumps([UUID, succ])
+                if a[0] == 'deliveries':
+                    return (0, json.dumps(rows(o))) if a[3] == on else (0, '[]')
+            return f
+        self.run_with(reqs, reply('left in the input box of abc in w4:p1 (Enter did not submit it)', UUID))
+        self.assertEqual(len(self.fake.named('deliver')), 1)
+        self.fake.calls.clear()
+        self.run_with(reqs, reply('delivered to abc in w4:p1', succ))   # the delivery went to the successor
+        self.assertEqual(self.fake.named('deliver'), [])
 
     def test_typed_text_and_a_session_that_stayed_up_is_handled(self):
         d = [{'ref': f'polar:{CARD}:revise', 'done_at': '2026-11-19T10:00:00Z', 'outcome': 'delivered to abc in w4:p1'}]

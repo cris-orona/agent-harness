@@ -44,6 +44,16 @@ class LineageTest(Base):
         self.assertEqual(bus.lineage(self.c, C), [C])
         self.assertEqual(bus.lineage(self.c, 'zzz'), ['zzz'])
 
+    def test_successors_sorted_by_start_with_cycle(self):
+        self.session(A)
+        self.session(C, handoff_from=A, started_at='2026-11-25T05:00:00Z')
+        self.session(B, handoff_from=A, started_at='2026-11-25T01:00:00Z')
+        self.session(D, handoff_from=B, started_at='2026-11-25T03:00:00Z')
+        self.assertEqual(bus.lineage(self.c, A), [A, B, D, C])
+        with self.c:
+            self.c.execute("UPDATE sessions SET handoff_from=? WHERE session_id=?", (D, A))
+        self.assertEqual(bus.lineage(self.c, A), [A, B, D, C])
+
     def test_cli(self):
         self.session(A)
         self.session(B, handoff_from=A)
@@ -81,7 +91,7 @@ class InitiativeDeliverTest(Base):
         self.session(B)
         self.join(B)
         with self.c:
-            self.c.execute("UPDATE sessions SET last_seen=? WHERE session_id=?", (bus.ago(1), A))
+            self.c.execute("UPDATE sessions SET last_seen=? WHERE session_id=?", (bus.ago_s(3600), A))
             self.c.execute("UPDATE sessions SET parked_at=?, ended_at=? WHERE session_id=?", (bus.now(), bus.now(), B))
         code, res = bus.initiative_deliver(self.c, 'plan-x', 'hi')
         self.assertEqual((code, res['route'], res['session']), (0, 'live', A))
@@ -94,6 +104,28 @@ class InitiativeDeliverTest(Base):
             self.c.execute("UPDATE sessions SET parked_at=?, ended_at=? WHERE session_id=?", (bus.now(), bus.now(), A))
         code, res = bus.initiative_deliver(self.c, 'plan-x', 'hi')
         self.assertEqual((code, res['route'], res['session']), (0, 'parked', A))
+
+    def test_a_session_unseen_for_six_hours_is_not_live(self):
+        self.session(A)
+        self.join(A)
+        with self.c:
+            self.c.execute("UPDATE sessions SET last_seen=? WHERE session_id=?", (bus.ago_s(7 * 3600), A))
+        self.assertEqual(bus.initiative_deliver(self.c, 'plan-x', 'hi')[1]['route'], 'none')
+        self.session(B)
+        self.join(B)
+        with self.c:
+            self.c.execute("UPDATE sessions SET parked_at=?, ended_at=? WHERE session_id=?", (bus.now(), bus.now(), B))
+        res = bus.initiative_deliver(self.c, 'plan-x', 'hi')[1]
+        self.assertEqual((res['route'], res['session']), ('parked', B))
+
+    def test_missing_text_file_is_a_clean_error(self):
+        self.c.close()
+        p = subprocess.run([sys.executable, str(PATH), 'initiative', 'deliver', '--text-file', '/nonexistent/x.txt',
+                            'plan-x'], capture_output=True, text=True, env=dict(os.environ), timeout=30)
+        self.c = bus.connect()
+        self.assertEqual(p.returncode, 1)
+        self.assertNotIn('Traceback', p.stderr)
+        self.assertIn('cannot read', p.stderr)
 
     def test_cli_arg_order_of_a_web_app(self):
         """A web app runs `initiative deliver --text-file - --source mando -- <slug>`: the --source value is no slug."""
@@ -155,13 +187,26 @@ class StuckBoxTest(Base):
         self.assertEqual(len(self.cards), 1)
 
     def test_reasons(self):
-        for screen, word in ((PERMISSION, 'pregunta o un permiso'), ('???\nnothing known\n', 'no se reconoce')):
+        for screen, word in ((DRAFT, 'borrador'), ('Do you want to proceed?\nEsc to cancel\n', 'pregunta o un permiso')):
             self.screen = screen
             with self.c:
                 self.c.execute("DELETE FROM events WHERE type='stuck-card'")
             self.cards.clear()
             bus.stuck_sweep(self.c)
             self.assertIn(word, self.cards[0][0])
+
+    def test_no_card_for_an_empty_or_unknown_screen(self):
+        for screen in ('', '  \n', '???\nnothing known\n', '✻ Compacting conversation…\n', '⠋ Running hooks\n'):
+            self.screen = screen
+            self.assertEqual(bus.stuck_sweep(self.c), [], repr(screen))
+        self.assertEqual(self.cards, [])
+        bus.place_screen = lambda host, place: (_ for _ in ()).throw(RuntimeError('ssh'))
+        self.assertEqual(bus.stuck_sweep(self.c), [])
+
+    def test_secret_forms_are_stripped(self):
+        for raw in ('postgresql://u:pw123@db.x/y', 'AKIA' + 'A1' * 8, 'Authorization: Basic abc123xyz',
+                    'Bearer abc.def.ghi', 'xoxb-12345-abcdef', 'ghp_' + 'a' * 30, 'sk-abcdefghij12', 'password=hunter2'):
+            self.assertNotIn(raw.split()[-1], bus.strip_secrets(f'x {raw} y'), raw)
 
     def test_no_card_when_working_young_known_prompt_or_empty_box(self):
         self.screen = WORKING
@@ -191,6 +236,20 @@ class StuckBoxTest(Base):
             bus.polar_wake_card = saved
         self.assertEqual(carded, [])
 
+    def test_a_dead_stuck_card_does_not_silence_the_alarm(self):
+        with self.c:
+            self.c.execute("UPDATE deliveries SET created_at=? WHERE text='hola'", (bus.ago_s(45 * 60),))
+        bus.stuck_sweep(self.c)
+        self.status = ('discarded', None)
+        bus.stuck_answers(self.c)
+        carded = []
+        saved = bus.polar_wake_card
+        bus.polar_wake_card = lambda *a, **k: carded.append(a) or True
+        try:
+            self.assertEqual(bus.delivery_alarm(self.c), [A])
+        finally:
+            bus.polar_wake_card = saved
+
     def sweep_and_answer(self, status):
         bus.stuck_sweep(self.c)
         self.status = status
@@ -211,6 +270,53 @@ class StuckBoxTest(Base):
         self.assertIn('otra', text)
         self.assertEqual(self.open_rows(), [])
         self.assertEqual(self.c.execute('SELECT handoff_from FROM sessions WHERE session_id=?', (new,)).fetchone()[0], A)
+
+    def test_discarded_expired_or_revised_card_records_no_answer_and_recards_after_six_hours(self):
+        for st in (('discarded', None), ('expired', None), ('revise', None), ('chosen', 'otra')):
+            with self.c:
+                self.c.execute("DELETE FROM events")
+            self.cards.clear()
+            bus.stuck_sweep(self.c)
+            self.status = st
+            self.assertEqual(bus.stuck_answers(self.c), [])
+            self.assertIsNone(bus.stuck_answer_for(self.c, A, 'card1'), st)
+            self.assertEqual(len(self.open_rows()), 2)
+            self.assertEqual(bus.stuck_sweep(self.c), [])  # not before 6 h
+            with self.c:
+                self.c.execute("UPDATE events SET at=? WHERE type='stuck-card'", (bus.ago_s(6 * 3600 + 60),))
+            self.assertEqual(bus.stuck_sweep(self.c), [A], st)
+            self.assertEqual(bus.stuck_sweep(self.c), [])  # and not twice
+
+    def test_new_session_rows_closed_and_spawning_recorded_before_the_spawn(self):
+        seen = []
+
+        def spawn(c, old, new, s, text, *a, **k):
+            seen.append((len(self.open_rows()),
+                         c.execute("SELECT data FROM events WHERE type='stuck-answer'").fetchone()[0]))
+            return True, 'ok'
+        bus.handoff_spawn_remote = spawn
+        self.sweep_and_answer(('chosen', 'nueva'))
+        self.assertEqual(seen[0][0], 0)
+        self.assertIn('spawning', seen[0][1])
+        self.assertEqual(bus.stuck_answers(self.c), [])  # a later tick does not spawn again
+
+    def test_failed_spawn_is_recorded_not_retried_and_one_card_tells_it(self):
+        bus.handoff_spawn_remote = lambda *a, **k: (False, 'ssh down')
+        self.sweep_and_answer(('chosen', 'nueva'))
+        self.assertEqual(len(self.cards), 2)
+        self.assertIn('no arrancó', self.cards[1][0])
+        self.assertEqual(bus.stuck_answer_for(self.c, A, 'card1')['state'], 'failed')
+        self.assertEqual(bus.stuck_answers(self.c), [])
+        self.assertEqual(len(self.cards), 2)
+
+    def test_status_calls_are_capped_for_each_tick(self):
+        calls = []
+        bus.polar_card_status = lambda card: calls.append(card) or ('shown', None)
+        with self.c:
+            for i in range(15):
+                bus.event(self.c, A, 'stuck-card', {'delivery': 100 + i, 'card': f'k{i}', 'ids': []})
+        bus.stuck_answers(self.c)
+        self.assertEqual(len(calls), bus.STUCK_STATUS_MAX)
 
     def test_answer_wait_holds_cards_for_six_hours(self):
         self.sweep_and_answer(('chosen', 'esperar'))
