@@ -2634,8 +2634,9 @@ class DeliverRound3Test(DeliverBase):
             w = {'kind': kind, 'met_by': json.dumps({'summary': 'x' * 2000})}
             self.assertEqual(len(bus.wait_summary(w)), n, kind)
 
-    def wake_remote_run(self, rcs, existed=False):
-        self.set_session(parked_at=minutes_ago(5), host='server', tmux='task-wa', cwd=self.tmp.name)
+    def wake_remote_run(self, rcs, existed=False, cwd=None, folder=''):
+        """`folder`: the answer of the start-folder step on the server («here», «made» or '')."""
+        self.set_session(parked_at=minutes_ago(5), host='server', tmux='task-wa', cwd=cwd or self.tmp.name)
         self.add_wait(A, 'task', 'one', met=True)
         ws = self.c.execute('SELECT * FROM waits').fetchall()
         rcs = list(rcs)
@@ -2646,7 +2647,8 @@ class DeliverRound3Test(DeliverBase):
         bus.open_cloud_tab = lambda *a, **k: self.tabs.append(a) or ('w4:t9', 'w4:p9')
         bus.mark_woken = lambda c, sid, rows, sets, ev, t0=None: marked.append([r['id'] for r in rows])
         bus.time.sleep = lambda n: sleeps.append(n)
-        bus.ssh = lambda cmd, timeout=40: (0 if existed else 1, '') if 'has-session' in cmd else (0, '')
+        bus.ssh = lambda cmd, timeout=40: self.ssh_calls.append(cmd) or (
+            (0 if existed else 1, '') if 'has-session' in cmd else (0, folder + '\n') if 'mkdir -p' in cmd else (0, ''))
         try:
             s = self.c.execute('SELECT * FROM sessions WHERE session_id=?', (A,)).fetchone()
             res = bus.wake_remote(self.c, A, s, ws, ready_timeout=0, poll=2)
@@ -2684,6 +2686,31 @@ class DeliverRound3Test(DeliverBase):
         (ok, msg), sleeps, marked = self.wake_remote_run([7])
         self.assertEqual(len(self.tmux_calls), 1)
         self.assertEqual(len(marked[0]), 1)
+
+    def test_wake_remote_into_a_removed_worktree_remakes_it_and_says_so(self):
+        """11-25: a cleanup removed the worktree; tmux started in ~ and Claude asked the trust question there."""
+        saved_home = os.environ['HOME']
+        os.environ['HOME'] = os.path.realpath(self.tmp.name)
+        self.addCleanup(os.environ.__setitem__, 'HOME', saved_home)
+        for folder, note in (('made', True), ('here', False)):
+            self.c.execute('DELETE FROM waits')
+            self.tmux_calls.clear()
+            self.ssh_calls.clear()
+            gone = os.path.join(os.environ['HOME'], 'work', 'repo-a-wt', 'fix x')
+            (ok, msg), sleeps, marked = self.wake_remote_run([0], cwd=gone, folder=folder)
+            self.assertTrue(ok, msg)
+            new = [c for c in self.ssh_calls if 'new-session' in c]
+            self.assertIn(f"-c {shlex.quote(gone)} ", new[0])
+            text = self.tmux_calls[0][1]
+            self.assertEqual(text.startswith(f'Nota del bus: tu carpeta {gone} ya no existía'), note, text[:120])
+            self.assertIn('Resumed by agent-bus', text)
+
+    def test_wake_remote_from_home_starts_in_work_with_no_folder_step(self):
+        (ok, msg), sleeps, marked = self.wake_remote_run([0], cwd=os.path.expanduser('~'))
+        self.assertTrue(ok, msg)
+        self.assertEqual([c for c in self.ssh_calls if 'mkdir -p' in c or ' trust ' in c], [])
+        self.assertIn('-c "$HOME/work" ', [c for c in self.ssh_calls if 'new-session' in c][0])
+        self.assertNotIn('Nota del bus', self.tmux_calls[0][1])
 
     def test_laptop_wake_types_into_a_session_that_runs_already(self):
         self.set_session(parked_at=minutes_ago(5), host='local')
@@ -4181,17 +4208,111 @@ class TrustFolderTest(unittest.TestCase):
 
     def test_wake_remote_trusts_before_new_session(self):
         cmds = []
-        saved = bus.ssh
+        saved, saved_home = bus.ssh, os.environ.get('HOME')
+        os.environ['HOME'] = os.path.realpath(self.home)  # trust only inside ~/work: this temp home is ~
         bus.ssh = lambda cmd, timeout=40: cmds.append(cmd) or ((1, '') if 'has-session' in cmd else (1, ''))
         try:
-            s = {'cwd': self.repo}
+            s = {'cwd': os.path.realpath(self.repo)}
             ok, msg = bus.wake_remote(None, 'a' * 36, s, [], ready_timeout=0, poll=0)
         finally:
             bus.ssh = saved
+            os.environ['HOME'] = saved_home
         self.assertFalse(ok)  # new-session failed in this fake: stops there
         trust = [i for i, c in enumerate(cmds) if ' trust ' in c]
         new = [i for i, c in enumerate(cmds) if 'new-session' in c]
         self.assertTrue(trust and new and trust[0] < new[0], cmds)
+
+
+class ServerStartDirTest(unittest.TestCase):
+    """The folder of a the server tmux start (owner, 2026-11-25): never the home folder, where Claude asks the trust
+    question every time. A missing folder under ~/work (a removed worktree) is made again and trusted, so `--resume`
+    finds its transcript. Any other folder starts in ~/work."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = os.path.realpath(self.tmp.name)  # macOS: /var is a link; ~ on the two hosts has no link
+        self.work = os.path.join(self.home, 'work')
+        os.makedirs(os.path.join(self.home, '.local', 'bin'))
+        os.makedirs(self.work)
+        os.symlink(str(PATH), os.path.join(self.home, '.local', 'bin', 'agent-bus'))  # the trust step runs it
+        self.cfg = os.path.join(self.home, '.claude.json')
+        self.saved = (os.environ.get('HOME'), bus.ssh)
+        os.environ['HOME'] = self.home
+        self.cmds = []
+        bus.ssh = self.local_ssh
+
+    def tearDown(self):
+        os.environ['HOME'], bus.ssh = self.saved
+        self.tmp.cleanup()
+
+    def local_ssh(self, cmd, timeout=40):
+        """the server is this temp home: the command runs here, as ssh() does with the server role."""
+        self.cmds.append(cmd)
+        p = subprocess.run(['/bin/sh', '-c', cmd], capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout
+
+    def no_tmux(self, cmd, timeout=40):
+        """local_ssh, but tmux new-session fails: a spawn stops right after it."""
+        if 'new-session' in cmd:
+            self.cmds.append(cmd)
+            return 1, ''
+        return self.local_ssh(cmd, timeout)
+
+    def trusted(self, path):
+        try:
+            with open(self.cfg) as fh:
+                return json.load(fh)['projects'][path]['hasTrustDialogAccepted'] is True
+        except (OSError, ValueError, KeyError):
+            return False
+
+    def test_a_missing_work_folder_is_made_again_and_trusted(self):
+        gone = os.path.join(self.work, 'repo-a-wt', 'fix-x')
+        self.assertEqual(bus.server_start_dir(gone), (shlex.quote(gone), True))
+        self.assertTrue(os.path.isdir(gone))
+        self.assertTrue(self.trusted(gone))
+
+    def test_an_existing_work_folder_is_trusted_not_remade(self):
+        repo = os.path.join(self.work, 'repo-a')
+        os.makedirs(repo)
+        self.assertEqual(bus.server_start_dir(repo), (shlex.quote(repo), False))
+        self.assertTrue(self.trusted(repo))
+        self.assertEqual(bus.server_start_dir(self.work), (shlex.quote(self.work), False))
+
+    def test_home_and_other_folders_start_in_work(self):
+        outside = os.path.join(self.home, 'other-dir')
+        os.makedirs(outside)
+        for cwd in (self.home, self.home + '/', outside, os.path.join(self.home, 'gone'),
+                    os.path.join(self.home, 'work-evil', 'x'), '/tmp', '/', '', None, 'work/x'):
+            self.assertEqual(bus.server_start_dir(cwd), ('"$HOME/work"', False), cwd)
+        self.assertEqual(self.cmds, [])  # nothing made, nothing trusted
+        self.assertFalse(os.path.exists(os.path.join(self.home, 'gone')))
+        self.assertFalse(os.path.exists(self.cfg))
+
+    def test_a_link_out_of_work_starts_in_work(self):
+        out = os.path.join(self.home, 'secret')
+        os.makedirs(out)
+        os.symlink(out, os.path.join(self.work, 'link'))
+        self.assertEqual(bus.server_start_dir(os.path.join(self.work, 'link')), ('"$HOME/work"', False))
+        self.assertEqual(self.cmds, [])
+
+    def test_a_failed_or_empty_answer_starts_in_work(self):
+        for res in ((255, ''), (0, ''), (0, None)):
+            bus.ssh = lambda cmd, timeout=40, res=res: res
+            self.assertEqual(bus.server_start_dir(os.path.join(self.work, 'x')), ('"$HOME/work"', False), res)
+
+    def test_handoff_spawn_from_home_starts_in_work(self):
+        bus.ssh = self.no_tmux
+        ok, msg = bus.handoff_spawn_remote(None, A, 'c' * 36, {'cwd': self.home}, 'go on', model='opus')
+        self.assertFalse(ok, msg)
+        self.assertEqual(len(self.cmds), 1, self.cmds)  # no folder step for the home folder
+        self.assertIn('new-session -d -s task-wcccccccc -c "$HOME/work" ', self.cmds[0])
+
+    def test_handoff_spawn_into_a_missing_worktree_remakes_and_trusts_it(self):
+        gone = os.path.join(self.work, 'repo-b-wt', 'feat-y')
+        bus.ssh = self.no_tmux
+        ok, msg = bus.handoff_spawn_remote(None, A, 'c' * 36, {'cwd': gone}, 'go on', model='opus')
+        self.assertFalse(ok, msg)
+        self.assertTrue(os.path.isdir(gone) and self.trusted(gone))
+        self.assertIn(f'-c {shlex.quote(gone)} ', self.cmds[-1])
 
 
 class InitiativeTest(BusBase):

@@ -1785,12 +1785,31 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
     return True, f"{old} -> {new} tab {tab}"
 
 
+def server_start_dir(cwd):
+    """The folder (shell-quoted) where a server tmux starts Claude. Never the home folder: there Claude asks the
+    trust question every time, and the owner said no card for it (owner, 2026-11-25). A missing folder under ~/work
+    (a removed worktree) is made again, so `--resume` finds its transcript; it is then pre-trusted. Any other missing
+    or outside folder falls back to ~/work. Returns (quoted dir, remade)."""
+    import shlex
+    home = os.path.expanduser("~")
+    real = os.path.realpath(cwd) if cwd and cwd.startswith("/") else ""
+    work = os.path.join(home, "work")
+    if not real or real == home or not (real == work or real.startswith(work + os.sep)):
+        return '"$HOME/work"', False
+    q = shlex.quote(real)
+    rc, out = ssh(f'if [ -d {q} ]; then echo here; else mkdir -p {q} && echo made; fi; '
+                  f'"$HOME/.local/bin/agent-bus" trust {q} >/dev/null 2>&1; true')
+    out = (out or "").strip() if isinstance(out, str) else ""
+    if rc != 0 or not out.endswith(("here", "made")):
+        return '"$HOME/work"', False
+    return q, out.endswith("made")
+
+
 def handoff_spawn_remote(c, old, new, s, text, ready_timeout=60, poll=2, model_text=None, model=None):
     """`model`: the model to pass (None: the rule on `model_text`)."""
     import shlex
     name = "task-w" + new[:8]
-    cwd = s["cwd"] if s["cwd"] and s["cwd"].startswith("/") else None
-    cdir = shlex.quote(cwd) if cwd else '"$HOME/work"'
+    cdir, _ = server_start_dir(s["cwd"])
     mflag = flag_of(model) if model is not None else model_flag(model_text or text)
     inner = ('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin" POLAR_SESSION_ID=%s '
              '"$HOME/.local/bin/claude" --session-id %s %s%s') % (new, new, mflag, shlex.quote(text))
@@ -2372,14 +2391,15 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
     t0 = now()
     name = "task-w" + sid[:8]
     cwd = s["cwd"] if s["cwd"] and s["cwd"].startswith("/") else None
-    cdir = shlex.quote(cwd) if cwd else '"$HOME/work"'
     inner = ('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin" POLAR_SESSION_ID=%s '
              '"$HOME/.local/bin/claude" --resume %s') % (sid, sid)
     rc, _ = ssh(f"{SERVER_TMUX} has-session -t '={name}' 2>/dev/null")
     existed = rc == 0
-    if not existed:
-        if cwd:  # a new work folder on server would stop at the trust question: no text could be typed
-            ssh(f'"$HOME/.local/bin/agent-bus" trust {cdir}')
+    if not existed:  # a folder that is not trusted would stop at the trust question: no text could be typed
+        cdir, remade = server_start_dir(cwd)
+        if remade:
+            note = (f"Nota del bus: tu carpeta {cwd} ya no existía (worktree borrado); la hice de nuevo vacía. "
+                    "Haz el worktree otra vez antes de editar.\n\n") + (note or "")
         rc, _ = ssh(f"{SERVER_TMUX} new-session -d -s {name} -c {cdir} {shlex.quote(inner)}")
         if rc != 0:
             return False, f"ssh/tmux failed on {SERVER_LABEL}"
