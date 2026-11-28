@@ -140,7 +140,7 @@ def save(st):
     os.replace(tmp, STATE)
 
 
-def questions_line(r):
+def questions_line(r, with_note=True):
     """The owner's typed answers, verbatim, one numbered part per question."""
     answers = r.get("answers") or {}
     parts = []
@@ -148,7 +148,7 @@ def questions_line(r):
         short = " ".join(q["text"].split())
         short = short if len(short) <= 60 else short[:59] + "…"
         parts.append(f"{i}. {short} = {(answers.get(q['key']) or {}).get('text', '(sin respuesta)')}")
-    note = f"; nota: {r['note']}" if r.get("note") else ""
+    note = f"; nota: {r['note']}" if r.get("note") and with_note else ""
     return (f"Polar (info): tus preguntas «{r['title']}» → {'; '.join(parts)}{note}. "
             f"Run polar status {r['id']} for details.")
 
@@ -158,7 +158,40 @@ AND_CONTINUE = ("The owner also said «y sigue»: do the next steps of this plan
                 "plan is done.")
 
 
+def respond_line(r):
+    """One «Responder» answer of the web box that has a note: one line with what he picked, his note and the same
+    instruction the plain status would give. None for a status that has no such line (the plain line is used)."""
+    status, rid, note = r.get("status"), r["id"], str(r["respond_note"]).rstrip(" .")  # «… B.» + «.» = «B..»
+    summary = r.get("respond_summary") or "respondió"
+    pre = f"Polar (respuesta): on card {rid} «{r['title']}» the owner"
+    if status == "answered":
+        return f"{pre} {summary}. Nota: {note}. {questions_line(r, with_note=False)}"
+    if status == "revise" and r.get("via") == "next":
+        # The full follow-up texts, not the clipped summary.
+        many = len(r.get("steps") or []) > 1
+        head = f"{pre} started: {r.get('instructions') or summary}. Nota: {note}."
+        return head + (" Do them now. Send one polar report when they are done." if many
+                       else " Do it now. Send one polar report when it is done.")
+    if status == "revise":
+        # `instructions` keeps the «given answers» tail of a questions card.
+        return (f"{pre} {summary}. Nota: {r.get('instructions') or note}. "
+                f"Write a new card with polar ask … --replaces {rid}.")
+    if status == "chosen" and r.get("kind") == "report":
+        if r.get("chosen_option") == "resume":
+            return f"{pre} {summary}. Nota: {note}. Run polar status {rid} for details."
+        return (f"Polar (respuesta): on report {rid} «{r['title']}» the owner marked it seen. Nota: {note}. "
+                "Read the note and act on it if it asks something.")
+    if status == "chosen":
+        tail = f"{pre} {summary}. Nota: {note}. Act on it. Run polar status {rid} for details."
+        return f"{tail} {AND_CONTINUE}" if r.get("and_continue") else tail
+    return None
+
+
 def line(r):
+    if r.get("respond_note"):
+        got = respond_line(r)
+        if got:
+            return got
     if r.get("kind") == "questions" and r["status"] == "answered":
         return questions_line(r)
     if r["status"] == "revise" and r.get("via") == "next":

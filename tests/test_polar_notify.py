@@ -47,6 +47,71 @@ class SkipExtraTest(unittest.TestCase):
         self.assertEqual(self.load('').SKIP_PREFIX, ('agent-bus', 'release-desk', 'watchdog'))
 
 
+class RespondLineTest(unittest.TestCase):
+    BASE = {'id': 'c1', 'title': 'Plan', 'kind': 'decision'}
+
+    def test_choose_with_note(self):
+        r = {**self.BASE, 'status': 'chosen', 'chosen_option': 'b', 'respond_summary': 'eligió 2) B',
+             'respond_note': 'con cuidado'}
+        self.assertEqual(notify.line(r), (
+            'Polar (respuesta): on card c1 «Plan» the owner eligió 2) B. Nota: con cuidado. '
+            'Act on it. Run polar status c1 for details.'))
+
+    def test_choose_and_continue(self):
+        r = {**self.BASE, 'status': 'chosen', 'and_continue': 1, 'respond_summary': 'eligió 1) A',
+             'respond_note': 'x'}
+        self.assertTrue(notify.line(r).endswith(notify.AND_CONTINUE))
+
+    def test_next_with_note(self):
+        r = {**self.BASE, 'kind': 'report', 'status': 'revise', 'via': 'next', 'steps': ['a', 'b'],
+             'instructions': '1) a 2) b', 'respond_summary': 'eligió 1) a…, 2) b…', 'respond_note': 'rápido'}
+        self.assertEqual(notify.line(r), (
+            'Polar (respuesta): on card c1 «Plan» the owner started: 1) a 2) b. Nota: rápido. '
+            'Do them now. Send one polar report when they are done.'))
+        r['steps'] = ['a']
+        r['instructions'] = 'a'
+        self.assertIn('Do it now. Send one polar report when it is done.', notify.line(r))
+
+    def test_revise_with_note(self):
+        r = {**self.BASE, 'status': 'revise', 'instructions': 'Falta C', 'respond_summary': 'pidió cambios',
+             'respond_note': 'Falta C'}
+        self.assertEqual(notify.line(r), (
+            'Polar (respuesta): on card c1 «Plan» the owner pidió cambios. Nota: Falta C. '
+            'Write a new card with polar ask … --replaces c1.'))
+
+    def test_questions_revise_keeps_given_answers(self):
+        r = {**self.BASE, 'kind': 'questions', 'status': 'revise', 'respond_summary': 'pidió cambios',
+             'respond_note': 'otra', 'instructions': 'otra\n\nRespuestas ya dadas: 1 = Sí.'}
+        self.assertIn('Nota: otra\n\nRespuestas ya dadas: 1 = Sí.. Write a new card', notify.line(r))
+
+    def test_report_ok_and_resume_with_note(self):
+        r = {**self.BASE, 'kind': 'report', 'status': 'chosen', 'chosen_option': 'ok', 'respond_note': 'mira X',
+             'respond_summary': 'eligió «ok»'}
+        self.assertEqual(notify.line(r), (
+            'Polar (respuesta): on report c1 «Plan» the owner marked it seen. Nota: mira X. '
+            'Read the note and act on it if it asks something.'))
+        r.update(chosen_option='resume', respond_summary='eligió «resume»')
+        self.assertNotIn('Act on it', notify.line(r))
+        self.assertIn('eligió «resume»', notify.line(r))
+
+    def test_answered_with_note(self):
+        r = {**QUESTIONS, 'respond_summary': 'eligió 1) Sí, 2) 5 mil', 'respond_note': 'ojo con X'}
+        text = notify.line(r)
+        self.assertTrue(text.startswith(
+            'Polar (respuesta): on card abc «Alertas» the owner eligió 1) Sí, 2) 5 mil. Nota: ojo con X. '
+            'Polar (info): tus preguntas «Alertas» → 1. '))
+        self.assertNotIn('; nota:', text)
+
+    def test_without_note_lines_stay(self):
+        r = {**self.BASE, 'status': 'chosen', 'chosen_option': 'b', 'respond_summary': 'eligió 2) B'}
+        self.assertEqual(notify.line(r), notify.line({k: v for k, v in r.items() if k != 'respond_summary'}))
+        self.assertTrue(notify.line(r).startswith('Polar (info): your request c1'))
+
+    def test_unrelated_status_keeps_plain_line(self):
+        r = {**self.BASE, 'status': 'discarded', 'respond_note': 'x'}
+        self.assertIn('descartado', notify.line(r))
+
+
 class PolarNotifyTest(unittest.TestCase):
     def test_answered_is_done(self):
         self.assertIn('answered', notify.DONE)
