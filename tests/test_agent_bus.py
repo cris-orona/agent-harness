@@ -4284,6 +4284,27 @@ class ServerStartDirTest(unittest.TestCase):
         self.assertEqual(self.cmds, [])  # no ssh: nothing checked, made or trusted
         self.assertFalse(os.path.exists(self.cfg))
 
+    def test_root_starts_in_work_with_no_ssh(self):
+        """"/" has no trust either: the daily `claude -p` rows start there. It is the home case, not an outside
+        folder: "$HOME/work" with no `[ -d ]` check, nothing made and nothing trusted."""
+        os.symlink('/', os.path.join(self.work, 'root-link'))  # a link under ~/work to "/" is "/"
+        for cwd in ('/', '//', '/.', '/..', os.path.join(self.work, 'root-link')):
+            self.assertEqual(bus.server_start_dir(cwd), ('"$HOME/work"', False), cwd)
+        self.assertEqual(self.cmds, [])
+        self.assertFalse(os.path.exists(self.cfg))
+
+    def test_an_outside_folder_needs_the_exact_answer(self):
+        """Only the answer "here" (a trailing newline is fine) keeps an outside folder; any other text ending in
+        "here" starts in ~/work."""
+        outside = os.path.join(self.home, 'tools')
+        os.makedirs(outside)
+        for out in ('here', 'here\n', '  here  \n'):
+            bus.ssh = lambda cmd, timeout=40, out=out: (0, out)
+            self.assertEqual(bus.server_start_dir(outside), (shlex.quote(outside), False), out)
+        for out in ('nothere', 'not here', 'motd\nhere', 'here\nhere'):
+            bus.ssh = lambda cmd, timeout=40, out=out: (0, out)
+            self.assertEqual(bus.server_start_dir(outside), ('"$HOME/work"', False), out)
+
     def test_an_existing_outside_folder_is_kept_as_is(self):
         """The session needs its own folder and CLAUDE.md. Only a `[ -d ]` check: nothing made, nothing trusted."""
         kept = [os.path.join(self.home, 'other-dir'), os.path.join(self.home, 'tools'),

@@ -1803,12 +1803,12 @@ def server_start_dir(cwd):
     home = os.path.expanduser("~")
     real = os.path.realpath(cwd) if cwd and cwd.startswith("/") else ""
     work = os.path.join(home, "work")
-    if not real or real == home:
+    if not real or real in (home, "/"):  # "/" has no trust either (daily `claude -p` rows start there)
         return '"$HOME/work"', False
     q = shlex.quote(real)
     if not (real == work or real.startswith(work + os.sep)):
         rc, out = ssh(f"[ -d {q} ] && echo here")
-        here = rc == 0 and isinstance(out, str) and out.strip().endswith("here")
+        here = rc == 0 and isinstance(out, str) and out.strip() == "here"
         return (q if here else '"$HOME/work"'), False
     rc, out = ssh(f'if [ -d {q} ]; then echo here; else mkdir -p {q} && echo made; fi; '
                   f'"$HOME/.local/bin/agent-bus" trust {q} >/dev/null 2>&1; true')
