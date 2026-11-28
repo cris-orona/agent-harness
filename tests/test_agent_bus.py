@@ -30,6 +30,17 @@ class BusBase(unittest.TestCase):
         self.c.close()
         self.tmp.cleanup()
 
+    def with_transcripts(self):
+        """Each session has a transcript here. A laptop resume needs one since 2026-11-26 (no_transcript_stop), and
+        the test ids have none in ~/.claude/projects."""
+        def tf(sid):
+            p = os.path.join(self.tmp.name, f'{sid}.jsonl')
+            open(p, 'a').close()
+            return p
+        p = mock.patch.object(bus, 'transcript_file', tf)
+        p.start()
+        self.addCleanup(p.stop)
+
     def hook(self, payload, raw=None):
         env = dict(os.environ, HERDR_PANE_ID='w1:p1')
         r = subprocess.run([sys.executable, str(PATH), 'hook'], input=raw if raw is not None else json.dumps(payload),
@@ -176,6 +187,10 @@ class BusTest(BusBase):
 
 
 class ParkTest(BusBase):
+    def setUp(self):
+        super().setUp()
+        self.with_transcripts()
+
     def repo(self, dirty=False):
         d = os.path.join(self.tmp.name, 'wt')
         subprocess.run(['git', 'init', '-q', d], check=True)
@@ -4771,6 +4786,7 @@ class FreshWakeTest(BusBase):
 
     def setUp(self):
         super().setUp()
+        self.with_transcripts()
         self.saved = {k: getattr(bus, k) for k in self.PATCHED}
         self.saved_fresh = bus.FRESH_AFTER_S
         self.saved_env = {k: os.environ.pop(k, None) for k in self.ENV}
@@ -5499,6 +5515,7 @@ class StartQuestionTest(BusBase, QuestionHelpers):
 
     def setUp(self):
         super().setUp()
+        self.with_transcripts()
         saved = (bus.herdr, bus.schedule_tab_close, bus.time)
         self.addCleanup(lambda: [setattr(bus, k, v) for k, v in zip(('herdr', 'schedule_tab_close', 'time'), saved)])
 
@@ -6378,3 +6395,81 @@ class QuestionReviewTest(DeliverBase, QuestionHelpers):
     def test_a_held_session_that_got_a_text_since_is_first_again(self):
         self.add_event('wake', 2, A)  # it ran after the card: the question of the card is gone
         self.assertEqual(self.wake_order({A: 'trust-question-card', B: 'start-question-card'}), [A, NEW, B])
+
+
+class NoTranscriptWakeTest(BusBase):
+    """2026-11-26: session da5f09e6 ran in a VM (cwd /home/me.guest) and its hooks registered it as a laptop
+    session. Its transcript is only in the VM, so a resume here opened a tab with the trust question (a card to the
+    owner) and then «No conversation found». Now the laptop opens no tab and sends no card: the waits close, and a
+    delivery that met one goes to the router at its next try."""
+    repo, fake_herdr, park, msg = ParkTest.repo, ParkTest.fake_herdr, ParkTest.park, ParkTest.msg
+    VM = '/home/me.guest'
+
+    def setUp(self):
+        super().setUp()
+        self.cards = []
+        for name, f in (('transcript_file', lambda sid: None),
+                        ('polar_trust_card', lambda *a, **k: self.cards.append(('trust', a)) or True),
+                        ('polar_question_card', lambda *a, **k: self.cards.append(('question', a)) or True)):
+            p = mock.patch.object(bus, name, f)
+            p.start()
+            self.addCleanup(p.stop)
+        saved = (bus.herdr, bus.schedule_tab_close, bus.time)
+        self.addCleanup(lambda: [setattr(bus, k, v) for k, v in zip(('herdr', 'schedule_tab_close', 'time'), saved)])
+
+    def in_vm(self):
+        with self.c:
+            self.c.execute("UPDATE sessions SET cwd=? WHERE session_id=?", (self.VM, A))
+
+    def started(self, calls):
+        return [c for c in calls if c[:2] in (('tab', 'create'), ('pane', 'run'))]
+
+    def test_wake_opens_no_tab_sends_no_card_and_closes_the_waits(self):
+        calls = self.park(['person:Alex', 'time:+3h'])
+        self.in_vm()
+        bus.match_slack(self.c, [self.msg(text='approved')])
+        res = bus.wake(self.c, 2)
+        self.assertEqual(len(res), 1, res)
+        self.assertTrue(res[0].startswith('failed: '), res)
+        self.assertIn('no transcript on this machine', res[0])
+        self.assertEqual(self.started(calls), [])
+        self.assertEqual(self.cards, [])
+        self.assertEqual(self.c.execute("SELECT count(*) FROM waits WHERE session_id=? AND cancelled_at IS NULL",
+                                        (A,)).fetchone()[0], 0)
+        ev = self.c.execute("SELECT data FROM events WHERE session_id=? AND type='wake-no-transcript'", (A,)).fetchall()
+        self.assertEqual([json.loads(r['data']) for r in ev], [{'cwd': self.VM, 'cancelled': 2}])
+        self.assertEqual(bus.wake(self.c, 2), [])  # nothing is due: no second try, no second event
+
+    def test_a_running_session_still_gets_the_text(self):
+        calls = self.park(['person:Alex'])
+        bus.match_slack(self.c, [self.msg(text='approved')])
+        with mock.patch.object(bus, 'live_agent_panes', lambda: {A: 'w4:p5'}), \
+                mock.patch.object(bus, 'deliver_pane', lambda pane, text, stash=False: 0):
+            res = bus.wake(self.c, 2)
+        self.assertTrue(res[0].startswith('ok: '), res)
+        self.assertIn('typed the resume text', res[0])
+        self.assertEqual(self.started(calls), [])
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='wake-no-transcript'").fetchone()[0], 0)
+
+    def test_a_polar_answer_for_it_goes_to_the_router_and_sends_no_card(self):
+        self.repo()
+        calls = self.fake_herdr()
+        self.in_vm()
+        with self.c:  # the incident: the session had ended in the VM, then its Polar card got an answer
+            self.c.execute("UPDATE sessions SET ended_at=? WHERE session_id=?", (bus.now(), A))
+        did, _ = bus.delivery_add(self.c, A, 'Polar (info): your request d5197c860bf4', ref='polar:d5197c860bf4',
+                                  wait='polar:d5197c860bf4', source='polar')
+        row = lambda: dict(self.c.execute('SELECT * FROM deliveries WHERE id=?', (did,)).fetchone())
+        first = bus.delivery_try(self.c, row())
+        self.assertFalse(first[0], first)
+        self.assertIsNone(row()['done_at'])
+        second = bus.delivery_try(self.c, row())
+        self.assertTrue(second[0], second)
+        self.assertIn('router inbox', second[1])
+        self.assertIsNotNone(row()['done_at'])
+        with open(os.environ['AGENT_BUS_INBOX']) as fh:
+            self.assertIn(f'agent-bus deliver {did} (polar) for session {A}', fh.read())
+        self.assertEqual(self.started(calls), [])
+        self.assertEqual(self.cards, [])
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE session_id=? AND type='wake-no-transcript'",
+                                        (A,)).fetchone()[0], 1)

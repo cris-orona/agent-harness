@@ -4273,6 +4273,18 @@ def fresh_finish(c, sid, new, used_ids, parked_s, msg, sets=None):
     return True, f"{sid} -> {new} (fresh session from the note; parked {hours} h; {msg})", False
 
 
+def no_transcript_stop(c, sid, s):
+    """Cancel the waits of a session that cannot resume here (transcript on another machine). Returns the message.
+    A delivery that met one of these waits goes to the router at its next try (its wait is cancelled)."""
+    cwd = (s["cwd"] if s else "") or ""
+    with c:
+        n = c.execute("UPDATE waits SET cancelled_at=? WHERE session_id=? AND cancelled_at IS NULL AND woken_at IS NULL",
+                      (now(), sid)).rowcount
+        event(c, sid, "wake-no-transcript", {"cwd": cwd, "cancelled": n})
+    log_line(f"resume {sid[:8]} skipped: no transcript on this machine (cwd {cwd}); {n} waits cancelled")
+    return f"{sid}: no transcript on this machine (cwd {cwd}); {n} waits cancelled, no tab"
+
+
 def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
     if s and s["host"] and s["host"] != "local":
         return wake_remote(c, sid, s, wait_rows, ready_timeout, poll)
@@ -4298,6 +4310,10 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
         mark_woken(c, sid, rows, {"pane": live}, {"pane": live, "wait": rows[0]["id"], "summary": summ, "live": True},
                    t0)
         return True, f"{sid} runs in {live}: typed the resume text"
+    if not transcript_file(sid):  # `claude --resume <sid>` reads only ~/.claude/projects of this machine
+        # 2026-11-26: a session that ran inside a VM (cwd /home/<user>.guest) has its transcript in the VM. A resume
+        # here opened a tab with a trust question, then «No conversation found». No tab, no card: close its waits.
+        return False, no_transcript_stop(c, sid, s)
     moved, why = move_to_server(c, sid, s)
     if moved:
         s = c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
