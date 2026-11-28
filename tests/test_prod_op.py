@@ -213,5 +213,265 @@ class ExplainFileTest(ProdOpTest):
         self.assertIn('--explain-file', p.stdout)
 
 
+class LanesTest(unittest.TestCase):
+    """Lanes A/B/C, in process, with a fake Polar and a toy kind that has a lane rule and an undo."""
+
+    def setUp(self):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader('prod_op_lanes', str(TOOL))
+        spec = importlib.util.spec_from_loader('prod_op_lanes', loader)
+        self.P = P = importlib.util.module_from_spec(spec)
+        loader.exec_module(P)
+        self.tmp = tempfile.TemporaryDirectory()
+        t = self.t = Path(self.tmp.name)
+        P.STATE, P.OPS, P.LEDGER = t, t / 'ops', t / 'ledger.jsonl'
+        P.SCRIPT_ROOT = t / 'tasks'
+        P.SCRIPT_ROOT.mkdir()
+        P.OPS.mkdir()
+        st = self.st = {'value': True, 'cards': {}, 'writes': []}
+
+        def build(a, op_dir):
+            spec = {'kind': 'toy', 'word': a.word, 'value': a.word == 'on', 'before': st['value']}
+            return spec, f'toy {a.word}', f'dry: {a.word}\n', f'Toy {a.word}'
+
+        def apply(spec, op_dir, polar_id):
+            st['writes'].append(('apply', spec['value'], polar_id))
+            st['value'] = spec['value']
+            return 0, 'applied\n'
+
+        def lane(spec, op_dir):
+            return {'off': ('A', 'turn it off'), 'on': ('B', 'turn it on'), 'later': ('C', 'later')}.get(
+                spec['word'], ('A', 'turn it off'))
+
+        def undo(spec, op_dir, polar_id):
+            st['writes'].append(('undo', spec['before'], polar_id))
+            st['value'] = spec['before']
+            return 0, 'undone\n'
+
+        P.register_kind('toy', build, apply, lambda k: k.add_argument('--word', required=True), lane=lane, undo=undo)
+        self.apply_fn, self.undo_fn = apply, undo
+
+        def polar(args):
+            if args[0] == 'status':
+                return st['cards'][args[1]]
+            cid = 'c%03d' % (len(st['cards']) + 1)
+            st['cards'][cid] = {'title': args[args.index('--title') + 1], 'status': 'shown', 'chosen_option': None,
+                                'options': [args[i + 1] for i, x in enumerate(args) if x == '--option'],
+                                'label': args[args.index('--requester-label') + 1]}
+            return {'id': cid}
+
+        P.polar, P.own_requester = polar, (lambda: 'sid tmux')
+        self.env = os.environ.pop('PROD_OP_LANES', None)
+
+    def tearDown(self):
+        os.environ.pop('PROD_OP_LANES', None)
+        if self.env is not None:
+            os.environ['PROD_OP_LANES'] = self.env
+        self.tmp.cleanup()
+
+    def req(self, *extra):
+        f = self.t / 'e.md'
+        f.write_text('# What it does\nTurns it off.\n# Who it affects / what it sends\nNobody.\n# Real example\nX.\n'
+                     '# How to undo\n' + 'Turn it on again. ' * 12)
+        return self.P.main(['request', *extra, '--why', 'test', '--explain-file', str(f)])
+
+    def ops(self):
+        return [json.loads((d / 'op.json').read_text()) for d in sorted(self.P.OPS.iterdir())]
+
+    def op_path(self, op):
+        return self.P.OPS / op['id'] / 'op.json'
+
+    def a_op_with_undo_chosen(self):
+        self.assertEqual(self.req('toy', '--word', 'off'), 0)
+        op = self.ops()[0]
+        self.st['cards'][op['notice_id']].update(status='chosen', chosen_option='undo')
+        return op
+
+    def test_lane_a_runs_at_once_with_notice_and_undo_once(self):
+        P, st = self.P, self.st
+        self.assertEqual(self.req('toy', '--word', 'off'), 0)
+        op = self.ops()[0]
+        self.assertEqual((op['spec']['lane'], op['state']), ('A', 'done'))
+        self.assertEqual(len(st['writes']), 1)
+        card = st['cards'][op['notice_id']]
+        self.assertEqual(card['options'], ['ok:Looks fine', 'undo:Undo'])
+        self.assertIn('(A, ran)', card['title'])
+        self.assertEqual(P.main(['undo', op['id']]), 2)   # no Undo yet
+        self.assertEqual(P.main(['run', op['id']]), 2)    # never through run
+        card.update(status='chosen', chosen_option='undo')
+        self.assertEqual(P.main(['undo', op['id']]), 0)
+        self.assertEqual(len(st['writes']), 2)
+        self.assertEqual(st['writes'][1][:2], ('undo', True))
+        self.assertEqual(P.main(['undo', op['id']]), 2)   # once
+
+    def test_lane_b_and_c_need_a_go_card(self):
+        self.assertEqual(self.req('toy', '--word', 'on'), 0)
+        self.assertEqual(self.req('toy', '--word', 'later'), 0)
+        ops = self.ops()
+        self.assertEqual(sorted(o['spec']['lane'] for o in ops), ['B', 'C'])
+        self.assertEqual(self.st['writes'], [])
+        by = {o['spec']['lane']: self.st['cards'][o['polar_id']] for o in ops}
+        self.assertIn('(B)', by['B']['title'])
+        self.assertEqual(by['B']['label'], 'prod-op B toy')
+        self.assertTrue(by['C']['title'].startswith('Production: '))
+
+    def test_a_kind_without_undo_is_not_lane_a(self):
+        del self.P.UNDO['toy']
+        self.assertEqual(self.req('toy', '--word', 'off'), 0)
+        op = self.ops()[0]
+        self.assertEqual((op['spec']['lane'], op['state']), ('B', 'pending'))
+        self.assertEqual(self.st['writes'], [])
+
+    def test_money_words_beat_the_kind_rule(self):
+        self.assertEqual(self.req('toy', '--word', 'payout'), 0)
+        op = self.ops()[0]
+        self.assertEqual((op['spec']['lane'], op['state']), ('C', 'pending'))
+        self.assertEqual(self.st['writes'], [])
+
+    def test_lanes_off_switch_sends_all_to_c(self):
+        os.environ['PROD_OP_LANES'] = 'off'
+        self.assertEqual(self.req('toy', '--word', 'off'), 0)
+        self.assertEqual(self.ops()[0]['spec']['lane'], 'C')
+        self.assertEqual(self.st['writes'], [])
+
+    def test_daily_cap_and_failures_close_lane_a(self):
+        P = self.P
+        today = P.now()
+        P.LEDGER.write_text(''.join(json.dumps({'at': today, 'event': 'start', 'lane': 'A', 'kind': 'toy'}) + '\n'
+                                    for _ in range(P.A_DAILY_MAX)))
+        self.assertEqual(self.req('toy', '--word', 'off'), 0)
+        spec = self.ops()[0]['spec']
+        self.assertEqual(spec['lane'], 'B')
+        self.assertIn('cap', spec['lane_rule'])
+        P.LEDGER.write_text(''.join(json.dumps({'at': today, 'event': 'failed', 'lane': 'A', 'kind': 'toy'}) + '\n'
+                                    for _ in range(P.A_FAIL_MAX)))
+        self.assertIn('failed', P.a_guard('toy'))
+
+    def test_script_lanes_by_words_and_carril_file(self):
+        body = 'case "$1" in dry) ;; apply) psql -c "update rules set x=1" ;; undo) ;; esac\n'
+        for name, text, carril in (('s-b', body, 'B'), ('s-nocarril', body, None),
+                                   ('s-money', body.replace('rules', 'payout_lines'), 'B')):
+            f = self.P.SCRIPT_ROOT / name
+            f.mkdir()
+            (f / 'run.sh').write_text(text)
+            if carril:
+                (f / 'CARRIL').write_text(carril)
+            self.assertEqual(self.req('script', '--name', name), 0)
+        lanes = {o['spec']['name']: o['spec']['lane'] for o in self.ops()}
+        self.assertEqual(lanes, {'s-b': 'B', 's-nocarril': 'C', 's-money': 'C'})
+
+    def test_extra_c_words_from_the_env(self):
+        import importlib.machinery, importlib.util
+        os.environ['PROD_OP_C_WORDS'] = 'zebra'
+        try:
+            loader = importlib.machinery.SourceFileLoader('prod_op_cw', str(TOOL))
+            m = importlib.util.module_from_spec(importlib.util.spec_from_loader('prod_op_cw', loader))
+            loader.exec_module(m)
+        finally:
+            os.environ.pop('PROD_OP_C_WORDS')
+        self.assertTrue(m.C_WORDS.search('a zebra step'))
+        self.assertFalse(self.P.C_WORDS.search('a zebra step'))
+
+    def test_failed_lane_a_run_sends_failed_notice_and_ledger_row(self):
+        P = self.P
+
+        def boom(*a):
+            raise P.Refuse('db down')
+        P.APPLY['toy'] = boom
+        self.assertEqual(self.req('toy', '--word', 'off'), 1)
+        op = self.ops()[0]
+        self.assertEqual(op['state'], 'failed')
+        self.assertIn('(A, failed)', self.st['cards'][op['notice_id']]['title'])
+        self.assertTrue(any(r.get('event') == 'failed' and r.get('lane') == 'A' for r in P.ledger_rows()))
+
+    def test_undo_refuses_an_edited_op(self):
+        op = self.a_op_with_undo_chosen()
+        op['spec']['before'] = False   # someone edits what undo writes back
+        self.op_path(op).write_text(json.dumps(op))
+        self.assertEqual(self.P.main(['undo', op['id']]), 2)
+        self.assertEqual(len(self.st['writes']), 1)
+        self.assertNotIn('undo_state', json.loads(self.op_path(op).read_text()))
+
+    def test_crash_after_the_write_keeps_the_op_and_its_undo(self):
+        P = self.P
+        real_ledger = P.ledger
+
+        def ledger(entry):
+            if entry.get('event') == 'notice':
+                raise KeyError('crash after the write')
+            real_ledger(entry)
+        P.ledger = ledger
+        with self.assertRaises(KeyError):
+            self.req('toy', '--word', 'off')
+        P.ledger = real_ledger
+        self.assertEqual(len(self.st['writes']), 1)
+        op = self.ops()[0]
+        self.assertEqual(op['state'], 'done')
+        self.st['cards'][op['notice_id']].update(status='chosen', chosen_option='undo')
+        self.assertEqual(P.main(['undo', op['id']]), 0)
+        self.assertEqual(len(self.st['writes']), 2)
+
+    def test_ctrl_c_during_the_write_keeps_the_op(self):
+        P = self.P
+
+        def interrupted(*a):
+            raise KeyboardInterrupt
+        P.APPLY['toy'] = interrupted
+        with self.assertRaises(KeyboardInterrupt):
+            self.req('toy', '--word', 'off')
+        self.assertEqual(self.ops()[0]['state'], 'interrupted')
+
+    def test_notice_crash_is_recorded_and_keeps_the_op(self):
+        P = self.P
+        real = P.polar
+
+        def polar(args):
+            if args[:2] == ['ask', 'decision']:
+                raise KeyError('id')
+            return real(args)
+        P.polar = polar
+        self.assertEqual(self.req('toy', '--word', 'off'), 0)
+        op = self.ops()[0]
+        self.assertEqual(op['state'], 'done')
+        self.assertIn('KeyError', op['notice_error'])
+
+    def test_failed_undo_can_be_retried_once_it_works(self):
+        P = self.P
+        op = self.a_op_with_undo_chosen()
+
+        def down(*a):
+            raise P.Refuse('db down')
+        P.UNDO['toy'] = down
+        self.assertEqual(P.main(['undo', op['id']]), 1)
+        self.assertEqual(json.loads(self.op_path(op).read_text())['undo_state'], 'failed')
+        P.UNDO['toy'] = self.undo_fn
+        self.assertEqual(P.main(['undo', op['id']]), 0)
+        self.assertEqual(json.loads(self.op_path(op).read_text())['undo_state'], 'done')
+        self.assertEqual(P.main(['undo', op['id']]), 2)   # done: no third write
+        self.assertEqual(len(self.st['writes']), 2)
+
+    def test_daily_cap_check_holds_a_lock(self):
+        P = self.P
+        import fcntl
+        seen = []
+        real = P.a_guard
+
+        def a_guard(kind, rows=None):
+            with open(P.STATE / 'lane-a.lock', 'a') as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    seen.append('free')
+                except BlockingIOError:
+                    seen.append('held')
+            return real(kind, rows)
+        P.a_guard = a_guard
+        self.assertEqual(self.req('toy', '--word', 'off'), 0)
+        self.assertEqual(seen, ['held'])
+
+    def test_list_by_lane(self):
+        self.assertEqual(self.req('toy', '--word', 'off'), 0)
+        self.assertEqual(self.P.main(['list', '--lane', 'A']), 0)
+
+
 if __name__ == '__main__':
     unittest.main()

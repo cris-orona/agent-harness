@@ -3,7 +3,17 @@
 
   prod-op request script --name DIR --why "..." --explain-file FILE   # $PROD_OP_SCRIPT_ROOT/DIR/run.sh, modes: dry | apply
   prod-op run ID                                     # only after Go in Polar; runs once
-  prod-op show ID | list
+  prod-op undo ID                                    # lane A only, after the owner picks Undo on its notice card
+  prod-op show ID | list [--lane A|B|C]
+
+Lanes (fixed rules in prod-op; the agent cannot choose one; PROD_OP_LANES=off puts every step in C):
+  A  runs at once, then the owner gets a notice card with Undo. Only a plugin kind can be lane A: it registers a
+     `lane` function that answers "A" and an `undo` function (see Plugins). At most A_DAILY_MAX a day (counted
+     under a lock); A_FAIL_MAX failed A runs of one kind in 7 days send that kind back to a card lane.
+  B  one Go card per step, marked "(B)" so the approval app can group them: a plugin kind whose `lane` function says
+     B, and a script folder with a CARRIL file that says B and an `undo` mode in run.sh.
+  C  one Go card, as before: everything else, and always a step whose spec or files name money, messages or
+     deletion (C_WORDS; PROD_OP_C_WORDS adds one more regex). C is the default.
 
 Every `request` needs `--explain-file FILE`, a Markdown text for the owner with four headings (any `#` level):
 "What it does", "Who it affects / what it sends", "Real example", "How to undo" (the Spanish set when
@@ -23,14 +33,17 @@ PROD_OP_TMUX (tmux path if it is not on PATH), AGENT_BUS_LANG (en or es: the own
 
 Plugins: PROD_OP_PLUGINS=<dir>. prod-op imports each <dir>/*.py in name order and calls its `register(op)`.
 `op` is this module. A plugin adds one kind with
-  op.register_kind(name, build, apply, add_args=None)
+  op.register_kind(name, build, apply, add_args=None, lane=None, undo=None)
   build(args, op_dir)             -> (spec, summary, dry_text, detail); spec is a dict with 'kind': name;
                                      raise op.Refuse('text') to refuse the request
   apply(spec, op_dir, polar_id)   -> (exit_code, output_text); runs only after the owner's Go
   add_args(parser)                -> add the kind's own options to its `request <name>` parser
+  lane(spec, op_dir)              -> optional: ("A"|"B"|"C", rule text); no function means lane C
+  undo(spec, op_dir, polar_id)    -> optional, needed for lane A: (exit_code, output_text) that puts it back
 `--why`, `--requester` and `--requester-label` exist for every kind.
 """
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -83,6 +96,14 @@ SCRIPT_ROOT = Path(os.environ.get('PROD_OP_SCRIPT_ROOT') or HOME / '.local/share
 SCRIPT_MAX_BYTES = 2_000_000
 TAIL = 40
 GO_HOURS = 12            # a Go older than this does not run
+A_DAILY_MAX = 20
+A_FAIL_MAX = 2           # failed A runs of one kind in 7 days: that kind goes to a card lane
+NOTICE_HOURS = 24
+C_WORDS = re.compile(
+    r'(pay|pago|payout|invoice|factur|settle|liquid|transfer|cobro|cargo|charge|refund|deduc|penal|retenc|hold|'
+    r'balance|saldo|whatsapp|twilio|sms|e-?mail|correo|chat\.postmessage|chat_postmessage|slack_send|send_message|'
+    r'notif|mensaje|message|envia|enviar|reenv|resend|blast|broadcast|delete|drop\s|truncate|borra|purge|archive'
+    + (r'|' + os.environ['PROD_OP_C_WORDS'] if os.environ.get('PROD_OP_C_WORDS') else '') + r')', re.I)
 # add your own token patterns here; matches are hidden from every printed or stored output
 _SECRET = r'(gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]+)'
 if os.environ.get('PROD_OP_SECRET_EXTRA'):
@@ -95,12 +116,31 @@ TEXTS = {
            'why_err': '--why: one plain line for the owner',
            'script_detail': 'Script {name}, files: {names}. Read it first: prod-op show ID',
            'dry_head': 'Dry run (first 20 lines)', 'no_output': '(no output)', 'files_head': 'Files',
-           'read_first': 'Read first:'},
+           'read_first': 'Read first:', 'a_ok_title': 'Production (A, ran): ', 'a_fail_title': 'Production (A, failed): ',
+           'a_ok_line': 'Done without a Go by a fixed rule: ', 'a_fail_line': 'Failed; nothing changed, or check it: ',
+           'a_section': '## Lane A\nIt ran without a Go because the rule "{rule}" allows it. ',
+           'a_undo': '"Undo" puts it back.', 'a_failed': 'It failed: read the output.',
+           'a_result': '## Result', 'see': 'See: prod-op show', 'ok': 'Looks fine', 'undo': 'Undo', 'check': 'I will check it',
+           'noted': 'Noted',
+           'r_off': 'lanes are off (PROD_OP_LANES=off)', 'r_words': 'names "{w}" (money, messages or deletion)',
+           'r_script_b': 'script with CARRIL B and an undo mode', 'r_script_c': 'script without CARRIL B or without an undo mode',
+           'r_no_rule': 'kind without a lane rule', 'r_a_needs_undo': 'lane A needs an undo function',
+           'r_closed': 'lane A is closed: {why}', 'cap': 'cap of {n} A steps today', 'fails': '{n} failed A runs of {kind} in 7 days'},
     'es': {'title': 'Producción: ', 'exact': 'Cambio exacto: ', 'go': 'Correr en producción', 'no': 'No correr',
            'why_err': '--why: one plain line in Spanish for the owner',
            'script_detail': 'Script {name}, archivos: {names}. Ver antes: prod-op show ID',
            'dry_head': 'Prueba en seco (primeras 20 líneas)', 'no_output': '(sin salida)', 'files_head': 'Archivos',
-           'read_first': 'Ver antes:'},
+           'read_first': 'Ver antes:', 'a_ok_title': 'Producción (A, ya corrió): ', 'a_fail_title': 'Producción (A, falló): ',
+           'a_ok_line': 'Hecho sin Go por regla fija: ', 'a_fail_line': 'Falló; no cambió nada o revisa: ',
+           'a_section': '## Carril A\nCorrió sin Go porque la regla «{rule}» lo permite. ',
+           'a_undo': '«Deshacer» lo regresa a como estaba.', 'a_failed': 'Falló: revisa la salida.',
+           'a_result': '## Resultado', 'see': 'Ver: prod-op show', 'ok': 'Está bien', 'undo': 'Deshacer', 'check': 'Lo reviso',
+           'noted': 'Enterado',
+           'r_off': 'carriles apagados (PROD_OP_LANES=off)', 'r_words': 'nombra «{w}» (dinero, mensajes o borrado)',
+           'r_script_b': 'script con CARRIL B y modo undo', 'r_script_c': 'script sin CARRIL B o sin modo undo',
+           'r_no_rule': 'tipo sin regla de carril', 'r_a_needs_undo': 'el carril A necesita una función undo',
+           'r_closed': 'el carril A está cerrado: {why}', 'cap': 'tope de {n} pasos A hoy',
+           'fails': '{n} fallos A de {kind} en 7 días'},
 }
 
 
@@ -212,14 +252,20 @@ def apply_script(spec, op_dir, polar_id):
 BUILD = {'script': build_script}
 APPLY = {'script': apply_script}
 ARGS = {'script': lambda k: k.add_argument('--name', required=True)}
+LANE = {}   # kind -> lane(spec, op_dir) from a plugin; the script kind has its own rule in choose_lane
+UNDO = {}   # kind -> undo(spec, op_dir, polar_id); a kind needs one to be lane A
 
 
-def register_kind(name, build, apply, add_args=None):
+def register_kind(name, build, apply, add_args=None, lane=None, undo=None):
     """Plugin API: add a request kind. See the module doc."""
     if name in BUILD:
         raise ValueError(f'prod-op kind already registered: {name}')
     BUILD[name], APPLY[name] = build, apply
     ARGS[name] = add_args or (lambda k: None)
+    if lane:
+        LANE[name] = lane
+    if undo:
+        UNDO[name] = undo
 
 
 def load_plugins():
@@ -232,6 +278,84 @@ def load_plugins():
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         mod.register(sys.modules[__name__])
+
+
+# ---------- lanes ----------
+
+def lanes_on():
+    return (os.environ.get('PROD_OP_LANES') or 'on').strip().lower() not in ('off', '0', 'no', 'false')
+
+
+def ledger_rows():
+    try:
+        lines = LEDGER.read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for l in lines:
+        try:
+            out.append(json.loads(l))
+        except ValueError:
+            continue
+    return out
+
+
+def a_guard(kind, rows=None):
+    """'' when lane A is open for this kind, else why it is closed (the step then goes to its card lane)."""
+    rows = ledger_rows() if rows is None else rows
+    today = now()[:10]
+    ran = sum(1 for r in rows if r.get('event') == 'start' and r.get('lane') == 'A' and str(r.get('at', ''))[:10] == today)
+    if ran >= A_DAILY_MAX:
+        return txt('cap', n=A_DAILY_MAX)
+    week = datetime.now(timezone.utc).timestamp() - 7 * 86400
+    fails = 0
+    for r in rows:
+        if r.get('event') == 'failed' and r.get('lane') == 'A' and r.get('kind') == kind:
+            try:
+                at = datetime.strptime(r['at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc).timestamp()
+            except (KeyError, ValueError):
+                continue
+            if at >= week:
+                fails += 1
+    if fails >= A_FAIL_MAX:
+        return txt('fails', n=fails, kind=kind)
+    return ''
+
+
+def choose_lane(spec, op_dir):
+    """(lane, rule) from fixed rules. A step that fits no rule of A or B is C."""
+    if not lanes_on():
+        return 'C', txt('r_off')
+    kind = spec['kind']
+    if kind == 'script':
+        snap = op_dir / 'snapshot'
+        for rel in sorted(spec['files']):
+            m = C_WORDS.search((snap / rel).read_text(errors='replace'))
+            if m:
+                return 'C', f'{rel} ' + txt('r_words', w=m.group(0))
+        try:
+            carril = (snap / 'CARRIL').read_text().strip().upper()
+        except OSError:
+            carril = ''
+        run_sh = (snap / 'run.sh').read_text(errors='replace')
+        if carril == 'B' and re.search(r'\bundo\b', run_sh):
+            return 'B', txt('r_script_b')
+        return 'C', txt('r_script_c')
+    if kind not in LANE:
+        return 'C', txt('r_no_rule')
+    m = C_WORDS.search(canon(spec))
+    if m:
+        return 'C', txt('r_words', w=m.group(0))
+    lane, rule = LANE[kind](spec, op_dir)
+    if lane not in ('A', 'B', 'C'):
+        return 'C', txt('r_no_rule')
+    if lane == 'A':
+        if kind not in UNDO:
+            return 'B', txt('r_a_needs_undo')
+        why = a_guard(kind)
+        if why:
+            return 'B', txt('r_closed', why=why)
+    return lane, rule
 
 
 # ---------- state + Polar ----------
@@ -302,6 +426,15 @@ def card_text(explain, dry, files, op_id):
             + '\n```\n\n## ' + txt('files_head') + f'\n{files}\n\n' + txt('read_first') + f' prod-op show {op_id}\n')
 
 
+def lane_lock():
+    """An exclusive lock on the state folder, held from the lane A check until the A run is logged, so two
+    requests at the same time cannot both pass the daily cap. Close the returned file to release it."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    f = open(STATE / 'lane-a.lock', 'a')
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
 def cmd_request(a):
     explain = read_explain(getattr(a, 'explain_file', None))
     why = ' '.join((a.why or '').split())
@@ -311,11 +444,21 @@ def cmd_request(a):
     d = OPS / op_id
     d.mkdir(parents=True, exist_ok=False)
     os.chmod(d, 0o700)
+    lock = None
     try:
         spec, summary, dry, detail = BUILD[a.kind](a, d)
+        lock = lane_lock()
+        lane, rule = choose_lane(spec, d)
+        if lane != 'A':
+            lock.close()
+            lock = None
+        spec['lane'], spec['lane_rule'] = lane, rule
         h = spec_hash(spec)
         (d / 'dry.out').write_text(redact(dry))
-        title = f'{txt("title")}{summary} · {h[:10]}'
+        requester = f'prod-op {op_id} {a.requester or own_requester()}'.strip()
+        if lane == 'A':
+            return lane_a(a, d, op_id, spec, h, summary, dry, detail, explain, why, requester, lock)
+        title = f'{txt("title")[:-2]}{" (B)" if lane == "B" else ""}: {summary} · {h[:10]}'
         detail = detail.replace('prod-op show ID', f'prod-op show {op_id}')
         line2 = txt('exact') + detail
         room = 280 - len(line2) - 1
@@ -326,17 +469,24 @@ def cmd_request(a):
         (d / 'card.md').write_text(card_text(explain, dry, files, op_id))
         card = polar(['ask', 'decision', '--text-file', str(d / 'card.md'), '--title', title, '--context', context, '--force-context',
                       '--expires-hours', str(GO_HOURS),
-                      '--requester', f'prod-op {op_id} {a.requester or own_requester()}'.strip(),
-                      '--requester-label', a.requester_label or f'prod-op {a.kind}',
+                      '--requester', requester,
+                      '--requester-label', a.requester_label or f'prod-op {lane} {a.kind}',
                       '--option', 'go:' + txt('go'), '--option', 'no:' + txt('no')])
     except BaseException:
-        shutil.rmtree(d, ignore_errors=True)
+        # Delete only an op that never got its op.json. A lane A op saves op.json before it writes, so a crash or
+        # Ctrl-C after the write keeps the record and its undo.
+        if not (d / 'op.json').exists():
+            shutil.rmtree(d, ignore_errors=True)
         raise
+    finally:
+        if lock is not None:
+            lock.close()
     op = {'id': op_id, 'state': 'pending', 'created_at': now(), 'summary': summary, 'title': title,
           'context': context, 'hash': h, 'polar_id': card['id'], 'spec': spec}
     save(d, op)
-    ledger({'at': now(), 'event': 'request', 'id': op_id, 'polar_id': card['id'], 'hash': h, 'summary': summary})
-    print(f'op {op_id}: Polar card {card["id"]} sent: «{title}»\n{context}')
+    ledger({'at': now(), 'event': 'request', 'id': op_id, 'polar_id': card['id'], 'hash': h, 'summary': summary,
+            'kind': spec['kind'], 'lane': lane, 'rule': rule})
+    print(f'op {op_id}: lane {lane} ({rule}). Polar card {card["id"]} sent: «{title}»\n{context}')
     print(f'dry run (full: {d}/dry.out):\n{tail(dry, 20)}')
     print(f'After Go: prod-op run {op_id}')
     return 0
@@ -351,40 +501,123 @@ def cmd_run(a):
         raise Refuse(f'the request is older than {GO_HOURS} h; make a new request')
     if spec_hash(op['spec']) != op['hash']:
         raise Refuse('the stored request changed after the Polar card; make a new request')
+    if op['spec'].get('lane') == 'A' or not op.get('polar_id'):
+        raise Refuse('a lane A op runs only from its request; make a new request')
     st = polar(['status', op['polar_id']])
     if not str(st.get('title', '')).endswith(op['hash'][:10]):
         raise Refuse('the Polar card title does not carry this request hash')
     if st.get('status') != 'chosen' or st.get('chosen_option') != 'go':
         raise Refuse(f'no Go yet: Polar {op["polar_id"]} is {st.get("status")} '
                      f'{st.get("chosen_option") or ""}'.rstrip())
+    rc, out = execute(d, op, op['polar_id'])
+    print(f'op {op["id"]} {op["state"]} (exit {rc}); full output {d}/run.out\n{tail(out)}')
+    return 0 if rc == 0 else 1
+
+
+def lock_once(d, name='run.lock', retry=False):
+    """Take the op's run lock once. retry=True first moves aside a lock left by a failed or interrupted run
+    (only one caller wins the move)."""
+    if retry:
+        try:
+            os.rename(d / name, d / f'{name}.{datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")}')
+        except FileNotFoundError:
+            raise Refuse('this op is running or ran already')
     try:
-        fd = os.open(d / 'run.lock', os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        fd = os.open(d / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         os.close(fd)
     except FileExistsError:
         raise Refuse('this op is running or ran already')
-    op['state'] = 'running'
-    op['started_at'] = now()
+
+
+def execute(d, op, go_id, apply=None, spec=None, prefix='', retry=False):
+    """Run the pinned step once (or `apply(spec)` for an undo), keep the state and the ledger honest."""
+    lock_once(d, prefix + 'run.lock', retry=retry)
+    spec = spec or op['spec']
+    lane = op['spec'].get('lane', 'C')
+    op[prefix + 'state'] = 'running'
+    op[prefix + 'started_at'] = now()
     save(d, op)
-    ledger({'at': now(), 'event': 'start', 'id': op['id'], 'polar_id': op['polar_id'], 'hash': op['hash']})
+    base = {'id': op['id'], 'polar_id': go_id, 'hash': op['hash'], 'kind': op['spec']['kind'], 'lane': lane}
+    ledger(dict(base, at=now(), event=prefix + 'start'))
     try:
-        rc, out = APPLY[op['spec']['kind']](op['spec'], d, op['polar_id'])
+        rc, out = (apply or APPLY[spec['kind']])(spec, d, go_id)
     except Refuse as e:
         rc, out = 1, f'refused during run: {e}\n'
     except Exception as e:  # keep the ledger honest on a crash
         rc, out = 1, f'error during run: {e!r}\n'
     except BaseException:
-        op['state'] = 'interrupted'
-        op['finished_at'] = now()
+        op[prefix + 'state'] = 'interrupted'
+        op[prefix + 'finished_at'] = now()
         save(d, op)
-        ledger({'at': now(), 'event': 'interrupted', 'id': op['id'], 'polar_id': op['polar_id']})
+        ledger(dict(base, at=now(), event=prefix + 'interrupted'))
         raise
-    (d / 'run.out').write_text(redact(out))
-    op['state'] = 'done' if rc == 0 else 'failed'
-    op['finished_at'] = now()
-    op['exit'] = rc
+    (d / (prefix + 'run.out')).write_text(redact(out))
+    op[prefix + 'state'] = 'done' if rc == 0 else 'failed'
+    op[prefix + 'finished_at'] = now()
+    op[prefix + 'exit'] = rc
     save(d, op)
-    ledger({'at': now(), 'event': op['state'], 'id': op['id'], 'polar_id': op['polar_id'], 'exit': rc})
-    print(f'op {op["id"]} {op["state"]} (exit {rc}); full output {d}/run.out\n{tail(out)}')
+    ledger(dict(base, at=now(), event=op[prefix + 'state'], exit=rc))
+    return rc, out
+
+
+def lane_a(a, d, op_id, spec, h, summary, dry, detail, explain, why, requester, lock=None):
+    """Lane A: run now (no Go), then one notice card with Undo. op.json is saved before the write and again as soon
+    as the notice card exists, so a crash after the write keeps the op and its undo."""
+    op = {'id': op_id, 'state': 'pending', 'created_at': now(), 'summary': summary, 'hash': h, 'polar_id': None,
+          'spec': spec}
+    save(d, op)
+    ledger({'at': now(), 'event': 'request', 'id': op_id, 'polar_id': None, 'hash': h, 'summary': summary,
+            'kind': spec['kind'], 'lane': 'A', 'rule': spec['lane_rule']})
+    rc, out = execute(d, op, 'lane-A ' + op_id)
+    if lock is not None:
+        lock.close()   # the A run is in the ledger; the daily cap counts it
+    ok = rc == 0
+    title = f'{txt("a_ok_title" if ok else "a_fail_title")}{summary} · {h[:10]}'
+    line2 = txt('a_ok_line' if ok else 'a_fail_line') + spec['lane_rule']
+    context = why[:279 - len(line2) - 1] + '\n' + line2
+    text = (explain + '\n\n' + txt('a_section', rule=spec['lane_rule']) + (txt('a_undo') if ok else txt('a_failed'))
+            + '\n\n' + txt('a_result') + '\n```\n' + (tail(out, 20) or txt('no_output')) + f'\n```\n\n'
+            + txt('see') + f' {op_id}\n')
+    (d / 'card.md').write_text(text)
+    opts = (['--option', 'ok:' + txt('ok'), '--option', 'undo:' + txt('undo')] if ok
+            else ['--option', 'ok:' + txt('noted'), '--option', 'revisar:' + txt('check')])
+    try:
+        card = polar(['ask', 'decision', '--text-file', str(d / 'card.md'), '--title', title, '--context', context,
+                      '--force-context', '--expires-hours', str(NOTICE_HOURS), '--requester', requester,
+                      '--requester-label', a.requester_label or f'prod-op A {spec["kind"]}'] + opts)
+        op['notice_id'] = card['id']
+    except Exception as e:
+        op['notice_error'] = str(e) if isinstance(e, Refuse) else repr(e)
+        print(f'prod-op: the notice card failed: {op["notice_error"]}', file=sys.stderr)
+    save(d, op)
+    ledger({'at': now(), 'event': 'notice', 'id': op_id, 'polar_id': op.get('notice_id'), 'lane': 'A'})
+    print(f'op {op_id}: lane A ({spec["lane_rule"]}): {op["state"]} (exit {rc}) without a Go. '
+          f'Notice card {op.get("notice_id")}. If the owner picks Undo: prod-op undo {op_id}\n{tail(out)}')
+    return 0 if ok else 1
+
+
+def cmd_undo(a):
+    d, op = load(a.id)
+    if spec_hash(op['spec']) != op['hash']:
+        raise Refuse('the stored request changed after the lane A run; undo it with a normal request')
+    if op['spec'].get('lane') != 'A' or op['state'] != 'done':
+        raise Refuse('undo is only for a lane A op that is done')
+    if op.get('undo_state') == 'done':
+        raise Refuse('this op was undone already')
+    retry = op.get('undo_state') in ('failed', 'interrupted')
+    if op['spec']['kind'] not in UNDO:
+        raise Refuse(f'no undo for {op["spec"]["kind"]}')
+    if not op.get('notice_id'):
+        raise Refuse('this op has no notice card')
+    st = polar(['status', op['notice_id']])
+    if not str(st.get('title', '')).endswith(op['hash'][:10]):
+        raise Refuse('the notice card title does not carry this request hash')
+    if st.get('status') != 'chosen' or st.get('chosen_option') != 'undo':
+        raise Refuse(f'no Undo on the notice card {op["notice_id"]} ({st.get("status")} '
+                     f'{st.get("chosen_option") or ""})')
+    rc, out = execute(d, op, 'owner Undo in Polar ' + op['notice_id'], apply=UNDO[op['spec']['kind']],
+                      prefix='undo_', retry=retry)
+    print(f'op {op["id"]} undo {op["undo_state"]} (exit {rc})\n{tail(out)}')
     return 0 if rc == 0 else 1
 
 
@@ -404,7 +637,11 @@ def cmd_list(a):
     for d in OPS.iterdir():
         try:
             op = json.loads((d / 'op.json').read_text())
-            rows.append((op['created_at'], op['id'], op['state'], op['polar_id'], op['summary']))
+            lane = op['spec'].get('lane', '-')
+            if getattr(a, 'lane', None) and lane != a.lane:
+                continue
+            rows.append((op['created_at'], op['id'], lane, op['state'] + ('/undone' if op.get('undo_state') == 'done' else ''),
+                         op.get('polar_id') or op.get('notice_id') or '-', op['summary']))
         except Exception:
             continue
     for r in sorted(rows):
@@ -426,13 +663,14 @@ def main(argv=None):
         k.add_argument('--requester')
         k.add_argument('--requester-label')
         ARGS[kind](k)
-    for name in ('run', 'show'):
+    for name in ('run', 'show', 'undo'):
         s = sub.add_parser(name)
         s.add_argument('id')
-    sub.add_parser('list')
+    ls = sub.add_parser('list')
+    ls.add_argument('--lane', choices=('A', 'B', 'C'))
     a = p.parse_args(argv)
     try:
-        return {'request': cmd_request, 'run': cmd_run, 'show': cmd_show, 'list': cmd_list}[a.cmd](a)
+        return {'request': cmd_request, 'run': cmd_run, 'show': cmd_show, 'list': cmd_list, 'undo': cmd_undo}[a.cmd](a)
     except Refuse as e:
         print(f'prod-op: {e}', file=sys.stderr)
         return 2
