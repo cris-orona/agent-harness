@@ -58,12 +58,15 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus hook [--host server --tmux NAME --pane P] < hook-json   (Claude hooks; --host: replayed from server)
   --host server marks a session that runs on server (tmux). the task runner replays the server shim calls with it.
   agent-bus deliver <session id | router> --text-file - [--wait polar:<id>] [--ref KEY] [--from NAME] [--place P]
-                    [--if-live]
+                    [--if-live] [--channel NAME] [--kind slack|polar|router|task|other]
       hand a session one message: typed into its tmux (server) or Herdr pane (laptop), queued for the laptop,
       or (parked / closed) its wait met and the session resumed; nowhere to type -> the router inbox.
       --ref: a second deliver with the same session and KEY does nothing. --place: the requester's pane or tmux,
       used only when the bus has none for the session. --if-live: only type it; a parked or closed session is not
       resumed (outcome «not delivered: …», no inbox line). Prints one outcome line.
+  agent-bus router-log --outcome "sin dueño"|rechazado [--channel NAME] [--who NAME] --text <msg>
+      note a message the router did not hand to a session (a dashboard can show it; kept 7 days).
+      `notmine` writes a «no es mío» line itself.
   agent-bus pull [--max 5] [--budget 60]   (retry the queued deliveries of this machine's sessions)
   agent-bus deliveries [--open] [--max 30] [--session ID] [--json]
   agent-bus trust <dir> [--imports]   (pre-accept Claude folder trust, only inside ~/work or AGENT_BUS_TRUST_ROOTS; --imports: also
@@ -214,6 +217,9 @@ CREATE TABLE IF NOT EXISTS deliveries(id INTEGER PRIMARY KEY AUTOINCREMENT, sess
   ref TEXT, wait TEXT, source TEXT, created_at TEXT, tries INTEGER DEFAULT 0, lease_at TEXT, done_at TEXT, outcome TEXT,
   place TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS deliveries_ref ON deliveries(session_id, ref);
+CREATE TABLE IF NOT EXISTS router_log(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, channel TEXT, who TEXT, outcome TEXT,
+  text TEXT);
+CREATE INDEX IF NOT EXISTS router_log_at ON router_log(at);
 CREATE INDEX IF NOT EXISTS deliveries_open ON deliveries(done_at, host);
 CREATE TABLE IF NOT EXISTS machines(name TEXT PRIMARY KEY, seen TEXT, data TEXT);
 CREATE TABLE IF NOT EXISTS initiatives(slug TEXT PRIMARY KEY, title TEXT, pmo TEXT, state TEXT, next_step TEXT,
@@ -330,6 +336,7 @@ def connect():
     for table, col in (("sessions", "parked_at TEXT"), ("sessions", "host TEXT DEFAULT 'local'"), ("sessions", "tmux TEXT"),
                        ("sessions", "handoff_from TEXT"), ("waits", "waking_at TEXT"), ("waits", "delivery_id INTEGER"),
                        ("deliveries", "place TEXT"), ("deliveries", "live_only INTEGER DEFAULT 0"),
+                       ("deliveries", "channel TEXT"), ("deliveries", "kind TEXT"),
                        ("sessions", "stage TEXT")):
         try:
             c.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
@@ -638,7 +645,7 @@ def dbd():
 # Laptop hooks never wait for the network: each one is one line in client-outbox.jsonl, and a background
 # `agent-bus flush` sends the lines to server in order. Write commands that find server away are queued the
 # same way. Every other command first sends what is queued, so server sees the calls in order.
-QUEUE_CMDS = ("register", "claim", "release", "notmine", "meet", "unpark")
+QUEUE_CMDS = ("register", "claim", "release", "notmine", "meet", "unpark", "router-log")
 SESSION_CMDS = ("register", "claim", "release", "notmine")  # need_session(): the queued line keeps the id
 SOFT_READS = {"owners": "[]", "who": "[]", "session": "{}", "events": "[]", "initiatives": "[]"}
 
@@ -5209,14 +5216,45 @@ def delivery_to_router(c, d, why):
                           f"{d['session_id']}: {why}. Text: {flat(d['text'], 400)}") + f": {why}"
 
 
-def delivery_add(c, sid, text, ref=None, wait=None, source=None, place=None, live_only=False):
+DELIVERY_KINDS = ("slack", "polar", "router", "task", "other")
+ROUTER_OUTCOMES = ("sin dueño", "rechazado", "no es mío")
+ROUTER_LOG_KEEP_DAYS = 7
+
+
+def delivery_kind(source=None, ref=None, kind=None):
+    """What a message is, for dashboard notices: the given kind, else derived from the ref and the source."""
+    if kind in DELIVERY_KINDS:
+        return kind
+    if (ref or "").startswith("slack:"):
+        return "slack"
+    src = (source or "").lower()
+    if src.startswith("polar"):
+        return "polar"
+    if src in ("router", "slack-watch", "router-tick"):
+        return "router"
+    if src in ("server-tasks", "coord-tick", "task") or (ref or "").startswith("polar-route:"):
+        return "task"
+    return "other"
+
+
+def router_log_add(c, channel, who, outcome, text):
+    """Keep one line about a message the router did not turn into a delivery (a dashboard can show it).
+    Rows older than ROUTER_LOG_KEEP_DAYS go on each insert, so the table stays small."""
+    with c:
+        c.execute("DELETE FROM router_log WHERE at<?", (ago(ROUTER_LOG_KEEP_DAYS),))
+        c.execute("INSERT INTO router_log(at, channel, who, outcome, text) VALUES(?,?,?,?,?)",
+                  (now(), (channel or "")[:80], (who or "")[:80], outcome, " ".join((text or "").split())[:200]))
+
+
+def delivery_add(c, sid, text, ref=None, wait=None, source=None, place=None, live_only=False, channel=None, kind=None):
     """Queue one message for session `sid`. Returns (row id, new); new False: (sid, ref) is queued already."""
     s = c.execute("SELECT host FROM sessions WHERE session_id=?", (successor(c, sid),)).fetchone()
     host = (s["host"] if s else None) or "local"
     with c:
         cur = c.execute("INSERT OR IGNORE INTO deliveries(session_id, host, text, ref, wait, source, created_at, place, "
-                        "live_only) VALUES(?,?,?,?,?,?,?,?,?)",
-                        (sid, host, text, ref, wait, source, now(), place, 1 if live_only else 0))
+                        "live_only, channel, kind) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        (sid, host, text, ref, wait, source, now(), place, 1 if live_only else 0,
+                         (channel or None) and channel[:80], delivery_kind(source, ref, kind)))
         if cur.rowcount == 1:
             return cur.lastrowid, True
         row = c.execute("SELECT id FROM deliveries WHERE session_id=? AND ref=?", (sid, ref)).fetchone()
@@ -5490,7 +5528,7 @@ def _delivery_try(c, d, again=False):
     return True, delivery_to_router(c, d, f"no live input box for {sid[:8]} in {place}")
 
 
-def deliver(c, sid, text, ref=None, wait=None, source=None, place=None, live_only=False):
+def deliver(c, sid, text, ref=None, wait=None, source=None, place=None, live_only=False, channel=None, kind=None):
     """Queue a message for a session (or the router: sid '') and try it now. Returns the outcome line.
     Older open rows of the same session go first, so one session gets its messages in order.
     live_only: type it into a live session only; a parked or closed session is not resumed for it."""
@@ -5499,7 +5537,7 @@ def deliver(c, sid, text, ref=None, wait=None, source=None, place=None, live_onl
         parse_wait(wait)  # a bad spec fails before anything is queued
     if not sid:
         return router_note(c, text)
-    did, new = delivery_add(c, sid, text, ref, wait, source, place, live_only)
+    did, new = delivery_add(c, sid, text, ref, wait, source, place, live_only, channel, kind)
     if not new:
         row = c.execute("SELECT outcome FROM deliveries WHERE id=?", (did,)).fetchone()
         return f"duplicate of {did}: " + ((row["outcome"] if row else None) or "queued")
@@ -6033,7 +6071,7 @@ def positional(args):
             skip = False
         elif a in ("--role", "--session", "--wait", "--about", "--note-file", "--max", "--host", "--pane", "--cwd", "--title",
                    "--tmux", "--new-session", "--text-file", "--text", "--ref", "--from", "--budget", "--summary", "--place",
-                   "--days", "--pmo", "--state", "--next", "--waits", "--source"):
+                   "--days", "--pmo", "--state", "--next", "--waits", "--source", "--channel", "--kind", "--who", "--outcome"):
             skip = True
         elif not a.startswith("--"):
             out.append(a)
@@ -6108,6 +6146,8 @@ def cli(argv):
         with c:
             release(c, pos[0], pos[1], sid)
             event(c, sid, "notmine", {"kind": pos[0], "key": pos[1]})
+            router_log_add(c, flag(args, "--channel") or (pos[1].split(":")[0] if pos[0] == "thread" else ""),
+                           flag(args, "--who") or "", "no es mío", f"{pos[0]} {pos[1]}")
         print("ok")
     elif cmd == "initiative":
         sub, slug = (pos + ["", ""])[:2]
@@ -6280,7 +6320,15 @@ def cli(argv):
             sys.exit("agent-bus: deliver needs a message")
         target = "" if pos[0] == "router" else resolve_session(c, pos[0])
         print(deliver(c, target, text, flag(args, "--ref"), flag(args, "--wait"), flag(args, "--from"),
-                      flag(args, "--place"), "--if-live" in args))
+                      flag(args, "--place"), "--if-live" in args, flag(args, "--channel"), flag(args, "--kind")))
+    elif cmd == "router-log":
+        outcome = flag(args, "--outcome") or ""
+        if outcome not in ROUTER_OUTCOMES:
+            sys.exit("agent-bus: router-log needs --outcome " + " | ".join(ROUTER_OUTCOMES))
+        tf = flag(args, "--text-file")
+        text = (sys.stdin.read() if tf == "-" else open(os.path.expanduser(tf)).read()) if tf else (flag(args, "--text") or "")
+        router_log_add(c, flag(args, "--channel"), flag(args, "--who"), outcome, text)
+        print("ok")
     elif cmd == "pull":
         res = pull(c, int(flag(args, "--max") or 5), float(flag(args, "--budget") or 60))
         print("\n".join(res) or "nothing to deliver")

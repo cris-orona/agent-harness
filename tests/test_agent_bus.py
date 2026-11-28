@@ -803,6 +803,50 @@ class ParkTest(BusBase):
         self.assertIn(A[:8], out)
         self.assertNotIn(B[:8], out)
 
+    def test_delivery_channel_and_kind(self):
+        d, _ = bus.delivery_add(self.c, A, 'x', ref='slack:C1:1', source='router', channel='#ops-fleet')
+        r = self.c.execute('SELECT channel, kind FROM deliveries WHERE id=?', (d,)).fetchone()
+        self.assertEqual((r['channel'], r['kind']), ('#ops-fleet', 'slack'))
+        d2, _ = bus.delivery_add(self.c, A, 'y', ref='p1', source='polar-notify')
+        self.assertEqual(self.c.execute('SELECT kind FROM deliveries WHERE id=?', (d2,)).fetchone()['kind'], 'polar')
+        d3, _ = bus.delivery_add(self.c, A, 'z', ref='r1', source='router', kind='task')
+        self.assertEqual(self.c.execute('SELECT kind FROM deliveries WHERE id=?', (d3,)).fetchone()['kind'], 'task')
+        self.assertEqual(bus.delivery_kind('server-tasks'), 'task')
+        self.assertEqual(bus.delivery_kind('router'), 'router')
+        self.assertEqual(bus.delivery_kind(None), 'other')
+
+    def test_old_deliveries_table_gets_the_new_columns(self):
+        path = os.path.join(self.tmp.name, 'old.db')
+        o = sqlite3.connect(path)
+        o.execute('CREATE TABLE deliveries(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, host TEXT, text TEXT, '
+                  'ref TEXT, wait TEXT, source TEXT, created_at TEXT, tries INTEGER DEFAULT 0, lease_at TEXT, done_at TEXT, '
+                  'outcome TEXT, place TEXT)')
+        o.commit()
+        o.close()
+        os.environ['AGENT_BUS_DB'] = path
+        c = bus.connect()
+        cols = {r['name'] for r in c.execute('PRAGMA table_info(deliveries)')}
+        self.assertTrue({'channel', 'kind'} <= cols)
+        c.close()
+
+    def test_router_log_cli_and_prune(self):
+        self.cli('router-log', '--outcome', 'sin dueño', '--channel', '#ops', '--who', 'Alex', '--text', 'x' * 300)
+        r = self.c.execute('SELECT * FROM router_log').fetchall()
+        self.assertEqual(len(r), 1)
+        self.assertEqual((r[0]['channel'], r[0]['who'], r[0]['outcome'], len(r[0]['text'])), ('#ops', 'Alex', 'sin dueño', 200))
+        with self.c:
+            self.c.execute("UPDATE router_log SET at='2020-01-01T00:00:00Z'")
+        self.cli('router-log', '--outcome', 'rechazado', '--text', 'spam')
+        self.assertEqual([x['outcome'] for x in self.c.execute('SELECT outcome FROM router_log')], ['rechazado'])
+        r = subprocess.run([sys.executable, str(PATH), 'router-log', '--outcome', 'bad', '--text', 'a'],
+                           capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_notmine_writes_a_router_log_line(self):
+        self.cli('notmine', 'thread', 'C99:123.4', '--session', A)
+        r = self.c.execute('SELECT channel, outcome, text FROM router_log').fetchone()
+        self.assertEqual((r['channel'], r['outcome'], r['text']), ('C99', 'no es mío', 'thread C99:123.4'))
+
     # ---- short session ids (11-26): the CLI prints 8 characters, and others copy them into `deliver` ----
     def run_cli(self, *argv):
         """bus.cli in this process with deliver and wake faked; returns (calls, exit message or None)."""
