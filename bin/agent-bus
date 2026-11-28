@@ -2995,7 +2995,7 @@ def mark_woken(c, sid, rows, session_sets, ev, t0=None):
                        list(session_sets.values()) + [sid])
         cc.execute("UPDATE sessions SET parked_at=NULL, ended_at=NULL WHERE session_id=? "
                    "AND (parked_at IS NULL OR parked_at<=?)", (sid, t0))
-        event(cc, sid, "wake", ev)
+        event(cc, sid, "wake", dict(ev, t0=t0))
     if not write_retry(c, fn):
         e = BusOffline("could not record the resume")
         e.after_start = True  # the session runs: wake_one keeps the lease, so no second resume starts at once
@@ -4230,10 +4230,18 @@ def fresh_park(c, sid):
     than the session's last wake or fresh_wake event; an older note is from before an earlier wake and is stale.
     No usable note: the automatic note."""
     park = last_park(c, sid)
-    row = c.execute("SELECT MAX(rowid) m FROM events WHERE session_id=? AND type='park'", (sid,)).fetchone()
-    wake = c.execute("SELECT MAX(rowid) m FROM events WHERE session_id=? AND type IN ('wake', 'fresh_wake')",
-                     (sid,)).fetchone()
-    stale = bool(row and row["m"] and wake and wake["m"] and row["m"] < wake["m"])
+    row = c.execute("SELECT rowid, at FROM events WHERE session_id=? AND type='park' ORDER BY rowid DESC LIMIT 1",
+                    (sid,)).fetchone()
+    wake = c.execute("SELECT rowid, data FROM events WHERE session_id=? AND type IN ('wake', 'fresh_wake') "
+                     "ORDER BY rowid DESC LIMIT 1", (sid,)).fetchone()
+    stale = False
+    if row and wake:
+        try:
+            t0 = json.loads(wake["data"] or "{}").get("t0")
+        except (ValueError, AttributeError):
+            t0 = None
+        # mark_woken writes the wake event after the resume ran: a park made during it has a higher time, not rowid
+        stale = (row["at"] or "") < t0 if t0 else row["rowid"] < wake["rowid"]
     if (park.get("note") or "").strip() and not stale:
         return park, bool(park.get("auto_note")), False
     return dict(park, note=auto_note(c, sid), auto_note=True), True, True
@@ -4368,6 +4376,8 @@ def fresh_wake(c, sid, s, wait_rows, ready_timeout=60, poll=2):
         parked_s = parked_seconds(s)
         if parked_s <= FRESH_AFTER_S:
             return None
+        if fresh_park(c, sid)[2] and not transcript_file(sid):
+            return None  # an automatic note with no transcript here (it is on the other machine): resume
         remote = bool(s["host"] and s["host"] != "local")
         if (remote or bus_role() != "server") and old_session_live(sid, s):
             return None  # it runs: the old path types into it

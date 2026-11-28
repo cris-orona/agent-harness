@@ -5099,7 +5099,7 @@ class FreshWakeTest(BusBase):
         self.assertIn(f'--resume {A}', new_cmd)
         self.assertNotIn('--model', new_cmd)
 
-    def test_remote_empty_note_starts_fresh_with_an_automatic_note(self):
+    def test_remote_empty_note_with_a_transcript_starts_fresh_with_an_automatic_note(self):
         self.remote(120, note='')
         try:
             bus.wake(self.c, 2)
@@ -5108,6 +5108,28 @@ class FreshWakeTest(BusBase):
         new_cmd = [c for c in self.cmds if 'new-session' in c][0]
         self.assertNotIn('--resume', new_cmd)
         self.assertIn('Automatic note', new_cmd)
+
+    def test_remote_empty_note_resumes(self):
+        self.remote(120, note='')
+        try:
+            with mock.patch.object(bus, 'transcript_file', lambda sid: None):  # it is on the other machine
+                bus.wake(self.c, 2)
+        finally:
+            bus.deliver_tmux = self.saved_dt
+        self.assertIn(f'--resume {A}', [c for c in self.cmds if 'new-session' in c][0])
+
+    def test_park_made_during_a_resume_is_not_stale(self):
+        self.parked(120, note='old state')
+        t0 = minutes_ago(5)
+        with self.c:  # the wake began at t0; its event is written after the resume ran, so after the new park
+            bus.event(self.c, A, 'park', {'note': 'real note', 'waits': []})
+            bus.event(self.c, A, 'wake', {'t0': minutes_ago(10)})
+        park, auto, built = bus.fresh_park(self.c, A)
+        self.assertEqual((park['note'], built), ('real note', False))
+        with self.c:  # a park from before t0 is stale
+            bus.event(self.c, A, 'wake', {'t0': bus.now()})
+        self.c.execute("UPDATE events SET at=? WHERE type='park'", (minutes_ago(20),))
+        self.assertTrue(bus.fresh_park(self.c, A)[2])
 
     def test_remote_running_tmux_keeps_the_old_path(self):
         self.remote(120)
