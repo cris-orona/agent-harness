@@ -65,6 +65,21 @@ class BusTest(BusBase):
         self.assertEqual([x['session_id'] for x in o], [B, A])
         self.assertEqual(o[0]['role'], 'primary')
 
+    def test_owners_dm_gives_the_sessions_that_asked_in_that_dm(self):
+        with self.c:
+            bus.claim(self.c, 'thread', 'DAAA:1795000001.000100', A, 'primary')
+            bus.claim(self.c, 'thread', 'DAAA:1795000900.000100', B, 'primary')
+            bus.claim(self.c, 'thread', 'DAAA:1795000950.000100', B, 'primary')
+            bus.claim(self.c, 'thread', 'DAAAB:1795000990.000100', A, 'primary')
+            bus.claim(self.c, 'thread', 'CAAA:1795000990.000100', A, 'primary')
+            self.c.execute("UPDATE claims SET at='2026-01-01T00:00:01Z' WHERE key='DAAA:1795000001.000100'")
+            self.c.execute("UPDATE claims SET at=? WHERE key='DAAA:1795000900.000100'", (bus.ago(1),))
+        o = bus.owners(self.c, 'dm', 'DAAA')
+        self.assertEqual([(x['session_id'], x['key']) for x in o], [(B, 'DAAA:1795000950.000100')])
+        self.assertEqual([x['session_id'] for x in bus.owners(self.c, 'dm', 'DAAAB')], [A])
+        self.assertEqual(bus.owners(self.c, 'dm', 'CAAA'), [])
+        self.assertEqual(bus.owners(self.c, 'dm', "DAAA' OR 1=1"), [])
+
     def test_owners_all_also_gives_the_claims_of_old_sessions(self):
         with self.c:
             bus.claim(self.c, 'thread', 'mail:T1', A)

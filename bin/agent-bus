@@ -9,6 +9,7 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus release pr app-db#2601
   agent-bus owners thread C0000000001:1795032901.251529   (JSON list, primary first)
   agent-bus owners thread mail:<gmail thread id> [--all]   (a mail thread; --all: also old and closed owners)
+  agent-bus owners dm D0000000001          (sessions that asked in this 1:1 DM in the last 7 days, newest first)
   agent-bus who [SESSION]
   agent-bus notmine pr app-db#2601
   agent-bus sessions [--json [--days 3]]   (--json: one line per session seen in the last days, with host, pane,
@@ -968,7 +969,10 @@ def release(c, kind, key, sid):
 
 def owners(c, kind, key, every=False):
     """The sessions that hold an open claim on kind:key, primary first. Sessions not seen for LIVE_DAYS or closed
-    for ENDED_DAYS are left out, unless `every` (the router looks at the past owners of a mail thread)."""
+    for ENDED_DAYS are left out, unless `every` (the router looks at the past owners of a mail thread).
+    kind "dm" with a 1:1 DM channel id as key: see dm_owners."""
+    if kind == "dm":
+        return dm_owners(c, key)
     rows = c.execute(
         """SELECT cl.session_id, cl.role, cl.at, s.pane, s.title, s.cwd, s.last_seen, s.ended_at, s.host, s.tmux
            FROM claims cl LEFT JOIN sessions s ON s.session_id=cl.session_id
@@ -981,6 +985,33 @@ def owners(c, kind, key, every=False):
         if not every and (seen < live or (r["ended_at"] and r["ended_at"] < ended)):
             continue
         out.append({k: r[k] for k in ("session_id", "role", "at", "pane", "title", "cwd", "last_seen", "ended_at", "host", "tmux")})
+    return out
+
+
+DM_OWNER_DAYS = 7
+
+
+def dm_owners(c, channel):
+    """The sessions that sent a question into a 1:1 DM in the last DM_OWNER_DAYS days (an open thread claim whose
+    key is in that channel), newest question first, one row for each session, with the claim `key`. A person
+    answers in the DM, not in the thread of the question, and a live session has no wait for the bus to meet
+    (an answer 33 minutes after the question reached no session). [] when it is not a DM channel."""
+    channel = str(channel or "")
+    if not re.fullmatch(r"D[A-Z0-9]+", channel):
+        return []
+    rows = c.execute(
+        """SELECT cl.session_id, cl.role, cl.at, cl.key, s.pane, s.title, s.cwd, s.last_seen, s.ended_at, s.host, s.tmux
+           FROM claims cl LEFT JOIN sessions s ON s.session_id=cl.session_id
+           WHERE cl.kind='thread' AND substr(cl.key, 1, ?)=? AND cl.released_at IS NULL AND cl.at>=?
+           ORDER BY cl.at DESC""", (len(channel) + 1, channel + ":", ago(DM_OWNER_DAYS))).fetchall()
+    ended = ago(ENDED_DAYS)
+    out, seen = [], set()
+    for r in rows:
+        if r["session_id"] in seen or (r["ended_at"] and r["ended_at"] < ended):
+            continue
+        seen.add(r["session_id"])
+        out.append({k: r[k] for k in ("session_id", "role", "at", "key", "pane", "title", "cwd", "last_seen",
+                                      "ended_at", "host", "tmux")})
     return out
 
 
