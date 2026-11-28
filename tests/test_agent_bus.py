@@ -765,6 +765,16 @@ class ParkTest(BusBase):
         self.assertEqual(asked, ['10'])  # not three timeouts in one tick
         self.assertEqual(bus.due(self.c, followups='', prod_fn=lambda r, n: True, prod_ttl=0), 3)  # next tick
 
+    def test_github_is_read_only_for_parked_sessions(self):
+        """Most open prod waits were left by sessions that are not parked; no gh read for those."""
+        self.park(['prod:sales#20'])
+        with self.c:
+            self.c.execute("UPDATE sessions SET parked_at=NULL")
+        asked = []
+        self.assertEqual(bus.due(self.c, followups='', prod_fn=lambda r, n: asked.append(n) or True, prod_ttl=0), 0)
+        self.assertEqual(asked, [])
+        self.assertEqual(bus.due(self.c, followups='{"repo": "sales", "pr": 20}\n', prod_fn=None), 1)  # the file
+
     def test_a_failed_github_read_keeps_the_wait_open(self):
         self.park(['prod:sales#9'])
         self.assertEqual(bus.due(self.c, followups='', prod_fn=lambda r, n: None, prod_ttl=0), 0)

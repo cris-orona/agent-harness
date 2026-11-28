@@ -2236,7 +2236,11 @@ def due(c, followups=None, ci_fn=None, ci_ttl=300, polar_fn=None, discard_fn=Non
             n += 1
     prod = [w for w in ws if w["kind"] == "prod" and w["met_at"] is None]
     if prod:
-        rows = prod_keys({w["key"] for w in prod}, followups, prod_fn, prod_ttl)
+        # GitHub reads only for parked sessions: many open prod waits were left open by
+        # sessions that woke on another wait or closed. The release desk file still counts for all of them.
+        parked = {r["session_id"] for r in c.execute("SELECT session_id FROM sessions WHERE parked_at IS NOT NULL")}
+        rows = prod_keys({w["key"] for w in prod}, followups, prod_fn, prod_ttl,
+                         ask={w["key"] for w in prod if w["session_id"] in parked})
         for w in prod:
             if w["key"] in rows:
                 how = "release desk follow-up" if rows[w["key"]] == "file" else "release desk comment on the PR"
@@ -2292,15 +2296,16 @@ def prod_comment(repo, n):
     return bool(r.stdout.strip())
 
 
-def prod_keys(keys, followups=None, prod_fn=None, ttl=None):
+def prod_keys(keys, followups=None, prod_fn=None, ttl=None, ask=None):
     """{'repo#n': 'file' | 'comment'} for the keys that are in production: a line of the release desk file, else the
-    desk's comment on the PR (prod_comment; one gh read per key per `ttl` seconds, through ~/.local/state cache)."""
+    desk's comment on the PR (prod_comment; one gh read per key per `ttl` seconds, through ~/.local/state cache).
+    `ask`: the keys that may be read on GitHub (None: all)."""
     keys = set(keys)
     if not keys:
         return {}
     ttl = PROD_TTL if ttl is None else ttl
     out = {k: "file" for k in release_keys(followups) & keys}
-    rest = sorted(keys - set(out))
+    rest = sorted((keys - set(out)) & (keys if ask is None else set(ask)))
     if not rest:
         return out
     cache_p = os.path.join(state_dir(), "prod-cache.json")
