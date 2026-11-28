@@ -18,6 +18,9 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus initiative join <slug> | show <slug>
   agent-bus initiative note <slug> --text "<done, left, who has the next step>" [--state active|waiting|paused|done]
                                    [--next "<next step>"] [--waits "<who or what>"]   (also joins; park needs a fresh one)
+  agent-bus initiative deliver <slug> --text-file <file|-> [--source mando]   (JSON {route live|parked|none, session,
+                                   delivery}; exit 3 when none, 2 on a bad slug)
+  agent-bus lineage <session_id>   (JSON list: the id, then every successor by handoff_from, oldest first)
   agent-bus initiative set <slug> --title T [--pmo <PMO task id>] [--state S] [--next T] [--waits T]
   agent-bus park --wait person:Alex --wait time:+2h --about "reply on tariff" --note-file note.md
   agent-bus park also adds a polar:<id> wait for each Polar card of the session that waits for the owner (pending, shown)
@@ -4634,6 +4637,46 @@ def delivery_alarm(c, now_s=None):
     return told
 
 
+# ---- lineage and initiative delivery (2026-11-25) -----------------------------------------------------------
+def lineage(c, sid):
+    """[sid, then every successor (handoff_from chain, fresh wakes included), oldest first]. Unknown id: [sid]."""
+    out, todo = [sid], [sid]
+    while todo and len(out) < 200:
+        cur = todo.pop(0)
+        for r in c.execute("SELECT session_id FROM sessions WHERE handoff_from=? ORDER BY started_at, rowid", (cur,)):
+            if r["session_id"] not in out:
+                out.append(r["session_id"])
+                todo.append(r["session_id"])
+    return out
+
+
+def initiative_route(c, slug):
+    """(route, session row) for an initiative: the newest LIVE session whose head is it (a claim from join or note),
+    else the newest PARKED one, else ('none', None)."""
+    since = ago(LIVE_DAYS)
+    rows = c.execute("""SELECT s.* FROM claims cl JOIN sessions s ON s.session_id=cl.session_id
+                        WHERE cl.kind='initiative' AND cl.key=? AND cl.released_at IS NULL
+                        ORDER BY COALESCE(s.last_seen, s.started_at) DESC""", (slug,)).fetchall()
+    live = [r for r in rows if not r["ended_at"] and not r["parked_at"] and (r["last_seen"] or "") >= since]
+    if live:
+        return "live", live[0]
+    parked = [r for r in rows if r["parked_at"]]
+    return ("parked", parked[0]) if parked else ("none", None)
+
+
+def initiative_deliver(c, slug, text, source=None):
+    """Hand the text to the session of an initiative. Returns (exit code, JSON dict)."""
+    if not c.execute("SELECT 1 FROM initiatives WHERE slug=?", (slug,)).fetchone():
+        return 2, {"error": f"no initiative `{slug}`"}
+    route, s = initiative_route(c, slug)
+    if not s:
+        return 3, {"route": "none", "session": None, "delivery": None}
+    sid = s["session_id"]
+    deliver(c, sid, text, source=source or "initiative")
+    row = c.execute("SELECT id FROM deliveries WHERE session_id=? ORDER BY id DESC LIMIT 1", (sid,)).fetchone()
+    return 0, {"route": route, "session": sid, "delivery": row["id"] if row else None}
+
+
 # ---- CLI --------------------------------------------------------------------
 def need_session(args):
     sid = my_session(flag(args, "--session"))
@@ -4745,8 +4788,18 @@ def cli(argv):
                                        join=sub == "join")
             print(msg, file=sys.stderr if code else sys.stdout)
             sys.exit(code)
+        elif sub == "deliver":
+            tf = flag(args, "--text-file")
+            text = (sys.stdin.read() if tf == "-" else open(os.path.expanduser(tf)).read()) if tf else ""
+            if not text.strip():
+                sys.exit("agent-bus: initiative deliver needs --text-file <file|->")
+            code, res = initiative_deliver(c, slug, text, flag(args, "--source"))
+            print(json.dumps(res), file=sys.stderr if code == 2 else sys.stdout)
+            sys.exit(code)
         else:
-            sys.exit("usage: agent-bus initiative set|join|note|show <slug> …")
+            sys.exit("usage: agent-bus initiative set|join|note|show|deliver <slug> …")
+    elif cmd == "lineage":
+        print(json.dumps(lineage(c, pos[0])))
     elif cmd == "initiatives":
         rows = initiative_list(c, "--all" in args)
         if "--json" in args:
