@@ -6400,8 +6400,9 @@ class QuestionReviewTest(DeliverBase, QuestionHelpers):
 class NoTranscriptWakeTest(BusBase):
     """2026-11-26: session da5f09e6 ran in a VM (cwd /home/me.guest) and its hooks registered it as a laptop
     session. Its transcript is only in the VM, so a resume here opened a tab with the trust question (a card to the
-    owner) and then «No conversation found». Now the laptop opens no tab and sends no card: the waits close, and a
-    delivery that met one goes to the router at its next try."""
+    owner) and then «No conversation found». Now the laptop opens no tab and sends no card: the waits close, a
+    delivery that met one goes to the router at its next try, and a met wait with no delivery (Slack) gets its own
+    router line."""
     repo, fake_herdr, park, msg = ParkTest.repo, ParkTest.fake_herdr, ParkTest.park, ParkTest.msg
     VM = '/home/me.guest'
 
@@ -6416,6 +6417,16 @@ class NoTranscriptWakeTest(BusBase):
             self.addCleanup(p.stop)
         saved = (bus.herdr, bus.schedule_tab_close, bus.time)
         self.addCleanup(lambda: [setattr(bus, k, v) for k, v in zip(('herdr', 'schedule_tab_close', 'time'), saved)])
+        self.inbox = os.path.join(self.tmp.name, 'inbox.md')  # this test's own router inbox
+        p = mock.patch.dict(os.environ, {'AGENT_BUS_INBOX': self.inbox})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def router_lines(self):
+        if not os.path.exists(self.inbox):
+            return []
+        with open(self.inbox) as fh:
+            return [l for l in fh.read().splitlines() if l.strip()]
 
     def in_vm(self):
         with self.c:
@@ -6438,7 +6449,31 @@ class NoTranscriptWakeTest(BusBase):
                                         (A,)).fetchone()[0], 0)
         ev = self.c.execute("SELECT data FROM events WHERE session_id=? AND type='wake-no-transcript'", (A,)).fetchall()
         self.assertEqual([json.loads(r['data']) for r in ev], [{'cwd': self.VM, 'cancelled': 2}])
+        lines = self.router_lines()  # the met Slack wait only; the open time wait carries no message
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(f'session {A} has no transcript on this machine', lines[0])
+        self.assertIn('met wait person:alex is cancelled', lines[0])
+        self.assertIn('approved', lines[0])
         self.assertEqual(bus.wake(self.c, 2), [])  # nothing is due: no second try, no second event
+        self.assertEqual(len(self.router_lines()), 1)
+
+    def test_a_slack_message_whose_delivery_closed_still_reaches_the_router(self):
+        calls = self.park(['person:Alex'])
+        self.in_vm()
+        m = self.msg(text='please merge it')
+        bus.match_slack(self.c, [m])
+        did, _ = bus.delivery_add(self.c, A, 'Alex: please merge it', ref=f"slack:{m['channel']}:{m['ts']}",
+                                  source='slack')
+        out = bus.delivery_try(self.c, dict(self.c.execute('SELECT * FROM deliveries WHERE id=?', (did,)).fetchone()))
+        self.assertTrue(out[0], out)
+        self.assertIn('its resume will have it', out[1])  # the delivery is closed before any wake runs
+        res = bus.wake(self.c, 2)
+        self.assertTrue(res[0].startswith('failed: '), res)
+        lines = self.router_lines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn('please merge it', lines[0])
+        self.assertEqual(self.started(calls), [])
+        self.assertEqual(self.cards, [])
 
     def test_a_running_session_still_gets_the_text(self):
         calls = self.park(['person:Alex'])
@@ -6465,10 +6500,12 @@ class NoTranscriptWakeTest(BusBase):
         self.assertIsNone(row()['done_at'])
         second = bus.delivery_try(self.c, row())
         self.assertTrue(second[0], second)
-        self.assertIn('router inbox', second[1])
+        self.assertIn('no transcript on this machine', second[1])
         self.assertIsNotNone(row()['done_at'])
-        with open(os.environ['AGENT_BUS_INBOX']) as fh:
-            self.assertIn(f'agent-bus deliver {did} (polar) for session {A}', fh.read())
+        lines = self.router_lines()  # one line: the delivery's own, not a second one from the wake
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(f'agent-bus deliver {did} (polar) for session {A}', lines[0])
+        self.assertIn('d5197c860bf4', lines[0])
         self.assertEqual(self.started(calls), [])
         self.assertEqual(self.cards, [])
         self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE session_id=? AND type='wake-no-transcript'",

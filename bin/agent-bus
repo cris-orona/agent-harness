@@ -4277,12 +4277,19 @@ def fresh_finish(c, sid, new, used_ids, parked_s, msg, sets=None):
 
 def no_transcript_stop(c, sid, s):
     """Cancel the waits of a session that cannot resume here (transcript on another machine). Returns the message.
-    A delivery that met one of these waits goes to the router at its next try (its wait is cancelled)."""
+    A delivery that met one of these waits goes to the router at its next try (its wait is cancelled). A met wait with
+    no delivery (a Slack or mail message that match-slack met: its delivery closed as «its resume will have it») gets
+    its own router line here, so the message is not lost."""
     cwd = (s["cwd"] if s else "") or ""
     with c:
+        met = c.execute("SELECT * FROM waits WHERE session_id=? AND met_at IS NOT NULL AND cancelled_at IS NULL "
+                        "AND woken_at IS NULL AND delivery_id IS NULL ORDER BY id", (sid,)).fetchall()
         n = c.execute("UPDATE waits SET cancelled_at=? WHERE session_id=? AND cancelled_at IS NULL AND woken_at IS NULL",
                       (now(), sid)).rowcount
         event(c, sid, "wake-no-transcript", {"cwd": cwd, "cancelled": n})
+    for w in met:
+        router_note(c, f"- {now()} agent-bus wake: session {sid} has no transcript on this machine (cwd {cwd}), so "
+                       f"its met wait {w['kind']}:{w['key']} is cancelled. Text: {flat(wait_summary(w), 400)}")
     log_line(f"resume {sid[:8]} skipped: no transcript on this machine (cwd {cwd}); {n} waits cancelled")
     return f"{sid}: no transcript on this machine (cwd {cwd}); {n} waits cancelled, no tab"
 
@@ -5047,7 +5054,7 @@ def _delivery_try(c, d, again=False):
     if w and w["woken_at"] and not w["cancelled_at"]:  # a resume put this row's text in its prompt
         return True, f"delivered to {w['session_id'][:8]} with its resume text ({kind}:{key})"
     if w and w["cancelled_at"]:  # the owner ran `agent-bus unpark`: do not resume the session for it
-        return True, delivery_to_router(c, d, f"its wait {kind}:{key} of {w['session_id'][:8]} was cancelled (unpark?)")
+        return True, delivery_to_router(c, d, f"its wait {kind}:{key} of {w['session_id'][:8]} was cancelled (unpark, or no transcript on this machine)")
     if w and w["session_id"] != sid:
         w = None  # met on the session before a handoff: the successor gets its own wait
     if s["parked_at"] and not s["ended_at"] and not older_than(s["parked_at"], DELIVERY_PARK_SETTLE):
