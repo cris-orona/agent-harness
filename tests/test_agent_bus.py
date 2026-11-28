@@ -326,8 +326,8 @@ class ParkTest(BusBase):
         self.assertEqual((code, 'another pane' in msg), (3, True), msg)
         with self.c:
             self.c.execute("UPDATE sessions SET host='another-machine' WHERE session_id=?", (A,))
-        code, msg = self.auto()
-        self.assertEqual((code, 'not open on this machine' in msg), (3, True), msg)
+        code, msg = self.auto()  # a host that is not the laptop or server is an agent machine
+        self.assertEqual((code, 'runs on agent machine another-machine' in msg), (3, True), msg)
         self.assertIsNone(self.parked())
         self.assertEqual(self.c.execute('SELECT count(*) FROM waits').fetchone()[0], 0)
         self.assertFalse([c for c in calls if c[0] == 'close'])
@@ -1115,6 +1115,20 @@ class RemoteBusTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         row = self.server_rows("SELECT pane, host, last_seen FROM sessions WHERE session_id=?", SESS)[0]
         self.assertEqual(row, ('w1:p1', 'local', rec['time']))  # a laptop session; the time it fired
+
+    def test_agent_machine_hook_registers_under_its_name(self):
+        # a VM's hooks sent no --host, so server stored its sessions as laptop sessions.
+        self.env['AGENT_BUS_HOST'] = 'agent-box'
+        cwd = '/home/me.guest/gateway-app'
+        hook = json.dumps({'session_id': SESS, 'hook_event_name': 'SessionStart', 'cwd': cwd})
+        self.run_cli('hook', stdin=hook, cmd='false')  # queued: server away
+        rec = json.loads(self.outbox()[0])
+        self.assertIsNone(rec['pre'])  # no Herdr pane or git read from the VM
+        self.assertEqual(bus.flag(rec['args'], '--host'), 'agent-box')
+        r = self.run_cli('flush')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        row = self.server_rows("SELECT pane, host, cwd, repo FROM sessions WHERE session_id=?", SESS)[0]
+        self.assertEqual(row, ('', 'agent-box', cwd, 'gateway-app'))
 
     def test_killed_flush_repeats_no_applied_line(self):
         # A flush killed after 2 of 3 lines left .sending and .sending.done=2: only the third line is applied.
@@ -3592,6 +3606,18 @@ class ClientHookStageTest(BusBase):
 
     def test_replayed_server_line_does_not(self):
         self.assertEqual(self.run_hook({'hook_event_name': 'SessionEnd', 'session_id': A}, ['--host', 'server']), [])
+
+    def test_agent_machine_does_not_and_sends_its_name(self):
+        recs = []
+        with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'client', 'AGENT_BUS_HOST': 'agent-box'}), \
+                mock.patch.object(bus, 'spawn_stage', lambda sid, **k: recs.append('stage')), \
+                mock.patch.object(bus, 'outbox_append', recs.append), \
+                mock.patch.object(bus, 'kick_flush', lambda: None), \
+                mock.patch.object(bus, 'laptop_fields', lambda p: recs.append('laptop_fields') or {}), \
+                mock.patch.object(sys, 'stdin', io.StringIO(json.dumps({'hook_event_name': 'SessionEnd', 'session_id': A}))):
+            bus.client_hook([])
+        self.assertEqual(len(recs), 1, recs)
+        self.assertEqual((recs[0]['pre'], recs[0]['args']), (None, ['--host', 'agent-box']))
 
 
 class StagedWakeTest(DeliverBase):
@@ -6398,7 +6424,7 @@ class QuestionReviewTest(DeliverBase, QuestionHelpers):
 
 
 class NoTranscriptWakeTest(BusBase):
-    """2026-11-26: session da5f09e6 ran in a VM (cwd /home/me.guest) and its hooks registered it as a laptop
+    """session da5f09e6 ran in a VM (cwd /home/me.guest) and its hooks registered it as a laptop
     session. Its transcript is only in the VM, so a resume here opened a tab with the trust question (a card to the
     owner) and then «No conversation found». Now the laptop opens no tab and sends no card: the waits close, a
     delivery that met one goes to the router at its next try, and a met wait with no delivery (Slack) gets its own
@@ -6721,3 +6747,197 @@ class DeadHelperFailureTest(BusBase):
             self.addCleanup(os.environ.pop, 'AGENT_BUS_ROLE', None)
             self.patch(dead_ps=lambda: 'zsh', **helpers)
             self.assertEqual(bus.dead_sweep(self.c), [], role)
+
+
+
+
+class MachineLabelTest(unittest.TestCase):
+    def label(self, env, home=None, platform='darwin', node='agent-box'):
+        env = {'AGENT_BUS_ROLE': 'client', **env}
+        with mock.patch.dict(os.environ, env), mock.patch.object(sys, 'platform', platform), \
+                mock.patch.object(bus.os, 'uname', lambda: types.SimpleNamespace(nodename=node)), \
+                mock.patch.object(bus.os.path, 'expanduser', lambda p: p.replace('~', home or '/nonexistent')):
+            if 'AGENT_BUS_HOST' not in env:
+                os.environ.pop('AGENT_BUS_HOST', None)
+            return bus.machine_label()
+
+    def test_env_wins_and_bad_values_mean_none(self):
+        self.assertEqual(self.label({'AGENT_BUS_HOST': 'agent-box'}), 'agent-box')
+        for v in ('', 'local', 'server', 'two words', '-x', 'a/b', 'x' * 64):
+            self.assertIsNone(self.label({'AGENT_BUS_HOST': v}), v)
+        self.assertIsNone(self.label({'AGENT_BUS_HOST': 'agent-box', 'AGENT_BUS_ROLE': 'server'}))
+        self.assertIsNone(self.label({'AGENT_BUS_HOST': 'agent-box', 'AGENT_BUS_ROLE': 'local'}))
+
+    def test_host_file_then_hostname_of_a_linux_client(self):
+        with tempfile.TemporaryDirectory() as home:
+            os.makedirs(os.path.join(home, '.config/agent-bus'))
+            with open(os.path.join(home, '.config/agent-bus/host'), 'w') as fh:
+                fh.write('runner-1\n')
+            self.assertEqual(self.label({}, home=home, platform='linux'), 'runner-1')
+            with open(os.path.join(home, '.config/agent-bus/host'), 'w') as fh:
+                fh.write('local\n')  # said on purpose: the laptop, no hostname
+            self.assertIsNone(self.label({}, home=home, platform='linux'))
+        self.assertEqual(self.label({}, platform='linux', node='agent-box.local'), 'agent-box')
+        self.assertIsNone(self.label({}, platform='darwin'))  # the laptop has no host file
+
+    def test_this_host_on_an_agent_machine(self):
+        with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'client', 'AGENT_BUS_HOST': 'agent-box'}):
+            self.assertEqual(bus.this_host(), 'agent-box')
+            self.assertFalse(bus.runs_here('local'))
+            self.assertFalse(bus.can_wake('local'))
+            self.assertFalse(bus.can_type('local'))  # a laptop session: the laptop types it
+        self.assertTrue(bus.bus_machine(None) and bus.bus_machine('local') and bus.bus_machine('server'))
+        self.assertFalse(bus.bus_machine('agent-box'))
+
+
+class AgentMachineTest(BusBase):
+    """Root fix: a session of the VM agent-box has host 'agent-box'. Neither the laptop nor
+    server can type into it or resume it, also when a transcript of the same id is there. Its messages go to the
+    router inbox at once (no queue, no 30-min alarm card) and its waits close."""
+    repo, fake_herdr, park, msg = ParkTest.repo, ParkTest.fake_herdr, ParkTest.park, ParkTest.msg
+    VM, LABEL = '/home/me.guest', 'agent-box'
+
+    def setUp(self):
+        super().setUp()
+        self.with_transcripts()  # a transcript is here: only the host can stop the resume
+        self.cards, self.remote, self.typed = [], [], []
+        for name, f in (('polar_trust_card', lambda *a, **k: self.cards.append(('trust', a)) or True),
+                        ('polar_question_card', lambda *a, **k: self.cards.append(('question', a)) or True),
+                        ('wake_remote', lambda c, sid, *a, **k: self.remote.append(sid) or (True, 'tmux')),
+                        ('deliver_pane', lambda place, text, stash=False: self.typed.append(place) or 0),
+                        ('deliver_tmux', lambda place, text, stash=False: self.typed.append(place) or 0)):
+            p = mock.patch.object(bus, name, f)
+            p.start()
+            self.addCleanup(p.stop)
+        saved = (bus.herdr, bus.schedule_tab_close, bus.time)
+        self.addCleanup(lambda: [setattr(bus, k, v) for k, v in zip(('herdr', 'schedule_tab_close', 'time'), saved)])
+        self.inbox = os.path.join(self.tmp.name, 'inbox.md')
+        p = mock.patch.dict(os.environ, {'AGENT_BUS_INBOX': self.inbox})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def router_lines(self):
+        """Inbox lines written here, plus router notes queued for the router's machine (on server in these tests:
+        the router host is the laptop)."""
+        out = []
+        if os.path.exists(self.inbox):
+            with open(self.inbox) as fh:
+                out = [l for l in fh.read().splitlines() if l.strip()]
+        return out + [r[0] for r in self.c.execute("SELECT text FROM deliveries WHERE source='router-note' ORDER BY id")]
+
+    def on_vm(self, sid=A, **cols):
+        cols = {'host': self.LABEL, 'cwd': self.VM, 'pane': 'w4:p1', **cols}
+        with self.c:
+            self.c.execute("UPDATE sessions SET %s WHERE session_id=?" % ", ".join(f"{k}=?" for k in cols),
+                           (*cols.values(), sid))
+
+    def started(self, calls):
+        return [c for c in calls if c[:2] in (('tab', 'create'), ('pane', 'run'))]
+
+    def open_waits(self):
+        return self.c.execute("SELECT count(*) FROM waits WHERE session_id=? AND cancelled_at IS NULL", (A,)).fetchone()[0]
+
+    def check_wake(self, role):
+        calls = self.park(['person:Alex', 'time:+3h'])  # parked before the fix, as a laptop row
+        self.on_vm()
+        bus.match_slack(self.c, [self.msg(text='approved')])
+        with mock.patch.object(bus, 'bus_role', lambda: role):
+            res = bus.wake(self.c, 2)
+        self.assertEqual(len(res), 1, res)
+        self.assertTrue(res[0].startswith('failed: '), res)
+        self.assertIn(f'runs on agent machine {self.LABEL}', res[0])
+        self.assertEqual((self.started(calls), self.remote, self.typed, self.cards), ([], [], [], []))
+        self.assertEqual(self.open_waits(), 0)
+        ev = self.c.execute("SELECT data FROM events WHERE session_id=? AND type='wake-agent-machine'", (A,)).fetchall()
+        self.assertEqual([json.loads(r['data']) for r in ev], [{'cwd': self.VM, 'cancelled': 2, 'host': self.LABEL}])
+        lines = self.router_lines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn('met wait person:alex is cancelled', lines[0])
+        self.assertIn('approved', lines[0])
+        with mock.patch.object(bus, 'bus_role', lambda: role):
+            self.assertEqual(bus.wake(self.c, 2), [])
+
+    def test_laptop_wake_opens_no_tab(self):
+        self.check_wake('local')
+
+    def test_server_wake_opens_no_tmux(self):
+        self.check_wake('server')
+
+    def test_a_message_for_a_live_vm_session_goes_to_the_router_at_once(self):
+        self.on_vm()
+        with self.c:
+            self.c.execute("INSERT INTO waits(session_id, kind, key, created_at) VALUES(?, 'polar', 'abc123', ?)",
+                           (A, bus.now()))
+        did, _ = bus.delivery_add(self.c, A, 'Polar (decision): the owner chose «go»', ref='polar:abc123',
+                                  wait='polar:abc123', source='polar')
+        ok, out = bus.delivery_try(self.c, dict(self.c.execute('SELECT * FROM deliveries WHERE id=?', (did,)).fetchone()))
+        self.assertTrue(ok, out)
+        self.assertIn(f'runs on agent machine {self.LABEL}', out)
+        self.assertEqual(self.typed, [])
+        self.assertIsNotNone(self.c.execute('SELECT done_at FROM deliveries WHERE id=?', (did,)).fetchone()[0])
+        lines = self.router_lines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(f'agent-bus deliver {did} (polar) for session {A}', lines[0])
+        self.assertIn('the owner chose «go»', lines[0])
+        self.assertEqual(self.open_waits(), 0)
+        with mock.patch.object(bus, 'polar_wake_card', lambda *a, **k: self.cards.append(a) or True):
+            self.assertEqual(bus.delivery_alarm(self.c, now_s=__import__('time').time() + 7200), [])
+        self.assertEqual(self.cards, [])  # nothing stays open: no «message not delivered» card
+
+    def test_a_slack_message_its_parked_wait_took_reaches_the_router_once(self):
+        self.park(['person:Alex'])
+        self.on_vm()
+        m = self.msg(text='please merge it')
+        bus.match_slack(self.c, [m])
+        did, _ = bus.delivery_add(self.c, A, 'Alex: please merge it', ref=f"slack:{m['channel']}:{m['ts']}",
+                                  source='slack')
+        ok, out = bus.delivery_try(self.c, dict(self.c.execute('SELECT * FROM deliveries WHERE id=?', (did,)).fetchone()))
+        self.assertTrue(ok, out)
+        self.assertNotIn('its resume will have it', out)  # no resume will come
+        self.assertEqual(self.open_waits(), 0)
+        self.assertEqual(bus.wake(self.c, 2), [])
+        lines = self.router_lines()
+        self.assertEqual(len(lines), 1, lines)  # the delivery's own line, not a second one for the wait
+        self.assertIn('please merge it', lines[0])
+
+    def test_an_if_live_message_is_not_delivered(self):
+        self.on_vm()
+        did, _ = bus.delivery_add(self.c, A, 'FYI', source='cli', live_only=True)
+        ok, out = bus.delivery_try(self.c, dict(self.c.execute('SELECT * FROM deliveries WHERE id=?', (did,)).fetchone()))
+        self.assertTrue(ok, out)
+        self.assertIn('not delivered', out)
+        self.assertEqual((self.router_lines(), self.typed), ([], []))
+
+    def test_server_pull_takes_a_vm_row_that_missed_its_first_try(self):
+        self.on_vm()
+        did, _ = bus.delivery_add(self.c, A, 'late text', source='cli')
+        with mock.patch.object(bus, 'bus_role', lambda: 'server'), mock.patch.object(bus, 'dead_sweep', lambda c: None), \
+                mock.patch.object(bus, 'laptop_away', lambda c: False):
+            out = bus.pull(self.c)
+        self.assertEqual(len(out), 1, out)
+        self.assertIsNotNone(self.c.execute('SELECT done_at FROM deliveries WHERE id=?', (did,)).fetchone()[0])
+        self.assertIn('late text', self.router_lines()[0])
+
+    def test_park_and_handoff_refuse(self):
+        self.repo()
+        self.on_vm()
+        code, msg = bus.park(self.c, A, ['person:Alex'], 'x', 'n', allow_dirty=True, polar_fn=lambda sid: [])
+        self.assertEqual(code, 3)
+        self.assertIn(f'runs on agent machine {self.LABEL}', msg)
+        self.assertIsNone(self.c.execute('SELECT parked_at FROM sessions WHERE session_id=?', (A,)).fetchone()[0])
+        code, msg = bus.handoff(self.c, A, 'x', 'note', allow_dirty=True, spawn=False)
+        self.assertEqual(code, 3)
+        self.assertIn('agent machine', msg)
+        self.assertIsNone(self.c.execute('SELECT ended_at FROM sessions WHERE session_id=?', (A,)).fetchone()[0])
+
+    def test_on_the_vm_park_wake_and_pull_refuse_for_an_old_laptop_row(self):
+        self.repo()  # host 'local': registered before the fix
+        beats = []
+        with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'client', 'AGENT_BUS_HOST': self.LABEL}), \
+                mock.patch.object(bus, 'laptop_heartbeat', beats.append):
+            code, msg = bus.park(self.c, A, ['person:Alex'], 'x', 'n', allow_dirty=True, polar_fn=lambda sid: [])
+            self.assertEqual(code, 3, msg)
+            self.assertIn(f'runs on agent machine {self.LABEL}', msg)
+            self.assertIn('agent machine', bus.pull(self.c)[0])
+            self.assertIn('agent machine', bus.wake(self.c, 2)[0])
+        self.assertEqual(beats, [])  # no laptop heartbeat from the VM

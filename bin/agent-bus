@@ -75,6 +75,10 @@ Roles (~/.config/agent-bus/role, or env AGENT_BUS_ROLE):
           writes (register, claim, release, notmine, meet, unpark) queue, owners/who/session/events answer
           empty, park/handoff refuse, other commands exit 3.
   local   no file: bus.db on this machine (tests, rollback).
+  An agent machine is a client that is not the laptop, such as a VM on the server host: its hooks
+  register sessions with its own host value (~/.config/agent-bus/host, else the hostname of a client that is not
+  macOS). The bus cannot type into those sessions or resume them: a message for
+  one goes to the router inbox at once, a wake cancels its waits, and park/handoff/wake/pull refuse there.
   agent-bus flush [--quiet]   (client: send the queued lines now)
 """
 import json, os, random, re, shlex, shutil, sqlite3, subprocess, sys, time, uuid
@@ -257,13 +261,46 @@ def bus_role():
 SERVER_LABEL = os.environ.get("AGENT_BUS_SERVER_HOST", "server")  # the sessions.host value of a session that runs on server
 
 
+AGENT_HOST_FILE = "~/.config/agent-bus/host"
+_AGENT_HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+
+
+def machine_label():
+    """The sessions.host value of an agent machine: a bus client that is not the laptop, such as a VM on the
+    server host. Its sessions have no Herdr tab and no transcript on the laptop or the server, so no machine can
+    type into them or resume them. Env AGENT_BUS_HOST, else the file
+    ~/.config/agent-bus/host, else the hostname of a client that is not macOS. 'local' or no value: the laptop
+    (None). Only the client role has one: the server and tests (role local) give None."""
+    if bus_role() != "client":
+        return None
+    v = os.environ.get("AGENT_BUS_HOST")
+    if v is None:
+        try:
+            with open(os.path.expanduser(AGENT_HOST_FILE)) as fh:
+                v = fh.read()
+        except OSError:
+            v = None
+    if v is None and sys.platform != "darwin":  # a runner installed before the host file existed
+        v = os.uname().nodename.split(".")[0]
+    v = (v or "").strip()
+    return v if _AGENT_HOST_RE.fullmatch(v) and v not in ("local", SERVER_LABEL) else None
+
+
 def this_host():
-    return SERVER_LABEL if bus_role() == "server" else "local"
+    if bus_role() == "server":
+        return SERVER_LABEL
+    return machine_label() or "local"
 
 
 def runs_here(host):
     """True when a session with this `host` value runs on this machine (its cwd and tmux/Herdr are here)."""
     return (host or "local") == this_host()
+
+
+def bus_machine(host):
+    """True for the two machines where the bus types into sessions and resumes them: the laptop and the server.
+    False for an agent machine (machine_label): its messages go to the router inbox and its waits are cancelled."""
+    return (host or "local") in ("local", SERVER_LABEL)
 
 
 _REMOTE = None
@@ -792,6 +829,9 @@ def client_hook(argv):
             raw = json.dumps(p, ensure_ascii=False)
     except ValueError:
         return
+    label = None if flag(argv, "--host") else machine_label()
+    if label:  # an agent machine: its own host value; no Herdr pane or git read, no stage copy (not the laptop)
+        argv = list(argv) + ["--host", label]
     pre = laptop_fields(p) if not flag(argv, "--host") else None  # --host: a replayed server line
     outbox_append({"kind": "hook", "raw": raw, "pre": pre, "args": argv})
     kick_flush()
@@ -1590,6 +1630,9 @@ def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=Fals
         except Exception as e:
             warn = f"agent-bus: warning: could not list Polar cards ({e}); parked without polar waits."
     row = c.execute("SELECT cwd, host, tmux, pane, parked_at, ended_at FROM sessions WHERE session_id=?", (sid,)).fetchone()
+    elsewhere = agent_machine_of(row)
+    if elsewhere:
+        return 3, f"agent-bus: not parked: {elsewhere}"
     cwd = (row["cwd"] if row and row["cwd"] else os.getcwd())
     # The worktree is checked where the session runs; a session of the other machine checked it there.
     remote = not runs_here(row["host"] if row else None)
@@ -1679,6 +1722,9 @@ def handoff(c, sid, about, note, new_sid=None, allow_dirty=False, spawn=True):
     """Move claims and open waits to a new session id, end the old session, start the new one.
     Returns (exit code, message). `spawn` False: no process starts (tests)."""
     row = c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
+    elsewhere = agent_machine_of(row)
+    if elsewhere:
+        return 3, f"agent-bus: no handoff: {elsewhere}"
     cwd = (row["cwd"] if row and row["cwd"] else os.getcwd())
     remote = not runs_here(row["host"] if row else None)
     bad = None if allow_dirty or remote else dirty_dir(cwd, *([os.getcwd()] if bus_role() == "server" else []))
@@ -3982,6 +4028,10 @@ def wake_one(c, sid, wait_rows, ready_timeout=60, poll=2):
         return False, f"{sid} is a laptop session: the laptop wakes it"  # its transcript and Herdr are on the laptop
     if not take_wake_lease(c, sid):
         return False, f"{sid}: another wake runs"
+    if s is not None and not bus_machine(s["host"]):  # no tab, tmux or transcript of it on this machine or the other
+        msg = resume_stop(c, sid, s, "wake-agent-machine", f"runs on agent machine {s['host']}")
+        release_wake_lease(c, sid)
+        return False, msg
     # The lease goes back after a failure, also an exception, so the next wake tries again (a session that started
     # meanwhile is found running and only gets the text). Kept only when the resume ran but its bus write was lost.
     # A fresh start whose result is not known keeps the lease too (keep): the next wake looks for the new session
@@ -4275,23 +4325,42 @@ def fresh_finish(c, sid, new, used_ids, parked_s, msg, sets=None):
     return True, f"{sid} -> {new} (fresh session from the note; parked {hours} h; {msg})", False
 
 
-def no_transcript_stop(c, sid, s):
-    """Cancel the waits of a session that cannot resume here (transcript on another machine). Returns the message.
-    A delivery that met one of these waits goes to the router at its next try (its wait is cancelled). A met wait with
-    no delivery (a Slack or mail message that match-slack met: its delivery closed as «its resume will have it») gets
-    its own router line here, so the message is not lost."""
+def resume_stop(c, sid, s, etype, why, skip=None):
+    """Cancel the waits of a session that cannot resume here (`why`: its transcript is on another machine, or it runs
+    on an agent machine). Returns the message. A delivery that met one of these waits goes to the router at its next
+    try (its wait is cancelled). A met wait with no delivery (a Slack or mail message that match-slack met: its
+    delivery closed as «its resume will have it») gets its own router line here, so the message is not lost.
+    `skip`: the id of a met wait whose text reaches the router another way (the delivery of that same message)."""
     cwd = (s["cwd"] if s else "") or ""
     with c:
         met = c.execute("SELECT * FROM waits WHERE session_id=? AND met_at IS NOT NULL AND cancelled_at IS NULL "
                         "AND woken_at IS NULL AND delivery_id IS NULL ORDER BY id", (sid,)).fetchall()
         n = c.execute("UPDATE waits SET cancelled_at=? WHERE session_id=? AND cancelled_at IS NULL AND woken_at IS NULL",
                       (now(), sid)).rowcount
-        event(c, sid, "wake-no-transcript", {"cwd": cwd, "cancelled": n})
+        quiet = etype == "deliver-agent-machine" and not n  # one more message for it: the router line says enough
+        if not quiet:
+            event(c, sid, etype, {"cwd": cwd, "cancelled": n, **({"host": s["host"]} if s and not bus_machine(s["host"]) else {})})
     for w in met:
-        router_note(c, f"- {now()} agent-bus wake: session {sid} has no transcript on this machine (cwd {cwd}), so "
-                       f"its met wait {w['kind']}:{w['key']} is cancelled. Text: {flat(wait_summary(w), 400)}")
-    log_line(f"resume {sid[:8]} skipped: no transcript on this machine (cwd {cwd}); {n} waits cancelled")
-    return f"{sid}: no transcript on this machine (cwd {cwd}); {n} waits cancelled, no tab"
+        if w["id"] != skip:
+            router_note(c, f"- {now()} agent-bus wake: session {sid} {why} (cwd {cwd}), so its met wait "
+                           f"{w['kind']}:{w['key']} is cancelled. Text: {flat(wait_summary(w), 400)}")
+    if not quiet:
+        log_line(f"resume {sid[:8]} skipped: {why} (cwd {cwd}); {n} waits cancelled")
+    return f"{sid}: {why} (cwd {cwd}); {n} waits cancelled, no tab"
+
+
+def no_transcript_stop(c, sid, s):
+    return resume_stop(c, sid, s, "wake-no-transcript", "has no transcript on this machine")
+
+
+def agent_machine_of(s):
+    """Why session row `s` cannot park or hand off: it runs on an agent machine, or this process runs on one.
+    None on the laptop and the server."""
+    h = s["host"] if s is not None and not bus_machine(s["host"]) else machine_label()
+    if not h:
+        return None
+    return (f"this session runs on agent machine {h}. The bus cannot type into it or resume it there, so no wait "
+            f"would wake it. Finish the work in this session, or write the state and the next step in your last reply.")
 
 
 def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
@@ -4428,6 +4497,8 @@ def wake_held(c, sid):
 def wake(c, max_n=2, only=None, ignore_budget=False, **kw):
     """Resume parked sessions with a met wait. Returns list of result strings.
     At most resume_budget() resumes in 10 min: a met wait over the budget stays met and a later wake resumes it."""
+    if machine_label():
+        return [f"agent machine {machine_label()}: the laptop and the server run wake"]
     out = []
     # A session parked less than the settle time ago may still close its tab or tmux (15-20 s): a wake now would
     # type into the closing one. A closed session (ended_at) has no tab or tmux left: no wait.
@@ -4585,7 +4656,10 @@ def can_type(host):
 
 
 def can_wake(host, s=None):
-    """Same rule as wake_one: server wakes server sessions and staged laptop sessions; the laptop wakes both."""
+    """Same rule as wake_one: server wakes server sessions and staged laptop sessions; the laptop wakes both.
+    An agent machine wakes none (no Herdr, no transcripts of the other machines)."""
+    if machine_label():
+        return False
     return (host or "local") == SERVER_LABEL or bus_role() != "server" or (s is not None and staged_ok(s))
 
 
@@ -5042,6 +5116,16 @@ def _delivery_try(c, d, again=False):
         with c:
             c.execute("UPDATE deliveries SET host=? WHERE id=?", (host, did))
     took = slack_wait_took(c, sid, d["ref"])
+    if not bus_machine(host):
+        # An agent machine (a VM): no tab or tmux the bus can type into, no transcript to resume. The text
+        # goes to the router at once (no queue, no 30-min alarm card) and the session's waits close, so no wake tries
+        # it later. A --if-live message is only worth a live box: none here.
+        if d.get("live_only"):
+            return True, f"not delivered: {sid[:8]} runs on agent machine {host} (--if-live: no box to type into)"
+        resume_stop(c, sid, s, "deliver-agent-machine", f"runs on agent machine {host}",
+                    skip=took["id"] if took else None)
+        return True, delivery_to_router(c, d, f"{sid[:8]} runs on agent machine {host}; the bus cannot type into it "
+                                              f"or resume it")
     # Skip only when a resume carries the message: it had it (woken), or the session is parked and wake will resume
     # it (not deferred: 2+ parked sessions wait for that person and the router picks). Else type it as usual.
     if took and (took["woken_at"] or (s["parked_at"] and took["session_id"] == sid and not took["deferred_at"])):
@@ -5202,6 +5286,8 @@ def deliver(c, sid, text, ref=None, wait=None, source=None, place=None, live_onl
 def pull(c, max_n=5, budget=60.0):
     """Try the open deliveries of this machine's sessions, oldest first, one blocked row per session at most.
     Returns one line per row tried."""
+    if machine_label():  # an agent machine: no laptop heartbeat, Herdr sweep or laptop rows from here
+        return [f"agent machine {machine_label()}: the laptop and the server run pull"]
     t0, out, blocked = time.time(), [], set()
     skip = apply_done_journal(c)
     if bus_role() != "client":  # the bus machine cleans up; the laptop sends no write when there is nothing to do
@@ -5228,11 +5314,14 @@ def pull(c, max_n=5, budget=60.0):
             raise
         except Exception as e:
             log_line(f"dead sweep: {e}")
+    # The server also takes the rows of an agent machine's sessions (no pull runs there): they go to the router.
     if role == "server" and laptop_away(c):  # slice 5b: a message for a staged laptop session may take it over
-        where, a = ("(host=? OR (host='local' AND created_at<?))", [SERVER_LABEL, ago_s(TAKEOVER_AFTER_S)])
+        where, a = ("(host=? OR host NOT IN ('local', ?) OR (host='local' AND created_at<?))",
+                    [SERVER_LABEL, SERVER_LABEL, ago_s(TAKEOVER_AFTER_S)])
     else:
         where, a = None, None
-    where, a = (where, a) if where else (("host=?", [SERVER_LABEL]) if role == "server" else
+    where, a = (where, a) if where else (("(host=? OR host NOT IN ('local', ?))", [SERVER_LABEL, SERVER_LABEL])
+                                         if role == "server" else
                 ("(host='local' OR (host=? AND created_at<?))", [SERVER_LABEL, ago_s(600)]) if role == "client" else
                 ("1=1", []))
     where = f"((session_id<>'' AND {where}) OR (session_id='' AND ?))"
