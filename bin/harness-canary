@@ -14,13 +14,17 @@ Steps, each timed and written to <state>/last.json:
             are skipped, not failed)
   delivery  polar-notify hands the answer to the session: the line reaches <state>/inbox (up to 90 s)
   push      optional: a command checks that push notifications work (HARNESS_CANARY_MANDO_PUSH_CMD)
+            A failure says how to turn push on again (HARNESS_CANARY_PUSH_HINT); one alarm per 12 h.
+  drift     (not in STEPS) optional: each git repo in HARNESS_CANARY_DRIFT_REPOS (a colon-separated list of paths)
+            gives one alarm per repo per 12 h when its tree is dirty or its HEAD is not in origin/main. A failed
+            `git fetch` (short timeout) is not drift. Without the setting the step is skipped.
 A step that is not set up is recorded as skipped and does not fail the check.
 A failed step calls harness-alarm with key canary:<step>. A card that is still open is discarded at the end.
 Env: HARNESS_CANARY_DIR, POLAR_BIN, AGENT_BUS_BIN, HARNESS_CANARY_TMUX, HARNESS_CANARY_HOST (the host name the bus
 knows the canary session by; default AGENT_BUS_SERVER_HOST, else `server`), HARNESS_CANARY_POLAR_API,
 HARNESS_CANARY_TOKEN (token file), HARNESS_CANARY_MANDO_STORE_CMD (run as `<cmd> canary-visible <card id>`),
 HARNESS_CANARY_MANDO_PUSH_CMD (run as `<cmd> health`), HARNESS_CANARY_MANDO_CWD, HARNESS_CANARY_WAIT (seconds,
-default 90), HARNESS_CANARY_SHOWN_WAIT (seconds, default 45), HARNESS_ALARM_BIN. Python 3 standard library only.
+default 90), HARNESS_CANARY_SHOWN_WAIT (seconds, default 45), HARNESS_ALARM_BIN, HARNESS_CANARY_PUSH_HINT, HARNESS_CANARY_DRIFT_REPOS, HARNESS_CANARY_FETCH_TIMEOUT. Python 3 standard library only.
 """
 import json
 import os
@@ -67,6 +71,8 @@ HOME = os.path.expanduser("~")
 BIN = os.path.dirname(os.path.realpath(__file__))
 SID = "ca4a2e00-0000-4000-8000-0000000000c1"   # one fixed session: the bus row is reused, never grows
 PLACE = "canary"
+DRIFT_REPEAT_MIN = 720   # one alarm per repo per 12 h
+PUSH_OFF_TEXT = "Turn push notifications on again in the approval app (the app's notification settings)"
 STEPS = ("session", "card", "visible", "answer", "delivery", "push")
 
 
@@ -89,9 +95,9 @@ def sh(cmd, timeout=60, cwd=None, stdin=None):
         return 255, "%s: %s" % (type(e).__name__, e)
 
 
-def alarm(key, title, text):
+def alarm(key, title, text, repeat_min=120):
     bin_ = env("HARNESS_ALARM_BIN", os.path.join(BIN, "harness-alarm"))
-    return sh([bin_, "--key", key, "--title", title, "--text", text[:300], "--repeat-min", "120"],
+    return sh([bin_, "--key", key, "--title", title, "--text", text[:300], "--repeat-min", str(repeat_min)],
               timeout=90)[0] == 0
 
 
@@ -136,11 +142,11 @@ class Check:
         self.stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
         self.marker = "canary-" + str(int(time.time()))
 
-    def record(self, name, ok, t0, err=""):
+    def record(self, name, ok, t0, err="", alarm_text=None, repeat_min=120):
         self.steps[name] = {"ok": ok, "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "ms": int((time.time() - t0) * 1000),
                             **({"error": err[:300]} if err else {})}
         if not ok:
-            alarm("canary:" + name, "Canary: step \"%s\" failed" % name, err or "no detail")
+            alarm("canary:" + name, "Canary: step \"%s\" failed" % name, alarm_text or err or "no detail", repeat_min)
         return ok
 
     def skip(self, name, why, ok=False):
@@ -236,7 +242,39 @@ class Check:
             self.skip("push", "not set up", ok=True)
             return True
         rc, out = sh(cmd + ["health"], cwd=cwd, timeout=30)
-        return self.record("push", rc == 0, t0, "" if rc == 0 else "push health: " + out)
+        # The owner can fix this in one tap on the phone, so say how, and ask at most twice a day (not every 2 h).
+        return self.record("push", rc == 0, t0, "" if rc == 0 else "push health: " + out,
+                           alarm_text=env("HARNESS_CANARY_PUSH_HINT", PUSH_OFF_TEXT), repeat_min=DRIFT_REPEAT_MIN)
+
+    def step_drift(self):
+        """Repos on this machine must match origin/main: a dirty tree or a HEAD that is not in origin/main is drift
+        (a deploy that was never committed). A failed fetch is not drift."""
+        t0 = time.time()
+        found = {}
+        repos = [r for r in env("HARNESS_CANARY_DRIFT_REPOS", "").split(":") if r]
+        for repo in repos:
+            if not os.path.isdir(os.path.join(repo, ".git")):
+                continue
+            name = os.path.basename(repo.rstrip("/"))
+            rc, out = sh(["git", "-C", repo, "status", "--porcelain"], timeout=20)
+            files = [l.split(None, 1)[-1] for l in out.splitlines() if l.strip()] if rc == 0 else []
+            ahead = False
+            frc, _ = sh(["git", "-C", repo, "fetch", "--quiet", "origin", "main"],
+                        timeout=int(env("HARNESS_CANARY_FETCH_TIMEOUT", "20")))
+            if frc == 0:
+                ahead = sh(["git", "-C", repo, "merge-base", "--is-ancestor", "HEAD", "origin/main"], timeout=20)[0] == 1
+            if not files and not ahead:
+                continue
+            parts = []
+            if files:
+                parts.append("files not saved in git: " + ", ".join(files[:8]) + (" ..." if len(files) > 8 else ""))
+            if ahead:
+                parts.append("HEAD is not in origin/main (code that never reached main)")
+            found[name] = parts
+            alarm("drift:" + name, "Drift in %s on the server" % name, "; ".join(parts), DRIFT_REPEAT_MIN)
+        self.steps["drift"] = {"ok": not found, "ms": int((time.time() - t0) * 1000),
+                               "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                               **({"repos": sorted(found)} if found else {}), **({} if repos else {"skipped": "not set up"})}
 
     def cleanup(self):
         if self.card:  # an answered card is closed; a card that is still open is withdrawn
@@ -268,6 +306,7 @@ class Check:
             for n in ("card", "visible", "answer", "delivery"):
                 self.skip(n, "no session")
         self.step_push()
+        self.step_drift()
         self.cleanup()
         ok = all(self.steps.get(n, {}).get("ok") for n in STEPS)
         last = {"started": self.stamp, "ok": ok, "seconds": int(time.time() - t0), "steps": self.steps}

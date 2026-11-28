@@ -58,6 +58,7 @@ class CanaryTest(unittest.TestCase):
                                          'echo "$@" >> %s/polar.args\n[ "$1" = ask ] && echo \'{"id": "card-1"}\'; exit 0' % d),
                         AGENT_BUS_BIN=script(os.path.join(d, 'bus'), 'exit 0'),
                         HARNESS_CANARY_TMUX=script(os.path.join(d, 'tmux'), 'exit 0'))
+        self.env['HARNESS_CANARY_DRIFT_REPOS'] = os.path.join(d, 'no-such-repo')
         self.set_mando(store=0, push=0)
 
     def set_mando(self, store, push):
@@ -79,7 +80,7 @@ class CanaryTest(unittest.TestCase):
         rc, last = self.run_canary()
         self.assertEqual(rc, 0, last)
         self.assertTrue(last['ok'])
-        self.assertEqual(set(last['steps']), {'session', 'card', 'visible', 'answer', 'delivery', 'push'})
+        self.assertEqual(set(last['steps']), {'session', 'card', 'visible', 'answer', 'delivery', 'push', 'drift'})
         self.assertTrue(all(s['ok'] and 'at' in s and 'ms' in s for s in last['steps'].values()))
         self.assertEqual(self.alarm_keys(), [])
         path, auth, body = self.acts[0]
@@ -118,6 +119,51 @@ class CanaryTest(unittest.TestCase):
         rc, last = self.run_canary()
         self.assertEqual(rc, 1)
         self.assertEqual(self.alarm_keys(), ['canary:push'])
+
+    def test_push_alarm_text_and_repeat(self):
+        self.set_mando(store=0, push=1)
+        self.run_canary()
+        line = open(self.alarms).read()
+        self.assertIn('Turn push notifications on again', line)
+        self.assertIn('--repeat-min 720', line)
+
+    def git(self, repo, *a):
+        return subprocess.run(['git', '-C', str(repo), *a], capture_output=True, text=True, check=True,
+                              env=dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t',
+                                       GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@t')).stdout
+
+    def make_repo(self, name):
+        remote = os.path.join(self.d, name + '-remote.git')
+        repo = os.path.join(self.d, name)
+        subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', remote], check=True)
+        subprocess.run(['git', 'clone', '-q', remote, repo], check=True, capture_output=True)
+        open(os.path.join(repo, 'a.txt'), 'w').write('1')
+        self.git(repo, 'add', '.')
+        self.git(repo, 'commit', '-qm', 'one')
+        self.git(repo, 'push', '-q', 'origin', 'HEAD:main')
+        return repo
+
+    def test_drift_dirty_tree_and_unmerged_head(self):
+        clean, dirty, ahead = (self.make_repo(n) for n in ('clean', 'dirty', 'ahead'))
+        open(os.path.join(dirty, 'a.txt'), 'w').write('changed')
+        open(os.path.join(ahead, 'b.txt'), 'w').write('x')
+        self.git(ahead, 'add', '.')
+        self.git(ahead, 'commit', '-qm', 'local only')
+        self.env['HARNESS_CANARY_DRIFT_REPOS'] = ':'.join([clean, dirty, ahead])
+        self.run_canary()
+        text = open(self.alarms).read()
+        self.assertEqual(sorted(k for k in self.alarm_keys() if k.startswith('drift:')), ['drift:ahead', 'drift:dirty'])
+        self.assertIn('a.txt', text)
+        self.assertIn('--repeat-min 720', text)
+        last = json.load(open(os.path.join(self.d, 'state', 'last.json')))
+        self.assertEqual(last['steps']['drift']['repos'], ['ahead', 'dirty'])
+
+    def test_failed_fetch_is_not_drift(self):
+        repo = self.make_repo('r')
+        self.git(repo, 'remote', 'set-url', 'origin', os.path.join(self.d, 'gone.git'))
+        self.env['HARNESS_CANARY_DRIFT_REPOS'] = repo
+        self.run_canary()
+        self.assertEqual([k for k in self.alarm_keys() if k.startswith('drift:')], [])
 
     def test_card_not_visible_skips_answer(self):
         self.set_mando(store=1, push=0)
