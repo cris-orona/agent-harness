@@ -309,6 +309,14 @@ class StuckBoxTest(Base):
         self.assertEqual(bus.stuck_answers(self.c), [])
         self.assertEqual(len(self.cards), 2)
 
+    def test_failed_spawn_opens_the_texts_again_and_drops_the_stub_session(self):
+        bus.handoff_spawn_remote = lambda *a, **k: (False, 'ssh down')
+        before = self.c.execute("SELECT count(*) FROM sessions").fetchone()[0]
+        self.sweep_and_answer(('chosen', 'nueva'))
+        self.assertEqual(len(self.open_rows()), 2)  # not closed as «delivered»: they wait for the old session
+        self.assertEqual(self.c.execute("SELECT count(*) FROM sessions").fetchone()[0], before)
+        self.assertEqual(bus.stuck_sweep(self.c), [])  # still no second card for this episode
+
     def test_status_calls_are_capped_for_each_tick(self):
         calls = []
         bus.polar_card_status = lambda card: calls.append(card) or ('shown', None)

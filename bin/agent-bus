@@ -4871,6 +4871,12 @@ def stuck_new_session(c, sid, s, ds, card=""):
                                        wake_prompt(text, 6000))
     except Exception as e:
         ok, msg = False, str(e)
+    if not ok:  # the owner's texts must not read «delivered»: open them again for the old session, drop the stub row
+        with c:
+            for x in ds:
+                c.execute("UPDATE deliveries SET done_at=NULL, outcome=NULL WHERE id=? AND outcome LIKE ?",
+                          (x["id"], f"delivered to the new session {new}%"))
+            c.execute("DELETE FROM sessions WHERE session_id=?", (new,))
     return (new, msg) if ok else (None, msg)
 
 
@@ -4926,7 +4932,7 @@ def stuck_answers(c):
                 stuck_send_card(f"La sesión nueva no arrancó ({clip_text(flat(s['title'] or sid[:8], 50), 50)})",
                                 "Pediste entregar los mensajes a una sesión nueva y no pudo iniciar. No lo reintento solo.",
                                 f"No pude abrir la sesión nueva: {flat(msg, 200)}\n\n"
-                                f"Los {len(rows)} mensaje(s) quedaron cerrados en el bus; revisa la sesión {sid} a mano.\n")
+                                f"Los {len(rows)} mensaje(s) siguen en cola para la sesión {sid}: se escriben si su caja se libera.\n")
             continue
         with c:
             event(c, sid, "stuck-answer", {"card": d["card"], "choice": what})
