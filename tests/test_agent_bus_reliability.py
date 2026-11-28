@@ -96,5 +96,154 @@ class InitiativeDeliverTest(Base):
         self.assertEqual((code, res['route'], res['session']), (0, 'parked', A))
 
 
+
+BOX = '─' * 30
+DRAFT = f"some output\n{BOX}\n❯ half a sentence typed\n{BOX}\n  ? for shortcuts\n"
+PERMISSION = "Bash command\n  rm -rf build\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"
+WORKING = "Thinking…\n✻ Working (12s · esc to interrupt)\n"
+
+
+class StuckBoxTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.saved = {k: getattr(bus, k) for k in ('place_screen', 'stuck_send_card', 'polar_card_status',
+                                                    'handoff_spawn_remote')}
+        self.screen, self.cards, self.status, self.spawned = DRAFT, [], ('shown', None), []
+        bus.place_screen = lambda host, place: self.screen
+        bus.stuck_send_card = lambda title, ctx, body: self.cards.append((title, ctx, body)) or 'card%d' % len(self.cards)
+        bus.polar_card_status = lambda card: self.status
+        bus.handoff_spawn_remote = lambda c, old, new, s, text, *a, **k: self.spawned.append((old, new, text)) or (True, 'ok')
+        self.session(A, host=bus.SERVER_LABEL, tmux='task-wa', title='Case Alpha')
+        self.add('hola', 15)
+        self.add('otra', 12)
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(bus, k, v)
+        super().tearDown()
+
+    def add(self, text, mins, sid_=A):
+        with self.c:
+            self.c.execute("INSERT INTO deliveries(session_id, host, text, ref, created_at, tries, outcome, place) "
+                           "VALUES(?,?,?,?,?,?,?,?)", (sid_, bus.SERVER_LABEL, text, text, bus.ago_s(mins * 60), 4,
+                                                       'queued: no free input box', 'task-wa'))
+
+    def open_rows(self):
+        return self.c.execute('SELECT * FROM deliveries WHERE done_at IS NULL').fetchall()
+
+    def test_one_card_per_episode_with_reason_screen_and_messages(self):
+        self.screen = DRAFT.replace('half a sentence', 'token=abc123secret')
+        self.assertEqual(bus.stuck_sweep(self.c), [A])
+        title, ctx, body = self.cards[0]
+        self.assertEqual(title, 'La sesión Case Alpha no recibe mensajes: hay un borrador en la caja de entrada')
+        self.assertIn('«hola»', body)
+        self.assertIn('«otra»', body)
+        self.assertIn('some output', body)
+        self.assertNotIn('abc123secret', body)
+        self.assertLessEqual(len(ctx), 280)
+        self.assertEqual(bus.stuck_sweep(self.c), [])  # same episode: no second card
+        self.assertEqual(len(self.cards), 1)
+
+    def test_reasons(self):
+        for screen, word in ((PERMISSION, 'pregunta o un permiso'), ('???\nnothing known\n', 'no se reconoce')):
+            self.screen = screen
+            with self.c:
+                self.c.execute("DELETE FROM events WHERE type='stuck-card'")
+            self.cards.clear()
+            bus.stuck_sweep(self.c)
+            self.assertIn(word, self.cards[0][0])
+
+    def test_no_card_when_working_young_known_prompt_or_empty_box(self):
+        self.screen = WORKING
+        self.assertEqual(bus.stuck_sweep(self.c), [])
+        self.screen = f"x\n{BOX}\n❯ \n{BOX}\n"
+        self.assertEqual(bus.stuck_sweep(self.c), [])
+        self.screen = "Do you trust the files in this folder?\n❯ 1. Yes, proceed\n  2. No, exit\n"
+        if bus.question_kind(self.screen):
+            self.assertEqual(bus.stuck_sweep(self.c), [])
+        with self.c:
+            self.c.execute("UPDATE deliveries SET created_at=?", (bus.ago_s(120),))
+        self.screen = DRAFT
+        self.assertEqual(bus.stuck_sweep(self.c), [])
+        self.assertEqual(self.cards, [])
+
+    def test_delivery_alarm_does_not_double_the_card(self):
+        self.add('viejo', 45)
+        with self.c:
+            self.c.execute("UPDATE deliveries SET created_at=? WHERE text='hola'", (bus.ago_s(45 * 60),))
+        bus.stuck_sweep(self.c)
+        carded = []
+        saved = bus.polar_wake_card
+        bus.polar_wake_card = lambda *a, **k: carded.append(a) or True
+        try:
+            self.assertEqual(bus.delivery_alarm(self.c), [])
+        finally:
+            bus.polar_wake_card = saved
+        self.assertEqual(carded, [])
+
+    def sweep_and_answer(self, status):
+        bus.stuck_sweep(self.c)
+        self.status = status
+        return bus.stuck_answers(self.c)
+
+    def test_answer_discard_closes_rows(self):
+        self.sweep_and_answer(('chosen', 'descartar'))
+        self.assertEqual(self.open_rows(), [])
+        self.assertIn('discarded', self.c.execute('SELECT outcome FROM deliveries').fetchone()[0])
+        self.assertEqual(bus.stuck_answers(self.c), [])  # answered once
+
+    def test_answer_new_session_spawns_with_texts_and_line(self):
+        self.sweep_and_answer(('chosen', 'nueva'))
+        old, new, text = self.spawned[0]
+        self.assertEqual(old, A)
+        self.assertIn(f'La sesión {A} está parada; su tema era Case Alpha', text)
+        self.assertIn('hola', text)
+        self.assertIn('otra', text)
+        self.assertEqual(self.open_rows(), [])
+        self.assertEqual(self.c.execute('SELECT handoff_from FROM sessions WHERE session_id=?', (new,)).fetchone()[0], A)
+
+    def test_answer_wait_holds_cards_for_six_hours(self):
+        self.sweep_and_answer(('chosen', 'esperar'))
+        self.assertEqual(len(self.open_rows()), 2)
+        self.assertEqual(bus.stuck_sweep(self.c), [])
+        with self.c:
+            self.c.execute("UPDATE events SET at=? WHERE type='stuck-answer'", (bus.ago_s(6 * 3600 + 60),))
+        self.assertEqual(bus.stuck_sweep(self.c), [A])
+        self.assertEqual(len(self.cards), 2)
+
+    def test_pending_card_is_not_acted_on(self):
+        self.assertEqual(self.sweep_and_answer(('shown', None)), [])
+        self.assertEqual(len(self.open_rows()), 2)
+
+    def test_refused_card_is_retried_later(self):
+        bus.stuck_send_card = lambda *a: ''
+        bus.stuck_sweep(self.c)
+        self.assertEqual(bus.stuck_sweep(self.c), [])
+        with self.c:
+            self.c.execute("UPDATE events SET at=? WHERE type='stuck-card'", (bus.ago_s(bus.CARD_RETRY_S + 5),))
+        bus.stuck_send_card = lambda *a: 'c9'
+        self.assertEqual(bus.stuck_sweep(self.c), [A])
+
+
+class LogChangeTest(Base):
+    def test_same_message_is_logged_once_then_with_backoff(self):
+        lines = []
+        saved = bus.log_line
+        bus.log_line = lines.append
+        try:
+            self.assertTrue(bus.log_change('k', 'box is not free'))
+            self.assertFalse(bus.log_change('k', 'box is not free'))
+            self.assertTrue(bus.log_change('k', 'another state'))      # a change logs at once
+            self.assertTrue(bus.log_change('k', 'box is not free'))
+            path = os.path.join(bus.state_dir(), 'log-throttle.json')
+            st = json.load(open(path))
+            st['k']['at'] -= bus.LOG_BACKOFF_FIRST + 1
+            json.dump(st, open(path, 'w'))
+            self.assertTrue(bus.log_change('k', 'box is not free'))   # backoff over
+            self.assertFalse(bus.log_change('k', 'box is not free'))  # next backoff is longer
+        finally:
+            bus.log_line = saved
+        self.assertEqual(len(lines), 4)
+
 if __name__ == '__main__':
     unittest.main()

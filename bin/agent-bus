@@ -1213,6 +1213,41 @@ def log_line(msg):
     print(f"agent-bus: {msg}", file=sys.stderr)
 
 
+LOG_BACKOFF_FIRST = 300    # s: a message that repeats unchanged is logged again after this, then 2x, 4x … up to the max
+LOG_BACKOFF_MAX = 6 * 3600
+
+
+def log_change(key, msg):
+    """log_line, but once per state change: the same `msg` for `key` is logged again only after a growing backoff
+    (300 s, 600 s … 6 h). 2026-11-25: «box is not free» filled the log on every tick for hours. Returns True when
+    the line was logged. A broken state file logs the line (never silence)."""
+    path = os.path.join(state_dir(), "log-throttle.json")
+    try:
+        with open(path) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        st = {}
+    e = st.get(key) if isinstance(st.get(key), dict) else {}
+    t = time.time()
+    same = e.get("msg") == msg
+    n = int(e.get("n", 0)) if same else 0
+    if same and t - float(e.get("at", 0)) < min(LOG_BACKOFF_FIRST * (2 ** max(n - 1, 0)), LOG_BACKOFF_MAX):
+        return False
+    st[key] = {"msg": msg, "at": t, "n": n + 1}
+    if len(st) > 400:  # keep the file small: drop the oldest keys
+        for k in sorted(st, key=lambda k: st[k].get("at", 0))[:100]:
+            del st[k]
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(st, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    log_line(msg if n == 0 else f"{msg} (again, {n + 1}x)")
+    return True
+
+
 def harness_alarm(key, title, text=""):
     """Loud failure channel that does not depend on Polar (the harness-alarm tool). Never raises.
     True when a channel took it. HARNESS_ALARM=0 turns it off; HARNESS_ALARM_BIN sets the tool path."""
@@ -2415,7 +2450,7 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
         log_line(f"{sid[:8]}: {why}")
         return False, f"{sid}: {why} ({name} is gone)"
     if rc not in (0, 4, 7):  # the session still counts as parked; its tmux stays for the next wake
-        log_line(f"started {sid[:8]} in {name}, but the resume text was not typed (herdr-deliver {rc}); next wake")
+        log_change(f"wake-nobox:{sid}", f"started {sid[:8]} in {name}, but the resume text was not typed (herdr-deliver {rc}); next wake")
         wake_no_box_note(c, sid, name, rows)
         return False, f"{sid} runs in {name} on {SERVER_LABEL}, but its box is not free (herdr-deliver {rc}); next wake types it"
     label = "☁️"  # herdr-renumber adds the position number
@@ -4546,7 +4581,8 @@ def pull(c, max_n=5, budget=60.0):
             out.append(f"{d['id']} expired")
             continue
         done, line = delivery_try(c, d)
-        out.append(f"{d['id']} {line}")
+        if done or log_change(f"pull:{d['id']}", f"{d['id']} {line}"):
+            out.append(f"{d['id']} {line}")  # a row that fails the same way again is told once, then with a backoff
         if not done and d["session_id"]:
             blocked.add(d["session_id"])
     if role == "server":
@@ -4555,6 +4591,11 @@ def pull(c, max_n=5, budget=60.0):
                 out.append(f"{name}: model limit menu; switched to Opus")
         except Exception as e:
             log_line(f"model limit sweep: {e}")
+        try:
+            stuck_answers(c)
+            stuck_sweep(c)
+        except Exception as e:
+            log_line(f"stuck sweep: {e}")
         try:
             delivery_alarm(c)
         except Exception as e:
@@ -4593,9 +4634,9 @@ def delivery_alarm(c, now_s=None):
         if len(told) >= DELIVERY_ALARM_MAX:
             break
         first = ds[0]["id"]
-        seen = False
-        for r in c.execute("SELECT at, data FROM events WHERE session_id=? AND type='delivery-alarm' ORDER BY at DESC",
-                           (sid,)):
+        seen = bool((stuck_card_for(c, sid, first) or {}).get("card"))  # the stuck-box card is the owner's card for this episode
+        for r in ([] if seen else c.execute("SELECT at, data FROM events WHERE session_id=? AND type='delivery-alarm' ORDER BY at DESC",
+                           (sid,))):
             try:
                 dd = json.loads(r["data"] or "{}")
             except ValueError:
@@ -4635,6 +4676,214 @@ def delivery_alarm(c, now_s=None):
                           f"{clip_text(title, 80)}: {len(ds)} message(s) older than {DELIVERY_ALARM_MIN} min")
         told.append(sid)
     return told
+
+
+# ---- the stuck input box (H1, 2026-11-25) ----------------------------------------------------------------------
+# A live session whose input box has not been free for STUCK_MIN and that is not working holds the owner's messages.
+# The sweep reads its screen, names the reason (question or permission, draft, unknown), and sends ONE Polar card
+# per stuck episode (an episode = the oldest open message). A later tick reads the answer (`polar status`):
+#   nueva     start a new session with the queued texts, and close those rows
+#   descartar close the rows with an outcome
+#   esperar   no new card for STUCK_WAIT_H hours
+# A known Claude Code prompt (trust, start question, model limit menu) keeps its own card: the sweep skips it.
+STUCK_MIN = 10
+STUCK_WAIT_H = 6
+STUCK_SCREEN_LINES = 15
+SECRET_RX = re.compile(r"(sk-[A-Za-z0-9_-]{8,}|xox[a-z]-[\w-]+|gh[pousr]_\w{20,}|eyJ[\w-]{15,}\.[\w.-]+|"
+                       r"(?i:bearer\s+\S+)|(?i:(?:token|password|passwd|secret|api[_-]?key|authorization)\s*[=:]\s*\S+))")
+STUCK_OPTIONS = (("esperar", "Esperar"), ("nueva", "Entregar a una sesión nueva"),
+                 ("descartar", "Descartar los mensajes"))
+
+
+def strip_secrets(text):
+    return SECRET_RX.sub("[oculto]", text or "")
+
+
+def box_text(out):
+    """What is typed after «❯» in the input box on this screen ('' when the box is empty or absent)."""
+    lines = (out or "").splitlines()
+    rules = [i for i, l in enumerate(lines) if l.strip().startswith("────")]
+    for a, b in zip(rules, rules[1:]):
+        first = next((l.strip() for l in lines[a + 1:b] if l.strip()), "")
+        if first.startswith("❯"):
+            return first[1:].strip()
+    return ""
+
+
+def stuck_reason(out):
+    """(kind, reason) for a screen with no free box, or None when the sweep must not act: the session works, a
+    known prompt has its own card, or the box is empty (the next try types)."""
+    low = (out or "").lower()
+    if "esc to interrupt" in low or question_kind(out) or limit_menu(out):
+        return None
+    if has_input_box(out):
+        return ("draft", "hay un borrador en la caja de entrada") if box_text(out) else None
+    if re.search(r"do you want|esc to cancel|\(y/n\)|enter to confirm|❯\s*1\.", out or "", re.I):
+        return "question", "espera una respuesta a una pregunta o un permiso"
+    return "unknown", "la pantalla no se reconoce"
+
+
+def stuck_card_for(c, sid, first):
+    """The latest stuck-card event of `sid` for the episode `first` (a delivery id), as a dict with `at`, or None."""
+    for r in c.execute("SELECT at, data FROM events WHERE session_id=? AND type='stuck-card' ORDER BY rowid DESC", (sid,)):
+        try:
+            d = json.loads(r["data"] or "{}")
+        except ValueError:
+            continue
+        if d.get("delivery") == first:
+            return dict(d, at=r["at"])
+    return None
+
+
+def stuck_answer_for(c, sid, card):
+    for r in c.execute("SELECT at, data FROM events WHERE session_id=? AND type='stuck-answer' ORDER BY rowid DESC", (sid,)):
+        try:
+            d = json.loads(r["data"] or "{}")
+        except ValueError:
+            continue
+        if d.get("card") == card:
+            return dict(d, at=r["at"])
+    return None
+
+
+def stuck_send_card(title, context, body):
+    """Send the decision card. Returns the card id, or '' when Polar did not take it. Never raises."""
+    cmd = [polar_bin(), "ask", "decision", "--title", title, "--context", context, "--requester", "agent-bus",
+           "--text-file", "-"]
+    for k, label in STUCK_OPTIONS:
+        cmd += ["--option", f"{k}:{label}"]
+    try:
+        p = subprocess.run(cmd, input=body, capture_output=True, text=True, timeout=30)
+        if p.returncode == 0:
+            return str(json.loads(p.stdout or "{}").get("id") or "")
+        log_line(f"stuck card «{title}» refused ({p.returncode}): {((p.stderr or '') + (p.stdout or '')).strip()[:200]}")
+    except Exception as e:
+        log_line(f"stuck card «{title}» failed: {e}")
+    return ""
+
+
+def polar_card_status(card):
+    """(status, chosen_option) of a Polar card, or (None, None) when Polar does not answer."""
+    try:
+        p = subprocess.run([polar_bin(), "status", card], capture_output=True, text=True, timeout=30)
+        d = json.loads(p.stdout or "{}") if p.returncode == 0 else {}
+        return d.get("status"), d.get("chosen_option")
+    except Exception:
+        return None, None
+
+
+def stuck_sweep(c, limit=2):
+    """Send the stuck-box cards (server role). Returns the session ids told."""
+    told = []
+    by = {}
+    for r in c.execute("SELECT * FROM deliveries WHERE done_at IS NULL AND session_id<>'' ORDER BY id"):
+        by.setdefault(r["session_id"], []).append(dict(r))
+    for sid, ds in by.items():
+        if len(told) >= limit:
+            break
+        s = c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        first = ds[0]
+        if (not s or s["ended_at"] or s["parked_at"] or (s["host"] or "local") != SERVER_LABEL
+                or not (first["tries"] or 0) or not older_than(first["created_at"], STUCK_MIN * 60)):
+            continue
+        prev = stuck_card_for(c, sid, first["id"])
+        if prev and not prev.get("card"):  # Polar did not take the card: try again after CARD_RETRY_S
+            if not older_than(prev["at"], CARD_RETRY_S):
+                continue
+        elif prev:  # a card is out: wait for the answer; «esperar» lets a new card go out after STUCK_WAIT_H
+            ans = stuck_answer_for(c, sid, prev["card"])
+            if not ans or ans.get("choice") != "esperar" or not older_than(ans["at"], STUCK_WAIT_H * 3600):
+                continue
+        place = s["tmux"] or first["place"]
+        if not place:
+            continue
+        try:
+            out = place_screen(SERVER_LABEL, place)
+        except Exception:
+            continue
+        why = stuck_reason(out)
+        if not why:
+            continue
+        kind, reason = why
+        name = clip_text(flat(s["title"] or sid[:8], 60), 60)
+        shown = [l.rstrip() for l in strip_secrets(out).splitlines() if l.strip()][-STUCK_SCREEN_LINES:]
+        msgs = "\n".join(f"- «{flat(strip_secrets(d['text'] or ''), 200)}»" for d in ds[:8])
+        body = (f"Tengo {len(ds)} mensaje(s) para esta sesión que no entran desde hace más de {STUCK_MIN} min, y la sesión "
+                f"no está trabajando: {reason}.\n\n**Mensajes en cola:**\n{msgs}\n\n"
+                f"**Lo que muestra la pantalla:**\n```\n" + "\n".join(shown) + "\n```\n\n"
+                "- **Esperar:** no te vuelvo a avisar de esta sesión en 6 horas.\n"
+                "- **Entregar a una sesión nueva:** abro una sesión nueva con estos mensajes.\n"
+                "- **Descartar los mensajes:** los cierro sin entregarlos.\n")
+        card = stuck_send_card(f"La sesión {name} no recibe mensajes: {reason}",
+                               f"Los mensajes de la sesión llevan más de {STUCK_MIN} min en cola. Decide qué hacer con ellos.",
+                               body)
+        with c:
+            event(c, sid, "stuck-card", {"delivery": first["id"], "card": card, "kind": kind,
+                                         "ids": [d["id"] for d in ds]})
+        log_line(f"stuck box {sid[:8]} ({kind}): card {card or 'NOT sent'}")
+        if card:
+            told.append(sid)
+    return told
+
+
+def stuck_new_session(c, sid, s, ds):
+    """Start a new session on the server with the queued texts. Returns (new id, text) or (None, why)."""
+    new = str(uuid.uuid4())
+    title = s["title"] or sid[:8]
+    text = (f"La sesión {sid} está parada; su tema era {title}\n\n" +
+            "\n\n".join(d["text"] for d in ds))
+    t = now()
+    with c:
+        c.execute("""INSERT INTO sessions(session_id, pane, cwd, branch, repo, title, started_at, last_seen, host, tmux, handoff_from)
+                     SELECT ?, '', cwd, branch, repo, title, ?, ?, host, '', session_id FROM sessions WHERE session_id=?""",
+                  (new, t, t, sid))
+        event(c, new, "stuck-successor", {"from": sid})
+    ok, msg = handoff_spawn_remote(c, sid, new, c.execute("SELECT * FROM sessions WHERE session_id=?", (new,)).fetchone(),
+                                   wake_prompt(text, 6000))
+    return (new, msg) if ok else (None, msg)
+
+
+def stuck_answers(c):
+    """Act on the owner's answer to each stuck-box card (one tick later). Returns the lines done."""
+    out = []
+    cards = []
+    for r in c.execute("SELECT session_id, at, data FROM events WHERE type='stuck-card' AND at>? ORDER BY rowid",
+                       (ago(14),)):
+        try:
+            d = json.loads(r["data"] or "{}")
+        except ValueError:
+            continue
+        if d.get("card") and not stuck_answer_for(c, r["session_id"], d["card"]):
+            cards.append((r["session_id"], d))
+    for sid, d in cards:
+        status, choice = polar_card_status(d["card"])
+        if status in (None, "shown", "pending", "sent", "open"):
+            continue
+        ids = d.get("ids") or []
+        rows = [dict(x) for x in c.execute(
+            f"SELECT * FROM deliveries WHERE done_at IS NULL AND session_id=? AND id IN ({','.join('?' * len(ids)) or 'NULL'}) "
+            "ORDER BY id", [sid] + ids)]
+        what = choice if status == "chosen" else "none"
+        if what == "descartar":
+            with c:
+                for x in rows:
+                    c.execute("UPDATE deliveries SET done_at=?, outcome=? WHERE id=? AND done_at IS NULL",
+                              (now(), "discarded: the owner chose «Descartar los mensajes» for a stuck session", x["id"]))
+            out.append(f"{sid[:8]}: {len(rows)} message(s) discarded")
+        elif what == "nueva" and rows:
+            s = c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
+            new, msg = stuck_new_session(c, sid, s, rows)
+            if not new:
+                log_line(f"stuck {sid[:8]}: new session failed: {msg}")
+                continue  # no answer recorded: the next tick tries again
+            with c:
+                for x in rows:
+                    c.execute("UPDATE deliveries SET done_at=?, outcome=? WHERE id=? AND done_at IS NULL",
+                              (now(), f"delivered to the new session {new} (the owner chose «Entregar a una sesión nueva»)", x["id"]))
+            out.append(f"{sid[:8]}: {len(rows)} message(s) moved to new session {new[:8]}")
+        with c:
+            event(c, sid, "stuck-answer", {"card": d["card"], "choice": what})
+    return out
 
 
 # ---- lineage and initiative delivery (2026-11-25) -----------------------------------------------------------
