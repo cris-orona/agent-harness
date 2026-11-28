@@ -2023,7 +2023,7 @@ def meet(c, kind, key, summary, sid=None, add=False, resume=False, delivery=None
         if not rows and add and sid:
             s = c.execute("SELECT parked_at FROM sessions WHERE session_id=?", (sid,)).fetchone()
             if s and not s["parked_at"] and resume:
-                c.execute("UPDATE sessions SET parked_at=? WHERE session_id=?", (now(), sid))
+                c.execute("UPDATE sessions SET parked_at=? WHERE session_id=?", (repark_time(c, sid), sid))
                 s = {"parked_at": True}
             if s and s["parked_at"]:
                 cur = c.execute("INSERT INTO waits(session_id, kind, key, about, created_at, delivery_id) VALUES(?,?,?,?,?,?)",
@@ -2037,7 +2037,9 @@ def meet(c, kind, key, summary, sid=None, add=False, resume=False, delivery=None
 def repark_time(c, sid):
     """The park time that meet(resume=True) gives a closed row: the parked_at that parked_empty_sweep cleared, when
     the session has not run since that sweep (its ended_at is not newer than the event), so a long park still gets
-    its fresh start from the park note (parked_seconds, FRESH_AFTER_S) as before the sweep; else now()."""
+    its fresh start from the park note (parked_seconds, FRESH_AFTER_S) as before the sweep; else the session's
+    ended_at (its last activity: a re-park after an earlier wake must look as long as the idle time, or no fresh
+    start happens); now() only for a session that has not ended."""
     r = c.execute("SELECT e.at, e.data, s.ended_at FROM events e JOIN sessions s ON s.session_id=e.session_id "
                   "WHERE e.session_id=? AND e.type='unpark-empty' ORDER BY e.rowid DESC LIMIT 1", (sid,)).fetchone()
     if r and r["ended_at"] and (r["at"] or "") >= r["ended_at"]:
@@ -2047,7 +2049,8 @@ def repark_time(c, sid):
             p = None
         if isinstance(p, str) and p:
             return p
-    return now()
+    e = c.execute("SELECT ended_at FROM sessions WHERE session_id=?", (sid,)).fetchone()
+    return (e["ended_at"] if e and e["ended_at"] else None) or now()
 
 
 def slack_hhmm(ts):
@@ -4177,6 +4180,65 @@ def last_park(c, sid):
         return {}
 
 
+AUTO_NOTE_CAP = 1500
+
+
+def last_assistant_text(path, cap=AUTO_NOTE_CAP):
+    """The last assistant text block of a transcript file (the end of it, at most `cap` chars); "" when none."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            f.seek(max(0, size - 3_000_000))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    for line in reversed(lines):
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(m, dict) or m.get("type") != "assistant":
+            continue
+        content = (m.get("message") or {}).get("content")
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        for b in reversed(content if isinstance(content, list) else []):
+            if isinstance(b, dict) and b.get("type") == "text" and (b.get("text") or "").strip():
+                return b["text"].strip()[-cap:]
+    return ""
+
+
+def auto_note(c, sid):
+    """A handoff note that the bus writes when the session left none (or only an old one): its last message, its
+    Polar cards and the old transcript path, so the new session can read more."""
+    tr = transcript_file(sid)
+    last = last_assistant_text(tr) if tr else ""
+    cards = c.execute("SELECT key, met_at FROM waits WHERE session_id=? AND kind='polar' AND cancelled_at IS NULL "
+                      "ORDER BY id", (sid,)).fetchall()
+    open_ids = list(dict.fromkeys(w["key"] for w in cards if not w["met_at"]))
+    done_ids = list(dict.fromkeys(w["key"] for w in cards if w["met_at"] and w["key"] not in open_ids))
+    lines = ["Automatic note: the session left no handoff note, so the bus wrote this one.",
+             "Last message of the session:", last or "(none found)",
+             "Polar cards open: " + (", ".join(open_ids) or "none") +
+             ("; answered: " + ", ".join(done_ids) if done_ids else ""),
+             "Old transcript (grep it for more): " + (tr or "(not found)")]
+    return "\n".join(lines)
+
+
+def fresh_park(c, sid):
+    """(park data, automatic?, built now?) for a fresh start. The last park note counts only when its park event is newer
+    than the session's last wake or fresh_wake event; an older note is from before an earlier wake and is stale.
+    No usable note: the automatic note."""
+    park = last_park(c, sid)
+    row = c.execute("SELECT MAX(rowid) m FROM events WHERE session_id=? AND type='park'", (sid,)).fetchone()
+    wake = c.execute("SELECT MAX(rowid) m FROM events WHERE session_id=? AND type IN ('wake', 'fresh_wake')",
+                     (sid,)).fetchone()
+    stale = bool(row and row["m"] and wake and wake["m"] and row["m"] < wake["m"])
+    if (park.get("note") or "").strip() and not stale:
+        return park, bool(park.get("auto_note")), False
+    return dict(park, note=auto_note(c, sid), auto_note=True), True, True
+
+
 def parked_seconds(s):
     try:
         t = datetime.strptime(s["parked_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
@@ -4285,8 +4347,11 @@ def fresh_text(c, sid, wait_rows, parked_s, moved):
     rows = met_waits(c, sid) or list(wait_rows)
     reason, summ, used = fitted_wake_text(c, rows, WAKE_PROMPT_CAP - 350 - (len(MOVE_NOTE) if moved else 0), fresh=True)
     hours = f"{round((parked_s or 0) / 3600, 1):g}"
+    auto = fresh_park(c, sid)[1]
+    state = ("Automatic note: the session left no handoff note. The note has its last message, its Polar cards "
+             "and the old transcript path." if auto else "Your handoff note has the state.")
     extra = ((MOVE_NOTE if moved else "") + f"{reason} You were parked for {hours} h, so this is a new session by "
-             "design. Your handoff note has the state.")
+             f"design. {state}")
     return extra, used
 
 
@@ -4303,8 +4368,6 @@ def fresh_wake(c, sid, s, wait_rows, ready_timeout=60, poll=2):
         parked_s = parked_seconds(s)
         if parked_s <= FRESH_AFTER_S:
             return None
-        if not (last_park(c, sid).get("note") or "").strip():
-            return None
         remote = bool(s["host"] and s["host"] != "local")
         if (remote or bus_role() != "server") and old_session_live(sid, s):
             return None  # it runs: the old path types into it
@@ -4318,10 +4381,14 @@ def fresh_wake(c, sid, s, wait_rows, ready_timeout=60, poll=2):
             return False, f"{sid}: {why}", False
         s = c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
         moved = True
+    park, auto, built = fresh_park(c, sid)
     extra, used = fresh_text(c, sid, wait_rows, parked_s, moved)
     new = str(uuid.uuid4())
     t = now()
     with c:  # the only write before the start; an error propagates (nothing started)
+        if built:
+            # `agent-bus note <old>` is what the new session reads: store the automatic note as a park event
+            event(c, sid, "park", {"note": park["note"], "waits": [], "about": park.get("about"), "auto_note": True})
         c.execute("""INSERT INTO sessions(session_id, pane, cwd, branch, repo, title, started_at, last_seen, ended_at,
                      host, tmux) SELECT ?, '', cwd, branch, repo, title, ?, ?, ?, host, '' FROM sessions WHERE session_id=?""",
                   (new, t, t, t, sid))

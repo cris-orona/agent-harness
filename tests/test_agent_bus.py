@@ -4969,10 +4969,57 @@ class FreshWakeTest(BusBase):
         self.assertNotIn('--model', run)
         self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='fresh_wake'").fetchone()[0], 0)
 
-    def test_two_hours_with_an_empty_note_resumes(self):
+    def write_transcript(self, text):
+        p = bus.transcript_file(A)
+        with open(p, 'w') as f:
+            f.write(json.dumps({'type': 'user', 'message': {'content': 'hi'}}) + '\n')
+            f.write(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'zzprev'}]}}) + '\n')
+            f.write(json.dumps({'type': 'assistant', 'message': {'content': [
+                {'type': 'text', 'text': text}, {'type': 'tool_use', 'name': 'Bash'}]}}) + '\n')
+        return p
+
+    def test_two_hours_with_an_empty_note_starts_fresh_with_an_automatic_note(self):
         self.parked(120, note='')
-        bus.wake(self.c, 2)
-        self.assertTrue(self.runs()[0].startswith(f'claude --resume {A} '))
+        tr = self.write_transcript('I wait for the tariff answer.')
+        res = bus.wake(self.c, 2)
+        self.assertTrue(res[0].startswith('ok'), res)
+        run = self.runs()[0]
+        self.assertNotIn('--resume', run)
+        sent = shlex.split(run)[-1]
+        self.assertIn('Automatic note: the session left no handoff note', sent)
+        note = self.cli('note', A)
+        self.assertIn('I wait for the tariff answer.', note)
+        self.assertNotIn('zzprev', note)
+        self.assertIn('aaaaaaaaaaaa', note)  # the open Polar card
+        self.assertIn(tr, note)  # the old transcript path
+
+    def test_auto_note_cuts_the_last_message_to_1500_chars(self):
+        self.write_transcript('x' * 5000)
+        note = bus.auto_note(self.c, A)
+        self.assertIn('x' * 1500, note)
+        self.assertNotIn('x' * 1501, note)
+
+    def test_stale_note_from_before_an_earlier_wake_is_not_used(self):
+        self.parked(120, note='old state')
+        with self.c:  # the session woke, ran, and parked no more
+            bus.event(self.c, A, 'wake', {})
+        self.write_transcript('newer work')
+        park, auto, built = bus.fresh_park(self.c, A)
+        self.assertTrue(auto and built)
+        self.assertIn('newer work', park['note'])
+        self.assertNotIn('old state', park['note'])
+        with self.c:  # a newer park brings a usable note again
+            bus.event(self.c, A, 'park', {'note': 'fresh state', 'waits': []})
+        park, auto, built = bus.fresh_park(self.c, A)
+        self.assertEqual((park['note'], auto, built), ('fresh state', False, False))
+
+    def test_meet_resume_parks_with_the_end_time_not_now(self):
+        old = minutes_ago(300)
+        with self.c:
+            self.c.execute('UPDATE sessions SET ended_at=?, parked_at=NULL WHERE session_id=?', (old, A))
+        self.assertEqual(bus.repark_time(self.c, A), old)
+        self.assertEqual(bus.meet(self.c, 'task', 'k', 's', A, add=True, resume=True), 1)
+        self.assertEqual(self.c.execute('SELECT parked_at FROM sessions WHERE session_id=?', (A,)).fetchone()[0], old)
 
     def test_switch_off_resumes(self):
         self.parked(120)
@@ -5052,13 +5099,15 @@ class FreshWakeTest(BusBase):
         self.assertIn(f'--resume {A}', new_cmd)
         self.assertNotIn('--model', new_cmd)
 
-    def test_remote_empty_note_resumes(self):
+    def test_remote_empty_note_starts_fresh_with_an_automatic_note(self):
         self.remote(120, note='')
         try:
             bus.wake(self.c, 2)
         finally:
             bus.deliver_tmux = self.saved_dt
-        self.assertIn(f'--resume {A}', [c for c in self.cmds if 'new-session' in c][0])
+        new_cmd = [c for c in self.cmds if 'new-session' in c][0]
+        self.assertNotIn('--resume', new_cmd)
+        self.assertIn('Automatic note', new_cmd)
 
     def test_remote_running_tmux_keeps_the_old_path(self):
         self.remote(120)
@@ -6932,7 +6981,9 @@ class ParkedEmptySweepTest(BusBase):
         self.row(A)  # join may touch the row; park it again as closed
         self.assertEqual(bus.parked_empty_sweep(self.c), [])
         self.assertEqual(self.parked(), self.OLD)
-        code, out = bus.initiative_deliver(self.c, "demand", "hello")
+        # the row ended long ago, so its wake is a fresh start: no Polar trust card in this test
+        with mock.patch.object(bus, 'polar_trust_card', lambda *a, **k: None):
+            code, out = bus.initiative_deliver(self.c, "demand", "hello")
         self.assertEqual((code, out['route'], out['session']), (0, 'parked', A))
         self.cli("initiative", "join", "demand", '--session', B)  # a released claim does not keep the row
         self.row(B)
