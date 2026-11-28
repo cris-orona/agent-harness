@@ -4,6 +4,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _isolate  # noqa: F401,E402  (role local, temp bus.db)
 import sqlite3, importlib.machinery, importlib.util, shlex, shutil, io, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 
 PATH = Path(__file__).resolve().parents[1] / "bin/agent-bus"
 loader = importlib.machinery.SourceFileLoader('agent_bus', str(PATH))
@@ -731,6 +732,74 @@ class ParkTest(BusBase):
         out = self.cli('deliveries', '--session', A)
         self.assertIn(A[:8], out)
         self.assertNotIn(B[:8], out)
+
+    # ---- short session ids (11-26): the CLI prints 8 characters, and others copy them into `deliver` ----
+    def run_cli(self, *argv):
+        """bus.cli in this process with deliver and wake faked; returns (calls, exit message or None)."""
+        calls = []
+        orig = (bus.deliver, bus.wake)
+        bus.deliver = lambda c, sid, text, *a, **k: calls.append((sid, text)) or 'queued'
+        bus.wake = lambda c, n, sid=None: calls.append(('wake', sid)) or []
+        try:
+            with mock.patch.object(bus, 'connect', return_value=self.c):
+                bus.cli(list(argv))
+            err = None
+        except SystemExit as e:
+            err = str(e.code)
+        finally:
+            bus.deliver, bus.wake = orig
+        return calls, err
+
+    def test_deliver_with_a_unique_short_prefix_uses_the_full_id(self):
+        calls, err = self.run_cli('deliver', A[:8], '--text', 'hi')
+        self.assertEqual(calls, [(A, 'hi')])
+
+    def test_deliver_with_a_full_id_router_and_unknown_id_is_unchanged(self):
+        self.assertEqual(self.run_cli('deliver', A, '--text', 'x')[0], [(A, 'x')])
+        self.assertEqual(self.run_cli('deliver', 'router', '--text', 'x')[0], [('', 'x')])
+        self.assertEqual(self.run_cli('deliver', 'deadbeef', '--text', 'x')[0], [('deadbeef', 'x')])
+        self.assertEqual(self.run_cli('deliver', 'zz', '--text', 'x')[0], [('zz', 'x')])
+
+    def test_deliver_with_an_ambiguous_prefix_errors_with_the_candidates(self):
+        other = A[:8] + '-1111-0000-0000-' + '1' * 12
+        with self.c:
+            bus.touch(self.c, other)
+        calls, err = self.run_cli('deliver', A[:8], '--text', 'hi')
+        self.assertEqual(calls, [])
+        self.assertIn('ambiguous', err)
+        self.assertIn(A, err)
+        self.assertIn(other, err)
+
+    def test_a_prefix_shorter_than_six_characters_is_not_resolved(self):
+        self.assertEqual(bus.resolve_session(self.c, A[:5]), A[:5])
+
+    def test_a_percent_sign_is_not_a_wildcard(self):
+        self.assertEqual(bus.resolve_session(self.c, 'aaaa%'), 'aaaa%')
+        self.assertEqual(bus.resolve_session(self.c, 'aaaaaa%'), 'aaaaaa%')
+
+    def test_resume_with_a_short_id_finds_the_session(self):
+        with self.c:
+            self.c.execute("UPDATE sessions SET ended_at='2026-11-25T00:00:00Z' WHERE session_id=?", (A,))
+        orig = bus.meet
+        bus.meet = lambda *a, **k: 1
+        try:
+            calls, err = self.run_cli('resume', A[:8], '--text', 'go on')
+        finally:
+            bus.meet = orig
+        self.assertIsNone(err)
+        self.assertEqual(calls, [('wake', A)])
+        calls, err = self.run_cli('resume', 'deadbeef', '--text', 'go on')
+        self.assertIn('unknown session deadbeef', err)
+
+    def test_who_and_note_take_a_short_id(self):
+        self.cli('claim', 'pr', 'supply#7', '--session', A)
+        self.assertEqual(json.loads(self.cli('who', A[:8]))[0]['key'], 'supply#7')
+
+    def test_session_and_deliveries_take_a_short_id(self):
+        """The Slack router and machine-watch call `agent-bus session <id>`."""
+        self.assertEqual(json.loads(self.cli('session', A[:8]))['session_id'], A)
+        bus.delivery_add(self.c, A, 'for a', ref='r1')
+        self.assertIn(A[:8], self.cli('deliveries', '--session', A[:8]))
 
     def test_due_prod_by_the_desk_comment_when_the_file_has_no_line(self):
         """11-25 01:03Z: the desk commented «in production via» on 3 PRs and wrote no line in followups.jsonl;

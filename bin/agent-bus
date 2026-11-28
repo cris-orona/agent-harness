@@ -5534,6 +5534,22 @@ def initiative_deliver(c, slug, text, source=None):
 
 
 # ---- CLI --------------------------------------------------------------------
+def resolve_session(c, text):
+    """A session id typed on the command line. The CLI prints 8-character ids, so accept a unique prefix of 6 or more
+    hex characters. A full id that exists, `router`, an empty text or an unknown text come back unchanged. A prefix
+    that matches two or more sessions exits with the candidates (never a silent route to the router)."""
+    if not text or c.execute("SELECT 1 FROM sessions WHERE session_id=?", (text,)).fetchone():
+        return text
+    if not re.fullmatch(r"[0-9a-fA-F-]{6,}", text):
+        return text
+    like = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    rows = [r["session_id"] for r in c.execute(
+        "SELECT session_id FROM sessions WHERE session_id LIKE ? ESCAPE '\\' ORDER BY last_seen DESC LIMIT 6", (like,))]
+    if len(rows) > 1:
+        sys.exit(f"agent-bus: session prefix `{text}` is ambiguous: " + ", ".join(rows) + ". Use more characters.")
+    return rows[0] if rows else text
+
+
 def need_session(args):
     sid = my_session(flag(args, "--session"))
     if not sid:
@@ -5615,7 +5631,7 @@ def cli(argv):
     elif cmd == "owners":
         print(json.dumps(owners(c, pos[0], pos[1], "--all" in args)))
     elif cmd == "who":
-        sid = pos[0] if pos else need_session(args)
+        sid = resolve_session(c, pos[0]) if pos else need_session(args)
         rows = c.execute("SELECT kind, key, role, at FROM claims WHERE session_id=? AND released_at IS NULL ORDER BY at", (sid,)).fetchall()
         print(json.dumps([dict(r) for r in rows]))
     elif cmd == "notmine":
@@ -5658,7 +5674,7 @@ def cli(argv):
         else:
             sys.exit("usage: agent-bus initiative set|join|note|show|deliver <slug> …")
     elif cmd == "lineage":
-        print(json.dumps(lineage(c, pos[0])))
+        print(json.dumps(lineage(c, resolve_session(c, pos[0]))))
     elif cmd == "initiatives":
         rows = initiative_list(c, "--all" in args)
         if "--json" in args:
@@ -5680,6 +5696,8 @@ def cli(argv):
             rows = [dict(r) for r in c.execute("SELECT * FROM sessions ORDER BY last_seen DESC")]
             print(table(rows, ["session_id", "host", "pane", "repo", "branch", "title", "last_seen", "ended_at"]))
     elif cmd == "session":  # one session row as JSON ({} when unknown): used by the task runner to deliver Polar tasks
+        if pos:
+            pos[0] = resolve_session(c, pos[0])
         nsid = successor(c, pos[0]) if pos else None  # an ended session with a handoff answers as its successor
         r = c.execute("SELECT session_id, host, pane, tmux, title, cwd, parked_at, ended_at, last_seen FROM sessions"
                       " WHERE session_id=?", (nsid,)).fetchone() if pos else None
@@ -5721,14 +5739,14 @@ def cli(argv):
             rows.append(d)
         print(table(rows, ["id", "session", "kind", "key", "about", "status"]))
     elif cmd == "unpark":
-        sid = pos[0]
+        sid = resolve_session(c, pos[0])
         with c:
             c.execute("UPDATE waits SET cancelled_at=? WHERE session_id=? AND cancelled_at IS NULL AND woken_at IS NULL", (now(), sid))
             c.execute("UPDATE sessions SET parked_at=NULL WHERE session_id=?", (sid,))
             event(c, sid, "unpark", {})
         print("ok")
     elif cmd == "note":
-        sid = pos[0] if pos else need_session(args)
+        sid = resolve_session(c, pos[0]) if pos else need_session(args)
         row = c.execute("SELECT data FROM events WHERE session_id=? AND type='park' ORDER BY rowid DESC LIMIT 1", (sid,)).fetchone()
         print(json.loads(row["data"]).get("note", "") if row else "")
     elif cmd == "match-slack":
@@ -5755,14 +5773,14 @@ def cli(argv):
         # Laptop: get a parked or closed laptop session ready to resume on server (park and SessionEnd start it).
         if not pos:
             sys.exit("agent-bus: stage needs <session id> [--wait-close S]")
-        ok, msg = stage_session(c, pos[0], float(flag(args, "--wait-close") or 0), live="--live" in args)
+        ok, msg = stage_session(c, resolve_session(c, pos[0]), float(flag(args, "--wait-close") or 0), live="--live" in args)
         print(("ready: " if ok else "laptop only: ") + msg)
     elif cmd == "resume":
         # Resume a closed session with a message (router relay, Polar answer). It moves to server first
         # when its work is pushed (move_to_server); otherwise it opens in a laptop tab. Exit 3: it runs now.
         if not pos:
             sys.exit("agent-bus: resume needs <session id> --text <msg> | --text-file <file|->")
-        rsid = successor(c, pos[0])
+        rsid = successor(c, resolve_session(c, pos[0]))
         tf = flag(args, "--text-file")
         text = (sys.stdin.read() if tf == "-" else open(tf).read()) if tf else (flag(args, "--text") or "")
         if not text.strip():
@@ -5783,7 +5801,7 @@ def cli(argv):
         text = (sys.stdin.read() if tf == "-" else open(os.path.expanduser(tf)).read()) if tf else (flag(args, "--text") or "")
         if not text.strip():
             sys.exit("agent-bus: deliver needs a message")
-        target = "" if pos[0] == "router" else pos[0]
+        target = "" if pos[0] == "router" else resolve_session(c, pos[0])
         print(deliver(c, target, text, flag(args, "--ref"), flag(args, "--wait"), flag(args, "--from"),
                       flag(args, "--place"), "--if-live" in args))
     elif cmd == "pull":
@@ -5791,6 +5809,7 @@ def cli(argv):
         print("\n".join(res) or "nothing to deliver")
     elif cmd == "deliveries":
         only = flag(args, "--session")
+        only = resolve_session(c, only) if only else only
         conds = (["done_at IS NULL"] if "--open" in args else []) + (["session_id=?"] if only else [])
         q = ("SELECT * FROM deliveries" + (" WHERE " + " AND ".join(conds) if conds else "") +
              " ORDER BY id DESC LIMIT " + str(int(flag(args, "--max") or 30)))
