@@ -153,6 +153,11 @@ def questions_line(r):
             f"Run polar status {r['id']} for details.")
 
 
+AND_CONTINUE = ("The owner also said «y sigue»: do the next steps of this plan now without asking again. Ask only for "
+                "money, a message to a person, a production write or a credential. Send one polar report when the "
+                "plan is done.")
+
+
 def line(r):
     if r.get("kind") == "questions" and r["status"] == "answered":
         return questions_line(r)
@@ -171,6 +176,9 @@ def line(r):
     if r["status"] == "skipped":
         return (f"Polar (info): your request {r['id']} «{r['title']}» was skipped — the owner answered newer cards first. "
                 f"If it still matters, re-ask with fresh context (no «URGENTE»), or drop it. Run polar status {r['id']} for details.")
+    if r["status"] == "chosen" and r.get("and_continue"):
+        return (f"Polar (info): your request {r['id']} «{r['title']}» → elegiste «{r.get('chosen_option')}». "
+                f"Run polar status {r['id']} for details. " + AND_CONTINUE)
     what = {"sent": f"enviado {r.get('permalink') or ''}".strip(),
             "chosen": f"elegiste «{r.get('chosen_option')}»",
             "discarded": "descartado", "expired": "expiró sin respuesta",
@@ -326,6 +334,42 @@ def iso_age(ts, now):
         return None
 
 
+TYPED_STAY = 300  # s a session must stay up after its text was typed for it to count as handled
+
+
+def lineage_of(sid):
+    """`sid` and its successors (agent-bus lineage). Just [sid] when the bus does not answer."""
+    rc, out = bus("lineage", sid, timeout=60)
+    try:
+        lin = json.loads(out.splitlines()[-1]) if rc == 0 and out else None
+    except (ValueError, IndexError):
+        lin = None
+    return lin if isinstance(lin, list) and sid in lin else [sid]
+
+
+def typed_and_stayed(card_id, sid, row):
+    """True when the bus shows the follow-up text of card `card_id` was typed into session `sid`, and the session
+    stayed up at least TYPED_STAY s after (it ended later than that, or it is live and was seen later than that)."""
+    rc, out = bus("deliveries", "--json", "--session", sid, "--max", "200", timeout=60)
+    try:
+        rows = json.loads(out.splitlines()[-1]) if rc == 0 and out else []
+    except (ValueError, IndexError):
+        return False
+    if not isinstance(rows, list):
+        return False
+    for d in rows:
+        if not str(d.get("ref") or "").startswith(f"polar:{card_id}:") or not d.get("done_at"):
+            continue
+        o = d.get("outcome") or ""
+        if not (o.startswith("delivered to ") or o.startswith("left in the input box")) or "resume text" in o:
+            continue
+        end = row.get("ended_at") or row.get("last_seen") or ""
+        a, b = iso_age(d["done_at"], datetime.now(timezone.utc)), iso_age(end, datetime.now(timezone.utc))
+        if a is not None and b is not None and a - b >= TYPED_STAY:
+            return True
+    return False
+
+
 def rescue_revise(reqs, st, now=None):
     """Safety net for «Pedir cambios». A card in `revise` waits for its session to write a new card (--replaces). When
     that session ended after the owner's answer (/exit, idle close, a crash, a handoff whose successor also ended)
@@ -342,19 +386,23 @@ def rescue_revise(reqs, st, now=None):
     for k in [k for k in done if k not in ids]:
         done.pop(k)  # the card left the 3-day window
     notes = []
-    last = {}  # session id -> time of its newest card
+    cards = []  # (session id, created_at, silent) of every card that names a session
     for n in reqs:
         who = real_requester(n.get("requester") or "").split()
-        if who and not n.get("silent") and (n.get("created_at") or "") > last.get(who[0], ""):
-            last[who[0]] = n["created_at"]
+        if who:
+            cards.append((who[0], n.get("created_at") or "", bool(n.get("silent"))))
     for r in reqs:
         if r.get("status") != "revise" or r.get("id") in done or (r.get("decided_at") or "") < since:
             continue
         parts = real_requester(r.get("requester") or "").split()
         if not parts or not SID.fullmatch(parts[0]) or " ".join(parts).startswith(SKIP_PREFIX):
             continue
-        if last.get(parts[0], "") > r["decided_at"]:
-            done[r["id"]] = stamp  # the session sent a card after the answer
+        # A card from the session or from any successor (handoff, fresh wake: a new session id) is its answer. A
+        # follow-up (via=next) ends with a silent report: that counts too. A plain «Pedir cambios» ignores silent ones.
+        lin = lineage_of(parts[0])
+        if any(sid_ in lin and at > r["decided_at"] and (r.get("via") == "next" or not silent)
+               for sid_, at, silent in cards):
+            done[r["id"]] = stamp
             continue
         rc, out = bus("session", parts[0], timeout=60)
         if rc != 0:
@@ -366,6 +414,9 @@ def rescue_revise(reqs, st, now=None):
             row = {}
         if not row:
             done[r["id"]] = stamp  # the bus does not know the session: handle() sent the card to the router
+            continue
+        if typed_and_stayed(r["id"], parts[0], row):
+            done[r["id"]] = stamp  # its text was typed in and the session stayed up: it acted on it
             continue
         ended = row.get("ended_at") or ""
         if row.get("parked_at") or not ended or ended < r["decided_at"]:

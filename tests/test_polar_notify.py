@@ -153,6 +153,45 @@ class RescueReviseTest(NotifyStubBase):
         st = {'rescue_since': '2026-11-19T00:00:00Z'}
         return notify.rescue_revise(reqs, st, now=self.NOW), st
 
+    def run_with(self, reqs, replies, ended='2026-11-19T10:30:00Z', last_seen=None):
+        row = json.dumps({'session_id': UUID, 'ended_at': ended, 'parked_at': None, 'last_seen': last_seen})
+
+        def answer(args):
+            if args[0] == 'session':
+                return 0, row
+            return replies(args) if replies(args) is not None else (0, 'ok')
+        self.fake.replies = answer
+        st = {'rescue_since': '2026-11-19T00:00:00Z'}
+        return notify.rescue_revise(reqs, st, now=self.NOW), st
+
+    def test_a_card_from_a_successor_is_the_answer(self):
+        succ = 'f' * 8 + '-1111-2222-3333-' + '4' * 12
+        reqs = [card(status='revise', instructions='x', created_at='2026-11-19T09:00:00Z'),
+                card(id='n2', status='sent', requester=succ + ' w9:p1', created_at='2026-11-19T10:10:00Z')]
+        _, st = self.run_with(reqs, lambda a: (0, json.dumps([UUID, succ])) if a[0] == 'lineage' else None)
+        self.assertEqual(self.fake.named('deliver'), [])
+        self.assertIn(CARD, st['rescued'])
+
+    def test_a_silent_card_counts_only_for_a_follow_up(self):
+        silent = card(id='n3', status='sent', silent=True, created_at='2026-11-19T10:10:00Z')
+        self.run_with([card(status='revise', via='next', instructions='x', created_at='2026-11-19T09:00:00Z'), silent],
+                      lambda a: None)
+        self.assertEqual(self.fake.named('deliver'), [])
+        self.fake.calls.clear()
+        self.run_with([card(status='revise', instructions='x', created_at='2026-11-19T09:00:00Z'), silent],
+                      lambda a: None)
+        self.assertEqual(len(self.fake.named('deliver')), 1)
+
+    def test_typed_text_and_a_session_that_stayed_up_is_handled(self):
+        d = [{'ref': f'polar:{CARD}:revise', 'done_at': '2026-11-19T10:00:00Z', 'outcome': 'delivered to abc in w4:p1'}]
+        reqs = [card(status='revise', via='next', instructions='x', created_at='2026-11-19T09:00:00Z')]
+        reply = lambda a: (0, json.dumps(d)) if a[0] == 'deliveries' else None
+        self.run_with(reqs, reply, ended='2026-11-19T10:30:00Z')
+        self.assertEqual(self.fake.named('deliver'), [])
+        # ended 2 min after the typing: it did not stay up
+        self.run_with(reqs, reply, ended='2026-11-19T10:02:00Z')
+        self.assertEqual(len(self.fake.named('deliver')), 1)
+
     def test_closed_session_with_no_later_card_gets_the_text_again(self):
         notes, st = self.run_rescue([card(status='revise', instructions='otro', created_at='2026-11-19T09:00:00Z')])
         sent = self.fake.named('deliver')
@@ -615,3 +654,11 @@ class MailClaimTest(MainBase):
         self.assertEqual([c[4] for c in self.claims()], [UUID, other])  # the last sender ends as primary
         self.assertEqual(self.delivers(), [])
         self.assertEqual(len(seen), 1)
+
+
+class AndContinueLineTest(unittest.TestCase):
+    def test_chosen_with_and_continue_adds_the_sentence(self):
+        t = notify.line(card(and_continue=1))
+        self.assertTrue(t.endswith(notify.AND_CONTINUE))
+        self.assertIn('«y sigue»: do the next steps of this plan now without asking again.', t)
+        self.assertNotIn('«y sigue»', notify.line(card(and_continue=0)))

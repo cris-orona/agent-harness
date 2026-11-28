@@ -56,7 +56,7 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       used only when the bus has none for the session. --if-live: only type it; a parked or closed session is not
       resumed (outcome «not delivered: …», no inbox line). Prints one outcome line.
   agent-bus pull [--max 5] [--budget 60]   (retry the queued deliveries of this machine's sessions)
-  agent-bus deliveries [--open] [--max 30]
+  agent-bus deliveries [--open] [--max 30] [--session ID] [--json]
   agent-bus trust <dir>   (server: pre-accept Claude folder trust, only inside ~/work)
   agent-bus router-host   (where the Slack router runs: local = laptop, or server; file ~/.config/agent-bus/router-host)
 
@@ -4931,8 +4931,13 @@ def cli(argv):
         res = pull(c, int(flag(args, "--max") or 5), float(flag(args, "--budget") or 60))
         print("\n".join(res) or "nothing to deliver")
     elif cmd == "deliveries":
-        q = ("SELECT * FROM deliveries" + (" WHERE done_at IS NULL" if "--open" in args else "") +
+        only = flag(args, "--session")
+        conds = (["done_at IS NULL"] if "--open" in args else []) + (["session_id=?"] if only else [])
+        q = ("SELECT * FROM deliveries" + (" WHERE " + " AND ".join(conds) if conds else "") +
              " ORDER BY id DESC LIMIT " + str(int(flag(args, "--max") or 30)))
+        if "--json" in args:
+            print(json.dumps([dict(r) for r in c.execute(q, (only,) if only else ())], ensure_ascii=False))
+            return
         rows = []
         for r in c.execute(q):
             d = dict(r)
