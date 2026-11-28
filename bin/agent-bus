@@ -29,6 +29,7 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       [--session S] [--card ID] [--all] | cancel ID | set-card ID CARD   (hand a text to a session when a time, a PR in
       production or a CI run is due; SPEC: «tomorrow 9:00», «+3d 9:00», «30-nov 10:00», prod:<repo>#<n>, ci:<repo>#<n>;
       times in AGENT_BUS_TZ, default UTC; 3 open per session, 5 deliveries per day)
+  agent-bus name <session_id> [--set <Name>]   (the session's first name; assigned once, kept through handoffs; --set renames)
   agent-bus lineage <session_id>   (JSON list: the id, then every successor by handoff_from, oldest first)
   agent-bus initiative set <slug> --title T [--pmo <PMO task id>] [--state S] [--next T] [--waits T]
   agent-bus park --wait person:Alex --wait time:+2h --about "reply on tariff" --note-file note.md
@@ -87,7 +88,7 @@ Roles (~/.config/agent-bus/role, or env AGENT_BUS_ROLE):
   one goes to the router inbox at once, a wake cancels its waits, and park/handoff/wake/pull refuse there.
   agent-bus flush [--quiet]   (client: send the queued lines now)
 """
-import json, os, random, re, shlex, shutil, sqlite3, subprocess, sys, time, uuid
+import hashlib, json, os, random, re, shlex, shutil, sqlite3, subprocess, sys, time, uuid
 from datetime import datetime, timezone, timedelta
 
 
@@ -221,6 +222,7 @@ CREATE TABLE IF NOT EXISTS router_log(id INTEGER PRIMARY KEY AUTOINCREMENT, at T
   text TEXT);
 CREATE INDEX IF NOT EXISTS router_log_at ON router_log(at);
 CREATE INDEX IF NOT EXISTS deliveries_open ON deliveries(done_at, host);
+CREATE TABLE IF NOT EXISTS session_names(session_id TEXT PRIMARY KEY, name TEXT NOT NULL, at TEXT);
 CREATE TABLE IF NOT EXISTS machines(name TEXT PRIMARY KEY, seen TEXT, data TEXT);
 CREATE TABLE IF NOT EXISTS initiatives(slug TEXT PRIMARY KEY, title TEXT, pmo TEXT, state TEXT, next_step TEXT,
   waits_on TEXT, created_at TEXT, updated_at TEXT, updated_by TEXT);
@@ -1209,6 +1211,7 @@ def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
                              pane=CASE WHEN excluded.pane!='' THEN excluded.pane ELSE pane END,
                              tmux=CASE WHEN excluded.tmux!='' THEN excluded.tmux ELSE tmux END""",
                           (sid, pane or "", cwd, branch, repo, "", t, t, host, tmux or ""))
+                ensure_name(c, sid)
                 if branch and branch not in ("main", "staging", "master"):
                     claim(c, "branch", f"{repo}:{branch}", sid, "primary")
                 return
@@ -1226,6 +1229,7 @@ def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
                              pane=CASE WHEN excluded.pane!='' THEN excluded.pane ELSE pane END,
                              tmux=CASE WHEN excluded.tmux!='' THEN excluded.tmux ELSE tmux END""",
                           (sid, pane or "", cwd, branch, repo, "", t, t, host, tmux or ""))
+                ensure_name(c, sid)
                 if branch and branch not in ("main", "staging", "master"):
                     claim(c, "branch", f"{repo}:{branch}", sid, "primary")
                 return
@@ -1804,6 +1808,8 @@ def handoff(c, sid, about, note, new_sid=None, allow_dirty=False, spawn=True):
         for s_ in (sid, new):
             event(c, s_, "park", {"note": note, "waits": [], "about": about, "handoff_to": new, "handoff_from": sid})
         event(c, sid, "handoff", {"to": new, "claims": nc, "waits": nw})
+        ensure_name(c, sid)
+        ensure_name(c, new)
     lines = [f"Handoff done. New session {new}. Moved {nc} claims and {nw} open waits.",
              f"The note is saved: agent-bus note {sid}."]
     if spawn:
@@ -4508,6 +4514,13 @@ def fresh_finish(c, sid, new, used_ids, parked_s, msg, sets=None):
         for k, v in (sets or {}).items():
             cc.execute(f"UPDATE sessions SET {k}=? WHERE session_id=? AND COALESCE({k}, '')=''", (v, new))
         event(cc, sid, "handoff", {"to": new, "claims": counts["claims"], "waits": counts["waits"], "fresh": True})
+        # The new id may have been named at its SessionStart, before handoff_from was set: the lineage name wins.
+        try:
+            old_name = session_name(cc, sid)
+            cc.execute("INSERT INTO session_names(session_id, name, at) VALUES(?,?,?) ON CONFLICT(session_id) "
+                       "DO UPDATE SET name=excluded.name", (new, old_name, now()))
+        except sqlite3.Error:
+            pass
         event(cc, sid, "fresh_wake", {"old": sid, "new": new, "parked_s": parked_s})
         # After an uncertain start the new session may have parked with its own note already: keep that one.
         if not cc.execute("SELECT 1 FROM events WHERE session_id=? AND type='park' LIMIT 1", (new,)).fetchone():
@@ -5922,6 +5935,8 @@ def stuck_new_session(c, sid, s, ds, card=""):
                      SELECT ?, '', cwd, branch, repo, title, ?, ?, host, '', session_id FROM sessions WHERE session_id=?""",
                   (new, t, t, sid))
         event(c, new, "stuck-successor", {"from": sid})
+        ensure_name(c, sid)
+        ensure_name(c, new)
     try:
         ok, msg = handoff_spawn_remote(c, sid, new, c.execute("SELECT * FROM sessions WHERE session_id=?", (new,)).fetchone(),
                                        wake_prompt(text, 6000))
@@ -5993,6 +6008,53 @@ def stuck_answers(c):
         with c:
             event(c, sid, "stuck-answer", {"card": d["card"], "choice": what})
     return out
+
+
+# ---- session names ------------------------------------------------------------------------------------------
+# A first name for each session. Stored once (table session_names), never changed by the bus. A successor (handoff,
+# fresh wake, stuck-successor) inherits the name of the session it continues (handoff_from). The pool can be set with
+# AGENT_BUS_NAMES (comma list).
+_DEFAULT_NAMES = ("Amber", "Birch", "Cedar", "Delta", "Ember", "Fjord", "Grove", "Harbor", "Iris", "Juniper", "Kestrel",
+                  "Lumen", "Maple", "Nova", "Onyx", "Pebble", "Quartz", "Raven", "Sage", "Tundra", "Umber", "Vale",
+                  "Willow", "Xenon", "Yarrow", "Zephyr", "Alder", "Basil", "Clover", "Dune", "Elm", "Flint")
+NAMES = tuple(n.strip()[:16] for n in os.environ.get("AGENT_BUS_NAMES", "").split(",") if n.strip()) or _DEFAULT_NAMES
+
+
+def session_name(c, sid, create=True):
+    """The stored first name of `sid`. None stored: the name of the session it continues (handoff_from chain), else the
+    first name not held by a live or parked session, from the hash index of the id. `create` False: None if unnamed."""
+    r = c.execute("SELECT name FROM session_names WHERE session_id=?", (sid,)).fetchone()
+    if r:
+        return r["name"]
+    if not create:
+        return None
+    cur, seen, name = sid, {sid}, None
+    while name is None and len(seen) < 50:
+        row = c.execute("SELECT handoff_from FROM sessions WHERE session_id=?", (cur,)).fetchone()
+        cur = row["handoff_from"] if row else None
+        if not cur or cur in seen:
+            break
+        seen.add(cur)
+        n = c.execute("SELECT name FROM session_names WHERE session_id=?", (cur,)).fetchone()
+        name = n["name"] if n else None
+    if name is None:
+        pool = list(dict.fromkeys(NAMES))
+        held = {x[0] for x in c.execute(
+            "SELECT n.name FROM session_names n JOIN sessions s ON s.session_id=n.session_id "
+            "WHERE s.ended_at IS NULL OR s.parked_at IS NOT NULL")}
+        i = int(hashlib.sha1(str(sid).encode()).hexdigest()[:8], 16) % len(pool)
+        name = next((pool[(i + k) % len(pool)] for k in range(len(pool)) if pool[(i + k) % len(pool)] not in held),
+                    pool[i])
+    c.execute("INSERT OR IGNORE INTO session_names(session_id, name, at) VALUES(?,?,?)", (sid, name, now()))
+    return c.execute("SELECT name FROM session_names WHERE session_id=?", (sid,)).fetchone()["name"]
+
+
+def ensure_name(c, sid):
+    """session_name that never raises: a name problem must not break a hook, a handoff or a wake."""
+    try:
+        return session_name(c, sid)
+    except Exception:
+        return None
 
 
 # ---- lineage and initiative delivery (2026-11-25) -----------------------------------------------------------
@@ -6182,6 +6244,16 @@ def cli(argv):
             sys.exit(code)
         else:
             sys.exit("usage: agent-bus initiative set|join|note|show|deliver <slug> …")
+    elif cmd == "name":
+        sid = resolve_session(c, pos[0])
+        new_name = flag(args, "--set")
+        with c:
+            if new_name:
+                session_name(c, sid)
+                if not new_name.strip():
+                    sys.exit("agent-bus: name --set needs a non-empty name")
+                c.execute("UPDATE session_names SET name=? WHERE session_id=?", (new_name.strip()[:16].strip(), sid))
+            print(session_name(c, sid))
     elif cmd == "lineage":
         print(json.dumps(lineage(c, resolve_session(c, pos[0]))))
     elif cmd == "initiatives":

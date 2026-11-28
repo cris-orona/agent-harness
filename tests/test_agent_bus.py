@@ -1025,6 +1025,60 @@ class ParkTest(BusBase):
         self.assertIsNone(self.c.execute('SELECT parked_at FROM sessions WHERE session_id=?', (A,)).fetchone()[0])
 
 
+class SessionNameTest(BusBase):
+    repo = ParkTest.repo
+
+    def setUp(self):
+        super().setUp()
+        self.repo()
+
+    def test_name_is_stored_and_stable(self):
+        with self.c:
+            n = bus.session_name(self.c, A)
+        self.assertIn(n, bus.NAMES)
+        self.assertEqual(bus.session_name(self.c, A), n)
+        self.assertEqual(self.cli('name', A).strip(), n)
+
+    def test_unique_among_live_sessions(self):
+        ids = [f'{i:08x}-0000-0000-0000-000000000000' for i in range(30)]
+        with self.c:
+            for i in ids:
+                bus.touch(self.c, i)
+                bus.session_name(self.c, i)
+        names = [bus.session_name(self.c, i) for i in ids]
+        self.assertEqual(len(set(names)), 30)
+
+    def test_set_renames(self):
+        self.cli('name', A)
+        self.assertEqual(self.cli('name', A, '--set', 'Zoe').strip(), 'Zoe')
+        self.assertEqual(self.cli('name', A).strip(), 'Zoe')
+        self.assertEqual(self.cli('name', A, '--set', '  ' + 'x' * 30).strip(), 'x' * 16)
+
+    def test_handoff_successor_inherits(self):
+        with self.c:
+            n = bus.session_name(self.c, A)
+        code, msg = bus.handoff(self.c, A, 'x', 'next', new_sid=NEW, spawn=False)
+        self.assertEqual(code, 0, msg)
+        self.assertEqual(bus.session_name(self.c, NEW, create=False), n)
+        n2 = 'd' * 8 + '-0000-0000-0000-' + '0' * 12
+        bus.handoff(self.c, NEW, 'x', 'n2', new_sid=n2, allow_dirty=True, spawn=False)
+        self.assertEqual(bus.session_name(self.c, n2), n)
+
+    def test_late_named_successor_inherits_by_lineage(self):
+        with self.c:
+            n = bus.session_name(self.c, A)
+        with self.c:
+            bus.touch(self.c, NEW)
+            self.c.execute('UPDATE sessions SET handoff_from=? WHERE session_id=?', (A, NEW))
+        self.assertEqual(bus.session_name(self.c, NEW), n)
+
+    def test_old_db_without_table_is_migrated(self):
+        self.c.execute('DROP TABLE session_names')
+        self.c.commit()
+        c2 = bus.connect()
+        self.assertIn(bus.session_name(c2, A), bus.NAMES)
+
+
 class TextTableTest(unittest.TestCase):
     """AGENT_BUS_LANG picks the few fixed owner-facing texts; the server name comes from AGENT_BUS_SERVER_HOST."""
     def setUp(self):
