@@ -18,8 +18,12 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus initiative join <slug> | show <slug>
   agent-bus initiative note <slug> --text "<done, left, who has the next step>" [--state active|waiting|paused|done]
                                    [--next "<next step>"] [--waits "<who or what>"]   (also joins; park needs a fresh one)
-  agent-bus initiative deliver <slug> --text-file <file|-> [--source mando]   (JSON {route live|parked|none, session,
+  agent-bus initiative deliver <slug> --text-file <file|-> [--source <app>]   (JSON {route live|parked|none, session,
                                    delivery}; exit 3 when none, 2 on a bad slug)
+  agent-bus followup add --when SPEC [--text T] [--card ID] [--title T] [--by owner|session] [--dry-run] | list [--json]
+      [--session S] [--card ID] [--all] | cancel ID | set-card ID CARD   (hand a text to a session when a time, a PR in
+      production or a CI run is due; SPEC: «tomorrow 9:00», «+3d 9:00», «30-nov 10:00», prod:<repo>#<n>, ci:<repo>#<n>;
+      times in AGENT_BUS_TZ, default UTC; 3 open per session, 5 deliveries per day)
   agent-bus lineage <session_id>   (JSON list: the id, then every successor by handoff_from, oldest first)
   agent-bus initiative set <slug> --title T [--pmo <PMO task id>] [--state S] [--next T] [--waits T]
   agent-bus park --wait person:Alex --wait time:+2h --about "reply on tariff" --note-file note.md
@@ -206,6 +210,10 @@ CREATE TABLE IF NOT EXISTS initiatives(slug TEXT PRIMARY KEY, title TEXT, pmo TE
   waits_on TEXT, created_at TEXT, updated_at TEXT, updated_by TEXT);
 CREATE TABLE IF NOT EXISTS initiative_notes(id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT, at TEXT, session_id TEXT,
   text TEXT);
+CREATE TABLE IF NOT EXISTS followups(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, kind TEXT, key TEXT,
+  label TEXT, phrase TEXT, text TEXT, card TEXT, title TEXT, by TEXT, created_at TEXT, met_at TEXT,
+  delivered_at TEXT, delivered_to TEXT, delivery_id INTEGER, cancelled_at TEXT, cancelled_by TEXT);
+CREATE INDEX IF NOT EXISTS followups_open ON followups(delivered_at, cancelled_at);
 """
 INIT_STATES = ("active", "waiting", "paused", "done")
 NOTE_FRESH_H = 12  # park wants an initiative note from the session that is at most this old
@@ -2164,14 +2172,7 @@ def due(c, followups=None, ci_fn=None, ci_ttl=300, polar_fn=None, discard_fn=Non
             n += 1
     prod = [w for w in ws if w["kind"] == "prod" and w["met_at"] is None]
     if prod:
-        text = followups_text() if followups is None else followups
-        rows = set()
-        for line in text.splitlines():
-            try:
-                r = json.loads(line)
-                rows.add(f"{r['repo']}#{r['pr']}")
-            except Exception:
-                pass
+        rows = release_keys(followups)
         for w in prod:
             if w["key"] in rows:
                 with c:
@@ -2179,27 +2180,409 @@ def due(c, followups=None, ci_fn=None, ci_ttl=300, polar_fn=None, discard_fn=Non
                 n += 1
     cis = [w for w in ws if w["kind"] == "ci"]
     if cis:
-        cache_p = os.path.join(state_dir(), "ci-cache.json")
-        try:
-            cache = json.load(open(cache_p))
-        except Exception:
-            cache = {}
+        st = ci_states({w["key"] for w in cis}, ci_fn, ci_ttl)
         for w in cis:
-            ent = cache.get(w["key"])
-            if not ent or time.time() - ent["at"] >= ci_ttl:
-                repo, num = w["key"].split("#")
-                ent = {"at": time.time(), "s": (ci_fn or ci_status)(repo, num)}
-                cache[w["key"]] = ent
-            if ent["s"] == "done":
+            if st.get(w["key"]) == "done":
                 with c:
                     mark_met(c, w, {"summary": f"CI checks of {w['key']} finished"})
                 n += 1
-        try:
-            json.dump(cache, open(cache_p, "w"))
-        except Exception:
-            pass
+    n += followups_due(c, followups, ci_fn, ci_ttl)
     return n
 
+
+def release_keys(followups=None):
+    """{'repo#n'} of the PRs the release desk reports in production (~/release-desk/followups.jsonl, or the text)."""
+    text = followups_text() if followups is None else followups
+    rows = set()
+    for line in text.splitlines():
+        try:
+            r = json.loads(line)
+            rows.add(f"{r['repo']}#{r['pr']}")
+        except Exception:
+            pass
+    return rows
+
+
+def ci_states(keys, ci_fn=None, ci_ttl=300):
+    """{'repo#n': state} for CI keys, through the shared cache: one gh call per key per `ci_ttl` seconds."""
+    if not keys:
+        return {}
+    cache_p = os.path.join(state_dir(), "ci-cache.json")
+    try:
+        with open(cache_p) as f:
+            cache = json.load(f)
+    except Exception:
+        cache = {}
+    out = {}
+    for k in sorted(keys):
+        ent = cache.get(k)
+        if not ent or time.time() - ent["at"] >= ci_ttl:
+            repo, num = k.split("#")
+            ent = {"at": time.time(), "s": (ci_fn or ci_status)(repo, num)}
+            cache[k] = ent
+        out[k] = ent["s"]
+    try:
+        with open(cache_p, "w") as f:
+            json.dump(cache, f)
+    except Exception:
+        pass
+    return out
+
+
+# ---- scheduled follow-ups (2026-11-25) ---------------------------------------------------------------------------
+# «Hand this text to this session when this wait is met»: a time, a PR in production (release desk) or CI done. The
+# session can be live, parked or closed: the session does not park for it. `due` (coord-tick, every 20 s) marks them
+# met and queues each one as a delivery (ref followup:<id>) to the newest session of the handoff chain; `pull` hands
+# it over. Created by a session (`agent-bus followup add`) or by the owner from the approval app.
+# Rules: always ends in one report, 5 deliveries per day, 3 open per session, times in the bus time zone
+# (AGENT_BUS_TZ, default UTC), no initiatives.
+FOLLOWUP_KINDS = ("time", "prod", "ci")
+FOLLOWUP_MAX_OPEN = 3        # open follow-ups per session (a handoff chain is one session)
+FOLLOWUP_DAY_CAP = 5         # deliveries per day; the rest go the next day, from FOLLOWUP_CARRY_HOUR
+FOLLOWUP_CARRY_HOUR = 8
+FOLLOWUP_MAX_DAYS = 60       # a time follow-up at most this far ahead
+FOLLOWUP_EXPIRE_DAYS = 30    # a prod or ci follow-up that is not met in this time expires
+FOLLOWUP_TEXT_MAX = 500
+ES_MONTHS = "ene feb mar abr may jun jul ago sep oct nov dic".split()
+EN_MONTHS = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+WEEKDAYS = (("lunes", "monday"), ("martes", "tuesday"), ("miercoles", "wednesday"), ("jueves", "thursday"),
+            ("viernes", "friday"), ("sabado", "saturday"), ("domingo", "sunday"))
+
+
+class FollowupError(ValueError):
+    """A refusal: one Spanish sentence for the owner."""
+
+
+def bus_tz():
+    """The time zone of follow-up times: AGENT_BUS_TZ (an IANA name such as Europe/Berlin), default UTC."""
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(os.environ.get("AGENT_BUS_TZ") or "UTC")
+    except Exception:
+        return timezone.utc
+
+
+def utc_dt(iso):
+    return datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def utc_iso(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def bus_now():
+    return utc_dt(now()).astimezone(bus_tz())
+
+
+def bus_label(iso):
+    """«30-nov 10:00» in the bus time zone for a UTC «…Z» time."""
+    dt = utc_dt(iso).astimezone(bus_tz())
+    return f"{dt.day}-{ES_MONTHS[dt.month - 1]} {dt.hour}:{dt.minute:02d}"
+
+
+def _tz_at(day, h, m, raw):
+    h, m = int(9 if h is None else h), int(0 if m is None else m)
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        raise FollowupError(f"No entiendo la hora de «{raw}».")
+    return datetime(day.year, day.month, day.day, h, m, tzinfo=bus_tz())
+
+
+def _when_time(s, raw):
+    """The time a human «when» names (bus time zone), as an aware datetime. `s` is folded (lower case, no accents)."""
+    base = bus_now()
+    hm = r"(?:\s+(?:a\s+las\s+|at\s+)?(\d{1,2}):(\d{2}))?"
+    m = re.fullmatch(r"(?:en\s+|in\s+)?\+?(\d+)\s*(m|min|h|d|dias?|days?)" + hm, s)
+    if m:
+        n, u = int(m.group(1)), m.group(2)[0]
+        if m.group(3) is not None:
+            if u != "d":
+                raise FollowupError(f"No entiendo «{raw}»: la hora solo va con días (+3d 9:00).")
+            return _tz_at(base.date() + timedelta(days=n), m.group(3), m.group(4), raw)
+        return base + timedelta(**{ {"m": "minutes", "h": "hours", "d": "days"}[u]: n })
+    m = re.fullmatch(r"(?:hoy|today)" + hm, s)
+    if m and m.group(1) is not None:
+        return _tz_at(base.date(), m.group(1), m.group(2), raw)
+    m = re.fullmatch(r"(?:manana|tomorrow)" + hm, s)
+    if m:
+        return _tz_at(base.date() + timedelta(days=1), m.group(1), m.group(2), raw)
+    names = "|".join(n for pair in WEEKDAYS for n in pair)
+    m = re.fullmatch(r"(?:el\s+|next\s+)?(" + names + r")" + hm, s)
+    if m:
+        wd = next(i for i, pair in enumerate(WEEKDAYS) if m.group(1) in pair)
+        ahead = (wd - base.weekday()) % 7 or 7  # «lunes» on a Monday is the next Monday
+        return _tz_at(base.date() + timedelta(days=ahead), m.group(2), m.group(3), raw)
+    m = re.fullmatch(r"(\d{1,2})(?:\s+de\s+|[-\s/]?)([a-z]{3})[a-z]*\.?(?:(?:\s+de\s+|[-\s/])(\d{4}))?" + hm, s)
+    if m:
+        mon = m.group(2)
+        month = (ES_MONTHS.index(mon) + 1 if mon in ES_MONTHS else EN_MONTHS.index(mon) + 1 if mon in EN_MONTHS
+                 else None)
+        if month is None:
+            raise FollowupError(f"No entiendo la fecha «{raw}».")
+        year = int(m.group(3) or base.year)
+        try:
+            day = datetime(year, month, int(m.group(1)))
+        except ValueError:
+            raise FollowupError(f"No entiendo la fecha «{raw}».")
+        at = _tz_at(day, m.group(4), m.group(5), raw)
+        if not m.group(3) and at < base - timedelta(days=180):
+            at = at.replace(year=year + 1)  # «5-ene» in December is next January; «24-nov» on 25-nov has passed
+        return at
+    try:
+        iso = raw.strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", iso):
+            d = datetime.fromisoformat(iso)
+            return _tz_at(d, None, None, raw)
+        dt = datetime.fromisoformat(iso[:-1] + "+00:00" if iso.endswith("Z") else iso)
+    except ValueError:
+        raise FollowupError(f"No entiendo la fecha «{raw}».")
+    return dt if dt.tzinfo else dt.replace(tzinfo=bus_tz())
+
+
+def parse_when(spec):
+    """A follow-up's «when» -> (kind, key). Forms: `mañana 9:00`, `+3d 9:00`, `lunes 9:00`, `30-nov 10:00`,
+    `2026-11-30 10:00`, `+2h`, `time:<any of them or ISO>`, `prod:<repo>#<n>`, `ci:<repo>#<n>`. bus time zone when no
+    zone; a day with no hour is 09:00. Raises FollowupError (Spanish)."""
+    raw = (spec or "").strip()
+    s = " ".join(fold(raw).split())
+    if not s:
+        raise FollowupError("Falta cuándo revisar.")
+    m = re.fullmatch(r"(prod|ci|time)\s*:\s*(.+)", s)
+    if m and m.group(1) in ("prod", "ci"):
+        try:
+            return parse_wait(f"{m.group(1)}:{raw.split(':', 1)[1].strip()}")
+        except ValueError:
+            raise FollowupError(f"No entiendo «{raw}»: usa {m.group(1)}:<repo>#<número>.")
+    if m:
+        s, raw = m.group(2), raw.split(":", 1)[1].strip()
+    at = _when_time(s, raw)
+    t = utc_dt(now())
+    if at <= t:
+        raise FollowupError("Esa fecha ya pasó.")
+    if at > t + timedelta(days=FOLLOWUP_MAX_DAYS):
+        raise FollowupError(f"Máximo {FOLLOWUP_MAX_DAYS} días hacia adelante.")
+    return "time", utc_iso(at)
+
+
+def followup_words(kind, key):
+    """(label, phrase) in Spanish: («30-nov 10:00», «el 30-nov 10:00»), («repo#1 en producción», «cuando …»)."""
+    if kind == "time":
+        lab = bus_label(key)
+        return lab, "el " + lab
+    if kind == "prod":
+        return f"{key} en producción", f"cuando {key} salga a producción"
+    return f"CI de {key}", f"cuando termine el CI de {key}"
+
+
+def followup_state(r):
+    if r["delivered_at"]:
+        return "delivered"
+    if r["cancelled_at"]:
+        return "expired" if r["cancelled_by"] == "expired" else "cancelled"
+    return "met" if r["met_at"] else "open"
+
+
+def followup_chain(c, sid):
+    """The sessions that are one session for the open cap: the newest of the handoff chain and the ones it continues."""
+    return handoff_chain(c, successor(c, sid))
+
+
+def followup_open(c, sid):
+    chain = followup_chain(c, sid)
+    marks = ",".join("?" * len(chain))
+    return c.execute(f"SELECT * FROM followups WHERE session_id IN ({marks}) AND delivered_at IS NULL "
+                     "AND cancelled_at IS NULL ORDER BY id", chain).fetchall()
+
+
+def followup_add(c, sid, spec, text="", card=None, title=None, by="session", dry=False):
+    """Store one follow-up. Returns the contract dict; `duplicate` True when the same open one exists (no new row).
+    Raises FollowupError (Spanish) on a refusal."""
+    if not sid:
+        raise FollowupError("Falta la sesión.")
+    if by not in ("owner", "session"):
+        raise FollowupError("Quién lo pide: owner o session.")
+    text = " ".join((text or "").split())
+    card, title = (card or "").strip() or None, " ".join((title or "").split()) or None
+    if by == "session" and not text:
+        raise FollowupError("Falta qué revisar.")
+    if len(text) > FOLLOWUP_TEXT_MAX:
+        raise FollowupError(f"El texto pasa de {FOLLOWUP_TEXT_MAX} caracteres.")
+    if not c.execute("SELECT 1 FROM sessions WHERE session_id=?", (sid,)).fetchone():
+        raise FollowupError("No conozco esa sesión.")
+    kind, key = parse_when(spec)
+    label, phrase = followup_words(kind, key)
+    out = {"session": sid, "kind": kind, "key": key, "label": label, "phrase": phrase, "by": by, "text": text,
+           "card": card, "title": title, "duplicate": False}
+    rows = followup_open(c, sid)
+    same = [r for r in rows if r["kind"] == kind and r["key"] == key and (r["card"] or None) == card]
+    if same:
+        r = same[0]
+        return dict(out, id=r["id"], session=r["session_id"], by=r["by"], text=r["text"], title=r["title"],
+                    duplicate=True)
+    if len(rows) >= FOLLOWUP_MAX_OPEN:
+        raise FollowupError(f"Esta sesión ya tiene {len(rows)} revisiones programadas (máximo {FOLLOWUP_MAX_OPEN}). "
+                            "Cancela una en «Programados».")
+    if dry:
+        return out
+    with c:
+        cur = c.execute("INSERT INTO followups(session_id, kind, key, label, phrase, text, card, title, by, created_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,?)", (sid, kind, key, label, phrase, text, card, title, by, now()))
+        fid = cur.lastrowid
+        event(c, sid, "followup-add", {"id": fid, "wait": f"{kind}:{key}", "by": by, "card": card})
+    return dict(out, id=fid)
+
+
+def followup_cancel(c, fid, by="owner"):
+    r = c.execute("SELECT * FROM followups WHERE id=?", (fid,)).fetchone()
+    if not r:
+        raise FollowupError(f"No existe la revisión programada {fid}.")
+    if followup_state(r) in ("open", "met"):
+        with c:
+            c.execute("UPDATE followups SET cancelled_at=?, cancelled_by=? WHERE id=? AND delivered_at IS NULL "
+                      "AND cancelled_at IS NULL", (now(), by, fid))
+            event(c, r["session_id"], "followup-cancel", {"id": fid, "by": by})
+        r = c.execute("SELECT * FROM followups WHERE id=?", (fid,)).fetchone()
+    st = followup_state(r)
+    return {"id": fid, "cancelled": st == "cancelled", "state": st}
+
+
+FOLLOWUP_OUT = ("id", "session", "session_title", "kind", "key", "label", "phrase", "text", "card", "title", "by",
+                "created_at", "met_at", "delivered_at", "delivered_to", "cancelled_at", "state")
+
+
+def followup_list(c, session=None, card=None, all_=False, limit=200):
+    conds, params = [], []
+    if session:
+        chain = followup_chain(c, session)
+        conds.append(f"f.session_id IN ({','.join('?' * len(chain))})")
+        params += chain
+    if card:
+        conds.append("f.card=?")
+        params.append(card)
+    if not all_:
+        conds.append("f.delivered_at IS NULL AND f.cancelled_at IS NULL")
+    q = ("SELECT f.*, s.title AS session_title FROM followups f LEFT JOIN sessions s ON s.session_id=f.session_id" +
+         (" WHERE " + " AND ".join(conds) if conds else "") + " ORDER BY f.id DESC LIMIT ?")
+    out = []
+    for r in c.execute(q, (*params, int(limit))).fetchall():
+        d = dict(r)
+        d["session"], d["state"] = d["session_id"], followup_state(r)
+        out.append({k: d.get(k) for k in FOLLOWUP_OUT})
+    return out
+
+
+FOLLOWUP_RULES = ("Then send one polar report (Spanish): what you checked, what changed and what is left. Send it "
+                  "even when nothing changed. Do not message other people or write to production without the owner's "
+                  "Go. Do not create an initiative.")
+
+
+def followup_text(r, held=False):
+    """The message the session gets when follow-up `r` is due."""
+    src = (f"card {r['card']}" + (f" «{r['title']}»" if r["title"] else "") if r["card"]
+           else (f"«{r['title']}»" if r["title"] else ""))
+    asked = bus_label(r["created_at"])
+    if r["by"] == "owner":
+        msg = (f"Polar (revisión programada #{r['id']}): on {asked} the owner asked to review this again now "
+               f"({r['label']}){': ' + src if src else ''}. Check the current state of this work."
+               + (f" Owner note: {r['text']}" if r["text"] else ""))
+    else:
+        msg = (f"agent-bus (seguimiento programado #{r['id']}): on {asked} you scheduled this for now ({r['label']})"
+               f"{', from ' + src if src else ''}: {r['text']} Do it now.")
+    if held:
+        msg += (f" It was due on {bus_label(r['met_at'])}; the daily cap of {FOLLOWUP_DAY_CAP} follow-ups moved it "
+                "to today.")
+    return msg + " " + FOLLOWUP_RULES
+
+
+def followups_due(c, release=None, ci_fn=None, ci_ttl=300):
+    """Expire old prod/ci follow-ups, mark the met ones, and queue the met ones within the daily cap (oldest met
+    first; one held from an earlier day goes from 08:00 bus time). Returns how many were queued."""
+    rows = c.execute("SELECT * FROM followups WHERE delivered_at IS NULL AND cancelled_at IS NULL ORDER BY id").fetchall()
+    if not rows:
+        return 0
+    t, old = now(), ago(FOLLOWUP_EXPIRE_DAYS)
+    wait = []
+    for r in rows:
+        if r["met_at"]:
+            continue
+        if r["kind"] in ("prod", "ci") and (r["created_at"] or "") < old:
+            with c:
+                c.execute("UPDATE followups SET cancelled_at=?, cancelled_by='expired' WHERE id=? "
+                          "AND cancelled_at IS NULL AND delivered_at IS NULL", (t, r["id"]))
+                event(c, r["session_id"], "followup-expired", {"id": r["id"]})
+        else:
+            wait.append(r)
+    prod = release_keys(release) if any(r["kind"] == "prod" for r in wait) else set()
+    ci = ci_states({r["key"] for r in wait if r["kind"] == "ci"}, ci_fn, ci_ttl)
+    for r in wait:
+        if ((r["kind"] == "time" and r["key"] <= t) or (r["kind"] == "prod" and r["key"] in prod)
+                or (r["kind"] == "ci" and ci.get(r["key"]) == "done")):
+            with c:
+                c.execute("UPDATE followups SET met_at=? WHERE id=? AND met_at IS NULL", (t, r["id"]))
+    local = bus_now()
+    day0 = utc_iso(local.replace(hour=0, minute=0, second=0, microsecond=0))
+    sent = c.execute("SELECT COUNT(*) AS n FROM followups WHERE delivered_at>=?", (day0,)).fetchone()["n"]
+    ready = c.execute("SELECT * FROM followups WHERE met_at IS NOT NULL AND delivered_at IS NULL "
+                      "AND cancelled_at IS NULL ORDER BY met_at, id").fetchall()
+    n = 0
+    for r in ready:
+        if sent >= FOLLOWUP_DAY_CAP:
+            break
+        held = r["met_at"] < day0
+        if held and local.hour < FOLLOWUP_CARRY_HOUR:
+            continue
+        target = successor(c, r["session_id"])
+        did, _ = delivery_add(c, target, followup_text(r, held), ref=f"followup:{r['id']}", source="followup")
+        with c:
+            c.execute("UPDATE followups SET delivered_at=?, delivered_to=?, delivery_id=? WHERE id=? "
+                      "AND delivered_at IS NULL", (t, target, did, r["id"]))
+            event(c, target, "followup-deliver", {"id": r["id"], "delivery": did, "held": held})
+        sent += 1
+        n += 1
+    return n
+
+
+FOLLOWUP_FLAGS = ("--when", "--text", "--session", "--card", "--title", "--by")
+
+
+def followup_cli(c, args):
+    """`agent-bus followup add|list|cancel|set-card`: one JSON line out; a refusal exits 2 with {"error": …}."""
+    sub, rest = (args[0] if args else ""), args[1:]
+    pos, skip = [], False
+    for a in rest:
+        if skip:
+            skip = False
+        elif a in FOLLOWUP_FLAGS:
+            skip = True
+        elif not a.startswith("--"):
+            pos.append(a)
+    try:
+        if sub == "add":
+            res = followup_add(c, my_session(flag(rest, "--session")), flag(rest, "--when") or "",
+                               flag(rest, "--text") or "", flag(rest, "--card"), flag(rest, "--title"),
+                               flag(rest, "--by") or "session", "--dry-run" in rest)
+        elif sub == "list":
+            res = followup_list(c, flag(rest, "--session"), flag(rest, "--card"), "--all" in rest)
+            if "--json" not in rest:
+                print(table([dict(r, session=(r["session"] or "")[:8], text=(r["text"] or r["title"] or "")[:60])
+                             for r in res], ["id", "state", "label", "by", "session", "card", "text"])
+                      if res else "no follow-ups")
+                return
+        elif sub == "cancel" and pos and pos[0].isdigit():
+            res = followup_cancel(c, int(pos[0]), flag(rest, "--by") or "owner")
+        elif sub == "set-card" and len(pos) == 2 and pos[0].isdigit():
+            with c:
+                n = c.execute("UPDATE followups SET card=? WHERE id=?", (pos[1], int(pos[0]))).rowcount
+            if n != 1:
+                raise FollowupError(f"No existe la revisión programada {pos[0]}.")
+            res = {"id": int(pos[0]), "card": pos[1]}
+        else:
+            sys.exit("agent-bus: followup add --when SPEC [--text T] [--session S] [--card ID] [--title T] "
+                     "[--by owner|session] [--dry-run] | list [--json] [--session S] [--card ID] [--all] | "
+                     "cancel ID [--by owner|session] | set-card ID CARD")
+    except FollowupError as e:
+        print(json.dumps({"error": str(e)}, ensure_ascii=False))
+        sys.exit(2)
+    print(json.dumps(res, ensure_ascii=False))
 
 def short_title(title, sid):
     t = re.sub(r"\s+", " ", title or "").strip()
@@ -5278,6 +5661,8 @@ def cli(argv):
         print(table(rows, ["id", "session", "host", "source", "created_at", "tries", "status", "outcome"]))
     elif cmd == "due":
         print(f"met {due(c)}")
+    elif cmd == "followup":
+        followup_cli(c, args)
     elif cmd == "wake":
         wsid = flag(args, "--session")
         # An explicit `wake --session` (the router's pick for a deferred person wait) is not held by the budget:
