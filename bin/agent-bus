@@ -61,7 +61,8 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       resumed (outcome «not delivered: …», no inbox line). Prints one outcome line.
   agent-bus pull [--max 5] [--budget 60]   (retry the queued deliveries of this machine's sessions)
   agent-bus deliveries [--open] [--max 30] [--session ID] [--json]
-  agent-bus trust <dir>   (server: pre-accept Claude folder trust, only inside ~/work)
+  agent-bus trust <dir> [--imports]   (server: pre-accept Claude folder trust, only inside ~/work; --imports: also
+                          its «Allow external CLAUDE.md file imports?»)
   agent-bus router-host   (where the Slack router runs: local = laptop, or server; file ~/.config/agent-bus/router-host)
 
 Roles (~/.config/agent-bus/role, or env AGENT_BUS_ROLE):
@@ -1793,40 +1794,95 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
     return True, f"{old} -> {new} tab {tab}"
 
 
-def server_start_dir(cwd):
+def server_start_dir(cwd, branch=""):
     """The folder (shell-quoted) where a server tmux starts Claude. Never the home folder: there Claude asks the
     trust question every time, and the owner said no card for it (owner, 2026-11-25). A missing folder under ~/work
-    (a removed worktree) is made again, so `--resume` finds its transcript; it is then pre-trusted. A folder outside
-    ~/work that exists (for example ~/tools) is kept as is: the session needs its own folder and CLAUDE.md.
-    A missing outside folder falls back to ~/work. Returns (quoted dir, remade)."""
+    (a removed worktree) is made again at the same path, so `--resume` finds its transcript, and it is pre-trusted:
+    first as a git worktree of its branch again (WORKTREE_AGAIN: the recorded `branch`, else the branch whose name
+    with «/» as «-» is the folder name, as `.worktrees/claude-x` is `claude/x`). With no branch it is an empty folder,
+    and its CLAUDE.md imports are pre-accepted too: in the repo checkout around it, Claude loads that checkout's
+    CLAUDE.md, asks «Allow external CLAUDE.md file imports?» and waits for a key. An empty folder that an earlier
+    wake made gets the same try. A folder outside ~/work that exists (for example ~/tools) is kept as is: the
+    session needs its own folder and CLAUDE.md. A missing outside folder falls back to ~/work.
+    Returns (quoted dir, how): how is "" (the folder was there), "worktree <branch>" or "empty"."""
     import shlex
     home = os.path.expanduser("~")
     real = os.path.realpath(cwd) if cwd and cwd.startswith("/") else ""
     work = os.path.join(home, "work")
     if not real or real in (home, "/"):  # "/" has no trust either (daily `claude -p` rows start there)
-        return '"$HOME/work"', False
+        return '"$HOME/work"', ""
     q = shlex.quote(real)
     if not (real == work or real.startswith(work + os.sep)):
         rc, out = ssh(f"[ -d {q} ] && echo here")
         here = rc == 0 and isinstance(out, str) and out.strip() == "here"
-        return (q if here else '"$HOME/work"'), False
-    rc, out = ssh(f'if [ -d {q} ]; then echo here; else mkdir -p {q} && echo made; fi; '
-                  f'"$HOME/.local/bin/agent-bus" trust {q} >/dev/null 2>&1; true')
-    out = (out or "").strip() if isinstance(out, str) else ""
-    if rc != 0 or not out.endswith(("here", "made")):
-        return '"$HOME/work"', False
-    return q, out.endswith("made")
+        return (q if here else '"$HOME/work"'), ""
+    hint = branch if branch and branch not in ("main", "staging", "master", "HEAD") else ""
+    script = WORKTREE_AGAIN.format(p=q, n=shlex.quote(os.path.basename(real)), h=shlex.quote(hint))
+    rc, out = ssh("/bin/sh -c " + shlex.quote(script), timeout=120)  # sh: the login shell over ssh may be zsh
+    last = ((out or "").strip().splitlines() or [""])[-1].strip() if isinstance(out, str) else ""
+    if rc != 0 or not (last in ("here", "empty") or re.fullmatch(r"worktree \S+", last)):
+        return '"$HOME/work"', ""
+    return q, "" if last == "here" else last
+
+
+# The shell part of server_start_dir: it runs on the server. p: the folder, n: its name, h: the recorded branch or ''.
+# A folder that is there and not empty: «here». Else, only when its parent is a worktrees folder (.worktrees or
+# .claude/worktrees) and the nearest folder above that is there is in a git checkout: prune the removed worktrees,
+# find the branch (the hint, else the one branch whose name with "-" for "/" is the folder name; local, then
+# origin/; two matches: none), `git worktree add` (no new branch: with only origin/<b>, git makes <b> that tracks
+# it). A subfolder of a removed worktree is not rebuilt (the worktree would get the wrong root). A branch that is
+# out in another worktree fails there. Then a folder that was there (empty) stays «here», and a missing one is made
+# empty: «empty». An empty folder gets its CLAUDE.md imports pre-accepted too. The last line is «here»,
+# «worktree <branch>», «empty», or '' (mkdir failed).
+WORKTREE_AGAIN = r"""P={p}; N={n}; H={h}; r=''; was=''
+if [ -d "$P" ]; then was=1; if [ -n "$(ls -A "$P" 2>/dev/null)" ]; then r=here; fi; fi
+if [ -z "$r" ]; then
+  case "$(basename "$(dirname "$P")")" in .worktrees|worktrees) ok=1;; *) ok='';; esac
+  a=$(dirname "$P"); while [ ! -d "$a" ]; do a=$(dirname "$a"); done
+  if [ -n "$ok" ] && git -C "$a" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git -C "$a" worktree prune >/dev/null 2>&1
+    b=''
+    if [ -n "$H" ] && git -C "$a" rev-parse -q --verify "refs/heads/$H" >/dev/null 2>&1; then b=$H; fi
+    pick() {{ awk -v n="$N" '{{x=$0; gsub("/","-",x)}} x==n {{c++; m=$0}} END {{if (c==1) print m}}'; }}
+    [ -n "$b" ] || b=$(git -C "$a" for-each-ref --format='%(refname:short)' refs/heads | pick)
+    [ -n "$b" ] || b=$(git -C "$a" for-each-ref --format='%(refname:lstrip=3)' refs/remotes/origin | grep -vx HEAD | pick)
+    if [ -n "$b" ] && git -C "$a" worktree add -q "$P" "$b" >/dev/null 2>&1; then r="worktree $b"; fi
+  fi
+fi
+if [ -z "$r" ]; then if [ -n "$was" ]; then r=here; elif mkdir -p "$P"; then r=empty; fi; fi
+if [ -d "$P" ] && [ -z "$(ls -A "$P" 2>/dev/null)" ]; then imp=--imports; else imp=''; fi
+"$HOME/.local/bin/agent-bus" trust "$P" $imp >/dev/null 2>&1
+echo "$r"
+"""
+
+
+def row_text(row, key):
+    """row[key] as text, '' when the row has no such column (a test row) or it is NULL."""
+    try:
+        return row[key] or ""
+    except (KeyError, IndexError):
+        return ""
+
+
+def folder_note(cwd, how):
+    """The first lines of the text for a session whose folder was gone (server_start_dir), or ''."""
+    if how.startswith("worktree "):
+        return (f"Nota del bus: tu carpeta {cwd} ya no existía (worktree borrado). La hice otra vez como worktree de "
+                f"la rama {how.split(' ', 1)[1]}, en su último commit. Si su PR ya está fusionado, haz un worktree "
+                "nuevo desde staging antes de editar.\n\n")
+    if how == "empty":
+        return (f"Nota del bus: tu carpeta {cwd} ya no existía (worktree borrado) y no encontré su rama; la hice de "
+                "nuevo vacía. No es un worktree: haz uno antes de editar.\n\n")
+    return ""
 
 
 def handoff_spawn_remote(c, old, new, s, text, ready_timeout=60, poll=2, model_text=None, model=None):
     """`model`: the model to pass (None: the rule on `model_text`)."""
     import shlex
     name = "task-w" + new[:8]
-    cdir, remade = server_start_dir(s["cwd"])
+    cdir, how = server_start_dir(s["cwd"], row_text(s, "branch"))
     mflag = flag_of(model) if model is not None else model_flag(model_text or text)
-    if remade:  # as in wake_remote: the new session must know its folder is empty
-        text = (f"Nota del bus: tu carpeta {s['cwd']} ya no existía (worktree borrado); la hice de nuevo vacía. "
-                "Haz el worktree otra vez antes de editar.\n\n") + text
+    text = folder_note(s["cwd"], how) + text  # as in wake_remote: the new session must know what its folder is
     inner = ('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin" POLAR_SESSION_ID=%s '
              '"$HOME/.local/bin/claude" --session-id %s %s%s') % (new, new, mflag, shlex.quote(text))
     rc, _ = ssh(f"{SERVER_TMUX} new-session -d -s {name} -c {cdir} {shlex.quote(inner)}")
@@ -2166,7 +2222,7 @@ def long_wait_answers(c, ws, card_fn=None, ttl=300, discard_fn=None):
     return n
 
 
-def due(c, followups=None, ci_fn=None, ci_ttl=300, polar_fn=None, discard_fn=None):
+def due(c, followups=None, ci_fn=None, ci_ttl=300, polar_fn=None, discard_fn=None, prod_fn=None, prod_ttl=None):
     n = 0
     ws = open_waits(c)
     n += stale_polar_waits(c, ws, polar_fn, ci_ttl)
@@ -2180,11 +2236,12 @@ def due(c, followups=None, ci_fn=None, ci_ttl=300, polar_fn=None, discard_fn=Non
             n += 1
     prod = [w for w in ws if w["kind"] == "prod" and w["met_at"] is None]
     if prod:
-        rows = release_keys(followups)
+        rows = prod_keys({w["key"] for w in prod}, followups, prod_fn, prod_ttl)
         for w in prod:
             if w["key"] in rows:
+                how = "release desk follow-up" if rows[w["key"]] == "file" else "release desk comment on the PR"
                 with c:
-                    mark_met(c, w, {"summary": f"{w['key']} is in production (release desk follow-up)"})
+                    mark_met(c, w, {"summary": f"{w['key']} is in production ({how})"})
                 n += 1
     cis = [w for w in ws if w["kind"] == "ci"]
     if cis:
@@ -2194,7 +2251,7 @@ def due(c, followups=None, ci_fn=None, ci_ttl=300, polar_fn=None, discard_fn=Non
                 with c:
                     mark_met(c, w, {"summary": f"CI checks of {w['key']} finished"})
                 n += 1
-    n += followups_due(c, followups, ci_fn, ci_ttl)
+    n += followups_due(c, followups, ci_fn, ci_ttl, prod_fn, prod_ttl)
     return n
 
 
@@ -2209,6 +2266,69 @@ def release_keys(followups=None):
         except Exception:
             pass
     return rows
+
+
+PROD_TTL = 600  # s between two GitHub reads of one PR that a prod wait waits for (the desk file: every tick)
+PROD_MARK = "release-desk: in production via"
+
+
+def prod_comment(repo, n):
+    """True when PR <GH_ORG>/<repo>#<n> has a comment that starts with «release-desk: in production via», False
+    when not, None on error. The release desk writes that comment and a line in ~/release-desk/followups.jsonl; it
+    is a model, and it can skip the line, and then a parked session would wait
+    for ever. The comment is read through the REST list of the PR's comments, not GitHub search (search does not
+    index them). AGENT_BUS_PROD_GH=off (tests): None, no gh."""
+    if os.environ.get("AGENT_BUS_PROD_GH") == "off":
+        return None
+    env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GH_TOKEN")}
+    try:
+        r = subprocess.run(["gh", "api", "--paginate", f"repos/{GH_ORG}/{repo}/issues/{n}/comments", "--jq",
+                            f'.[] | select(.body | startswith("{PROD_MARK}")) | .id'],
+                           capture_output=True, text=True, timeout=20, env=env)
+    except Exception:
+        return None
+    if r.returncode != 0:
+        return None
+    return bool(r.stdout.strip())
+
+
+def prod_keys(keys, followups=None, prod_fn=None, ttl=None):
+    """{'repo#n': 'file' | 'comment'} for the keys that are in production: a line of the release desk file, else the
+    desk's comment on the PR (prod_comment; one gh read per key per `ttl` seconds, through ~/.local/state cache)."""
+    keys = set(keys)
+    if not keys:
+        return {}
+    ttl = PROD_TTL if ttl is None else ttl
+    out = {k: "file" for k in release_keys(followups) & keys}
+    rest = sorted(keys - set(out))
+    if not rest:
+        return out
+    cache_p = os.path.join(state_dir(), "prod-cache.json")
+    try:
+        with open(cache_p) as f:
+            cache = json.load(f)
+    except Exception:
+        cache = {}
+    failed = False  # gh or GitHub down: one failed read per tick, not one 20 s timeout per wait
+    for k in rest:
+        ent = cache.get(k)
+        if not ent or (ent.get("s") is not True and time.time() - ent.get("at", 0) >= ttl):
+            if failed:
+                continue
+            repo, num = k.split("#")
+            ent = {"at": time.time(), "s": (prod_fn or prod_comment)(repo, num)}
+            cache[k] = ent
+            failed = ent["s"] is None
+        if ent.get("s") is True:
+            out[k] = "comment"
+    try:
+        tmp = cache_p + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({k: v for k, v in cache.items() if time.time() - v.get("at", 0) < 14 * 86400}, f)
+        os.replace(tmp, cache_p)
+    except Exception:
+        pass
+    return out
 
 
 def ci_states(keys, ci_fn=None, ci_ttl=300):
@@ -2501,7 +2621,7 @@ def followup_text(r, held=False):
     return msg + " " + FOLLOWUP_RULES
 
 
-def followups_due(c, release=None, ci_fn=None, ci_ttl=300):
+def followups_due(c, release=None, ci_fn=None, ci_ttl=300, prod_fn=None, prod_ttl=None):
     """Expire old prod/ci follow-ups, mark the met ones, and queue the met ones within the daily cap (oldest met
     first; one held from an earlier day goes from 08:00 bus time). Returns how many were queued."""
     rows = c.execute("SELECT * FROM followups WHERE delivered_at IS NULL AND cancelled_at IS NULL ORDER BY id").fetchall()
@@ -2519,7 +2639,7 @@ def followups_due(c, release=None, ci_fn=None, ci_ttl=300):
                 event(c, r["session_id"], "followup-expired", {"id": r["id"]})
         else:
             wait.append(r)
-    prod = release_keys(release) if any(r["kind"] == "prod" for r in wait) else set()
+    prod = prod_keys({r["key"] for r in wait if r["kind"] == "prod"}, release, prod_fn, prod_ttl)
     ci = ci_states({r["key"] for r in wait if r["kind"] == "ci"}, ci_fn, ci_ttl)
     for r in wait:
         if ((r["kind"] == "time" and r["key"] <= t) or (r["kind"] == "prod" and r["key"] in prod)
@@ -2743,9 +2863,16 @@ def attach_cmd(name):
             "sleep 5; done; exit")
 
 
-def trust_folder(path, home=None):
+TRUST_KEYS = ("hasTrustDialogAccepted", "hasCompletedProjectOnboarding")
+IMPORT_KEYS = ("hasClaudeMdExternalIncludesApproved", "hasClaudeMdExternalIncludesWarningShown")
+
+
+def trust_folder(path, home=None, imports=False):
     """Pre-accept Claude Code's folder trust for `path`, only inside ~/work (the owner's repos; owner, 2026-11-20).
-    Same edit as Polar's ensure_trust. Returns "trusted", "already", "refused" or "failed"."""
+    Same edit as Polar's ensure_trust. `imports`: also pre-accept «Allow external CLAUDE.md file imports?». An empty
+    folder inside a repo checkout (a removed worktree made again) loads the CLAUDE.md of that checkout, and its
+    `@AGENTS.md` is outside the folder: Claude asks that question and waits. The import is the
+    owner's own repo file. Returns "trusted", "already", "refused" or "failed"."""
     home = home or os.path.expanduser("~")
     work = os.path.realpath(os.path.join(home, "work"))
     real = os.path.realpath(path or "")
@@ -2761,10 +2888,11 @@ def trust_folder(path, home=None):
         return "failed"  # never rewrite a file we cannot read
     try:
         proj = data.setdefault("projects", {}).setdefault(path, {})
-        if proj.get("hasTrustDialogAccepted") and proj.get("hasCompletedProjectOnboarding"):
+        keys = TRUST_KEYS + (IMPORT_KEYS if imports else ())
+        if all(proj.get(k) for k in keys):
             return "already"
-        proj["hasTrustDialogAccepted"] = True
-        proj["hasCompletedProjectOnboarding"] = True
+        for k in keys:
+            proj[k] = True
         tmp = cfg + ".agent-bus-tmp"
         with open(tmp, "w") as fh:
             json.dump(data, fh, indent=2)
@@ -2787,10 +2915,9 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
     rc, _ = ssh(f"{SERVER_TMUX} has-session -t '={name}' 2>/dev/null")
     existed = rc == 0
     if not existed:  # a folder that is not trusted would stop at the trust question: no text could be typed
-        cdir, remade = server_start_dir(cwd)
-        if remade:
-            note = (f"Nota del bus: tu carpeta {cwd} ya no existía (worktree borrado); la hice de nuevo vacía. "
-                    "Haz el worktree otra vez antes de editar.\n\n") + (note or "")
+        cdir, how = server_start_dir(cwd, row_text(s, "branch"))
+        if how:
+            note = folder_note(cwd, how) + (note or "")
         rc, _ = ssh(f"{SERVER_TMUX} new-session -d -s {name} -c {cdir} {shlex.quote(inner)}")
         if rc != 0:
             return False, f"ssh/tmux failed on {SERVER_LABEL}"
@@ -3387,9 +3514,14 @@ def trust_folder_on_screen(out):
 # A resumed session can stop at a question before it runs: «Resume this conversation?» (the resume uses a share of the
 # 5-hour limit) or «This session is … old and … tokens.» (resume from a summary or in full). The texts and the option
 # labels are from the Claude Code 2.1.330 and 2.1.331 code. The cursor of its option list is «❯».
-START_QUESTION_TITLE = re.compile(r"Resume this conversation\?|This session is .{1,40} old and .{1,20} tokens\.")
+# «Allow external CLAUDE.md file imports?» (seen on the server): a CLAUDE.md with an import from outside the
+# folder; its rows are «No, disable external imports» and «Yes, allow external imports». The bus pre-accepts it for
+# an empty folder that it makes (trust_folder imports), so it shows only when that failed.
+START_QUESTION_TITLE = re.compile(r"Resume this conversation\?|This session is .{1,40} old and .{1,20} tokens\.|"
+                                  r"Allow external CLAUDE\.md file imports\?")
 START_QUESTION_BODY = ("Resuming the full session uses a lot of your usage limits", "Resuming it will use")
 QUESTION_LABELS = ("Resume from summary", "Resume full session as-is", "Start a new conversation", "Don't ask again",
+                   "No, disable external imports", "Yes, allow external imports",
                    "Resume")  # the bare «Resume» is last: it must be the whole row
 # The bus presses no key at these questions. The resume question was never seen on a real screen, and its answer is
 # the owner's choice (a summary or a full resume: usage against context; «Don't ask again» ends the question for
@@ -3596,7 +3728,7 @@ def question_rows(out):
 
 def polar_question_card(where, about, body=None):
     """Ask the owner in Polar to answer a start question that the bus left open. Never raises."""
-    wants = "Claude pregunta cómo reanudar la sesión y espera una tecla. Abre la sesión, elige una opción y presiona Enter."
+    wants = "Claude hace una pregunta al arrancar y espera una tecla. Abre la sesión, elige una opción y presiona Enter."
     return polar_wake_card(f"Contesta la pregunta de Claude en {where}", f"{clip_text(about, 120)}: {wants}",
                            "Una sesión reanudada: " + wants, body)
 
@@ -3700,9 +3832,10 @@ def tell_start_question(c, sid, where, about, place=None):
     `place`: the tmux of a server session; the card then says how to open it."""
     body = None
     if place:
-        body = ("Claude pregunta cómo reanudar esta sesión. El bus no contesta esa pregunta: es tuya.\n\n" +
-                attach_line(place) +
-                "\n- Qué hacer: elige una opción y presiona Enter. Los mensajes en espera entran solos después.\n")
+        body = ("Claude hace una pregunta al arrancar esta sesión: cómo reanudarla, o «Allow external CLAUDE.md file "
+                "imports?». El bus no contesta esa pregunta: es tuya.\n\n" + attach_line(place) +
+                "\n- Qué hacer: elige una opción y presiona Enter. Para los imports de un repo de ~/work, «Yes, allow "
+                "external imports». Los mensajes en espera entran solos después.\n")
     return card_once(c, sid, "start-question-card", lambda: polar_question_card(where, about, body))
 
 
@@ -5660,7 +5793,7 @@ def cli(argv):
             print(json.dumps([dict(r) for r in c.execute(q, (only,) if only else ())], ensure_ascii=False))
             return
         rows = []
-        for r in c.execute(q):
+        for r in c.execute(q, (only,) if only else ()):  # the table view: the same binding as --json
             d = dict(r)
             d["session"] = (d["session_id"] or "router")[:8]
             d["status"] = "done" if d["done_at"] else "queued"
@@ -5711,7 +5844,7 @@ def main():
     if sys.argv[1] == "dbd" and bus_role() != "client":
         sys.exit(dbd())
     if sys.argv[1] == "trust":  # a file edit on this machine: no bus link
-        print(trust_folder(sys.argv[2] if len(sys.argv) > 2 else ""))
+        print(trust_folder(sys.argv[2] if len(sys.argv) > 2 else "", imports="--imports" in sys.argv[3:]))
         return
     if sys.argv[1] == "router-host":  # a file read: no bus link, works offline
         print(router_host())

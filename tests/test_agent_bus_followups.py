@@ -198,6 +198,12 @@ class Followups(unittest.TestCase):
         self.assertIn("the owner asked", text)
         self.assertIn("«Pendientes de Finanzas»", text)
 
+    def test_a_prod_followup_is_met_by_the_desk_comment(self):
+        p = self.add("s3", "prod:repo-a#2092")
+        self.assertEqual(self.bus.due(self.c, followups="", prod_fn=lambda r, n: False, prod_ttl=0), 0)
+        self.assertEqual(self.bus.due(self.c, followups="", prod_fn=lambda r, n: r == "repo-a", prod_ttl=0), 1)
+        self.assertEqual([d["ref"] for d in self.deliveries()], [f"followup:{p['id']}"])
+
     def test_prod_and_ci_followups(self):
         p = self.add("s3", "prod:nexus-portal#870")
         q = self.add("s4", "ci:repo-x#12")

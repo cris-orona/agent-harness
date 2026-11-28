@@ -2,7 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _isolate  # noqa: F401,E402  (role local, temp bus.db)
-import sqlite3, importlib.machinery, importlib.util, shlex, io, json, os, subprocess, sys, tempfile, unittest
+import sqlite3, importlib.machinery, importlib.util, shlex, shutil, io, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 PATH = Path(__file__).resolve().parents[1] / "bin/agent-bus"
@@ -723,6 +723,52 @@ class ParkTest(BusBase):
         self.assertEqual(bus.due(self.c, followups=fol), 2)
         left = bus.open_waits(self.c)
         self.assertEqual([w['key'] for w in left], ['sales#6'])
+
+    def test_deliveries_table_for_one_session(self):
+        """11-25: `deliveries --session X` (no --json) failed with «Incorrect number of bindings»."""
+        bus.delivery_add(self.c, A, 'for a', ref='r1')
+        bus.delivery_add(self.c, B, 'for b', ref='r2')
+        out = self.cli('deliveries', '--session', A)
+        self.assertIn(A[:8], out)
+        self.assertNotIn(B[:8], out)
+
+    def test_due_prod_by_the_desk_comment_when_the_file_has_no_line(self):
+        """11-25 01:03Z: the desk commented «in production via» on 3 PRs and wrote no line in followups.jsonl;
+        their parked session waited 25 h. The PR's own comment closes the wait now."""
+        self.park(['prod:repo-a#2092', 'prod:sales#6'])
+        asked = []
+
+        def fn(repo, n):
+            asked.append(f'{repo}#{n}')
+            return repo == 'repo-a'
+        self.assertEqual(bus.due(self.c, followups='', prod_fn=fn, prod_ttl=0), 1)
+        self.assertEqual([w['key'] for w in bus.open_waits(self.c)], ['sales#6'])
+        met = self.c.execute("SELECT met_by FROM waits WHERE key='repo-a#2092'").fetchone()['met_by']
+        self.assertIn('is in production (release desk comment on the PR)', met)
+        self.assertEqual(sorted(asked), ['repo-a#2092', 'sales#6'])
+
+    def test_due_prod_reads_github_once_per_ttl_and_not_for_a_file_line(self):
+        self.park(['prod:sales#8', 'prod:sales#5'])
+        asked = []
+        fn = lambda r, n: asked.append(f'{r}#{n}') or False
+        fol = '{"repo": "sales", "pr": 5}\n'
+        self.assertEqual(bus.due(self.c, followups=fol, prod_fn=fn), 1)  # sales#5: the file, no gh read
+        bus.due(self.c, followups='', prod_fn=fn)
+        self.assertEqual(asked, ['sales#8'])  # cached PROD_TTL
+        self.assertEqual(bus.due(self.c, followups='', prod_fn=lambda r, n: True), 0)  # still cached
+        self.assertEqual(bus.due(self.c, followups='', prod_fn=lambda r, n: True, prod_ttl=0), 1)
+
+    def test_one_failed_github_read_stops_the_reads_for_the_tick(self):
+        self.park(['prod:sales#10', 'prod:sales#11', 'prod:sales#12'])
+        asked = []
+        bus.due(self.c, followups='', prod_fn=lambda r, n: asked.append(n) and None, prod_ttl=0)
+        self.assertEqual(asked, ['10'])  # not three timeouts in one tick
+        self.assertEqual(bus.due(self.c, followups='', prod_fn=lambda r, n: True, prod_ttl=0), 3)  # next tick
+
+    def test_a_failed_github_read_keeps_the_wait_open(self):
+        self.park(['prod:sales#9'])
+        self.assertEqual(bus.due(self.c, followups='', prod_fn=lambda r, n: None, prod_ttl=0), 0)
+        self.assertEqual(bus.prod_comment('sales', 9), None)  # tests: AGENT_BUS_PROD_GH=off, no gh
 
     def test_due_ci_cached(self):
         self.park(['ci:sales#7'])
@@ -2692,7 +2738,7 @@ class DeliverRound3Test(DeliverBase):
         saved_home = os.environ['HOME']
         os.environ['HOME'] = os.path.realpath(self.tmp.name)
         self.addCleanup(os.environ.__setitem__, 'HOME', saved_home)
-        for folder, note in (('made', True), ('here', False)):
+        for folder, note in (('empty', True), ('here', False), ('worktree claude/fix-x', True)):
             self.c.execute('DELETE FROM waits')
             self.tmux_calls.clear()
             self.ssh_calls.clear()
@@ -4223,6 +4269,24 @@ class TrustFolderTest(unittest.TestCase):
         self.assertTrue(trust and new and trust[0] < new[0], cmds)
 
 
+class TrustImportsTest(unittest.TestCase):
+    def test_imports_are_accepted_only_when_asked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.realpath(tmp)
+            repo = os.path.join(home, 'work', 'x')
+            os.makedirs(repo)
+            self.assertEqual(bus.trust_folder(repo, home), 'trusted')
+            with open(os.path.join(home, '.claude.json')) as fh:
+                proj = json.load(fh)['projects'][repo]
+            self.assertFalse(any(k in proj for k in bus.IMPORT_KEYS))
+            self.assertEqual(bus.trust_folder(repo, home, imports=True), 'trusted')  # trusted before: imports now
+            self.assertEqual(bus.trust_folder(repo, home, imports=True), 'already')
+            with open(os.path.join(home, '.claude.json')) as fh:
+                proj = json.load(fh)['projects'][repo]
+            self.assertTrue(all(proj[k] is True for k in bus.TRUST_KEYS + bus.IMPORT_KEYS))
+            self.assertEqual(bus.trust_folder(home, home, imports=True), 'refused')
+
+
 class ServerStartDirTest(unittest.TestCase):
     """The folder of a server tmux start (owner, 2026-11-25): never the home folder, where Claude asks the trust
     question every time. A missing folder under ~/work (a removed worktree) is made again and trusted, so `--resume`
@@ -4265,22 +4329,141 @@ class ServerStartDirTest(unittest.TestCase):
         except (OSError, ValueError, KeyError):
             return False
 
+    def imports(self, path):
+        try:
+            with open(self.cfg) as fh:
+                proj = json.load(fh)['projects'][path]
+            return all(proj.get(k) is True for k in bus.IMPORT_KEYS)
+        except (OSError, ValueError, KeyError):
+            return False
+
     def test_a_missing_work_folder_is_made_again_and_trusted(self):
         gone = os.path.join(self.work, 'repo-a-wt', 'fix-x')
-        self.assertEqual(bus.server_start_dir(gone), (shlex.quote(gone), True))
+        self.assertEqual(bus.server_start_dir(gone), (shlex.quote(gone), 'empty'))
+        self.assertTrue(self.imports(gone))  # an empty folder: its CLAUDE.md imports too
         self.assertTrue(os.path.isdir(gone))
         self.assertTrue(self.trusted(gone))
+
+    # ---- a removed git worktree comes back as a worktree of its branch (2026-11-25) ----
+    def git(self, *args):
+        env = dict(os.environ, GIT_CONFIG_NOSYSTEM='1', GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t',
+                   GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@t')
+        return subprocess.run(['git', *args], capture_output=True, text=True, check=True, env=env).stdout.strip()
+
+    def repo(self, name='repo-b', branches=('claude/feat-x',)):
+        """A checkout on staging whose CLAUDE.md imports its AGENTS.md (as repo-b), with feature branches."""
+        repo = os.path.join(self.work, name)
+        os.makedirs(repo)
+        self.git('-C', repo, 'init', '-q', '-b', 'staging')
+        for f, text in (('CLAUDE.md', '@AGENTS.md\n'), ('AGENTS.md', 'rules\n')):
+            with open(os.path.join(repo, f), 'w') as fh:
+                fh.write(text)
+        self.git('-C', repo, 'add', '.')
+        self.git('-C', repo, 'commit', '-q', '-m', 'base')
+        for b in branches:
+            self.git('-C', repo, 'branch', b)
+        return repo
+
+    def removed_worktree(self, repo, folder, branch):
+        wt = os.path.join(repo, '.worktrees', folder)
+        self.git('-C', repo, 'worktree', 'add', '-q', wt, branch)
+        shutil.rmtree(wt)  # the cleanup took the folder; git lists it until a prune
+        return wt
+
+    def test_a_removed_worktree_comes_back_on_its_branch(self):
+        """A session woke in an empty folder inside the repo-b checkout and sat 6 h at «Allow external
+        CLAUDE.md file imports?». Its folder name gives the branch (claude-x is claude/x); the recorded branch was
+        «staging» (the hook read it in the empty folder), so a main branch name is no hint."""
+        repo = self.repo()
+        wt = self.removed_worktree(repo, 'claude-feat-x', 'claude/feat-x')
+        self.assertEqual(bus.server_start_dir(wt, 'staging'), (shlex.quote(wt), 'worktree claude/feat-x'))
+        self.assertEqual(self.git('-C', wt, 'branch', '--show-current'), 'claude/feat-x')
+        self.assertTrue(os.path.isfile(os.path.join(wt, 'CLAUDE.md')))  # its own CLAUDE.md: no outside import
+        self.assertTrue(self.trusted(wt))
+        self.assertFalse(self.imports(wt))  # a real worktree needs no import answer
+        self.assertEqual(bus.server_start_dir(wt), (shlex.quote(wt), ''))  # the next wake: it is there
+
+    def test_the_recorded_branch_wins_when_the_name_does_not_match(self):
+        repo = self.repo(branches=('feat/y',))
+        wt = self.removed_worktree(repo, 'some-folder', 'feat/y')
+        self.assertEqual(bus.server_start_dir(wt, 'feat/y'), (shlex.quote(wt), 'worktree feat/y'))
+
+    def test_a_branch_only_on_origin_comes_back_tracking_it(self):
+        repo = self.repo(branches=())
+        self.git('-C', repo, 'remote', 'add', 'origin', os.path.join(self.home, 'no-remote'))
+        self.git('-C', repo, 'update-ref', 'refs/remotes/origin/claude/z', 'HEAD')
+        wt = os.path.join(repo, '.worktrees', 'claude-z')
+        self.assertEqual(bus.server_start_dir(wt), (shlex.quote(wt), 'worktree claude/z'))
+        self.assertEqual(self.git('-C', wt, 'rev-parse', '--abbrev-ref', '@{upstream}'), 'origin/claude/z')
+
+    def test_an_empty_folder_from_an_earlier_wake_becomes_the_worktree(self):
+        repo = self.repo()
+        wt = self.removed_worktree(repo, 'claude-feat-x', 'claude/feat-x')
+        os.makedirs(wt)  # what the old bus made
+        self.assertEqual(bus.server_start_dir(wt), (shlex.quote(wt), 'worktree claude/feat-x'))
+        self.assertTrue(os.path.isfile(os.path.join(wt, 'CLAUDE.md')))
+
+    def test_no_branch_gives_an_empty_folder_with_its_imports_accepted(self):
+        """No branch, or a branch that is out in another worktree: an empty folder, and Claude must not stop at the
+        import question of the checkout around it."""
+        repo = self.repo(branches=('claude/feat-x',))
+        self.git('-C', repo, 'worktree', 'add', '-q', os.path.join(self.work, 'other'), 'claude/feat-x')
+        for folder in ('claude-feat-x', 'claude-gone'):
+            wt = os.path.join(repo, '.worktrees', folder)
+            self.assertEqual(bus.server_start_dir(wt), (shlex.quote(wt), 'empty'), folder)
+            self.assertEqual(os.listdir(wt), [])
+            self.assertTrue(self.trusted(wt) and self.imports(wt), folder)
+        empty = os.path.join(repo, '.worktrees', 'claude-gone')
+        self.assertEqual(bus.server_start_dir(empty), (shlex.quote(empty), ''))  # there now: no second note
+        self.assertTrue(self.imports(empty))
+
+    def test_a_subfolder_of_a_removed_worktree_is_not_rebuilt(self):
+        """Review 11-25: a session that started in <worktree>/sub must not get a worktree rooted at sub."""
+        repo = self.repo(branches=('feat/y',))
+        wt = self.removed_worktree(repo, 'feat-y', 'feat/y')
+        sub = os.path.join(wt, 'sub')
+        self.assertEqual(bus.server_start_dir(sub, 'feat/y'), (shlex.quote(sub), 'empty'))
+        self.assertTrue(self.imports(sub))
+
+    def test_two_branches_with_the_folder_name_pick_none(self):
+        repo = self.repo(branches=('claude/fix-x', 'claude-fix/x'))
+        wt = os.path.join(repo, '.worktrees', 'claude-fix-x')
+        self.assertEqual(bus.server_start_dir(wt), (shlex.quote(wt), 'empty'))
+        self.assertEqual(bus.server_start_dir(os.path.join(repo, '.worktrees', 'x2'), 'claude-fix/x')[1],
+                         'worktree claude-fix/x')  # the recorded branch still wins
+
+    def test_an_empty_folder_outside_a_worktrees_folder_is_left_alone(self):
+        repo = self.repo(branches=('docs',))
+        empty = os.path.join(repo, 'docs')
+        os.makedirs(empty)
+        self.assertEqual(bus.server_start_dir(empty), (shlex.quote(empty), ''))
+        self.assertEqual(os.listdir(empty), [])  # no worktree of «docs» inside the checkout
+        self.assertTrue(self.imports(empty))
+
+    def test_a_folder_with_files_is_kept_as_is(self):
+        repo = self.repo()
+        self.assertEqual(bus.server_start_dir(repo), (shlex.quote(repo), ''))
+        self.assertEqual(self.git('-C', repo, 'worktree', 'list').count('\n'), 0)  # no worktree added
+        self.assertTrue(self.trusted(repo))
+        self.assertFalse(self.imports(repo))
+
+    def test_folder_note_says_what_the_folder_is(self):
+        self.assertEqual(bus.folder_note('/w/x', ''), '')
+        wt = bus.folder_note('/w/x', 'worktree claude/x')
+        self.assertIn('como worktree de la rama claude/x', wt)
+        self.assertIn('haz un worktree nuevo desde staging', wt)
+        self.assertIn('No es un worktree', bus.folder_note('/w/x', 'empty'))
 
     def test_an_existing_work_folder_is_trusted_not_remade(self):
         repo = os.path.join(self.work, 'repo-a')
         os.makedirs(repo)
-        self.assertEqual(bus.server_start_dir(repo), (shlex.quote(repo), False))
+        self.assertEqual(bus.server_start_dir(repo), (shlex.quote(repo), ''))
         self.assertTrue(self.trusted(repo))
-        self.assertEqual(bus.server_start_dir(self.work), (shlex.quote(self.work), False))
+        self.assertEqual(bus.server_start_dir(self.work), (shlex.quote(self.work), ''))
 
     def test_home_empty_and_relative_start_in_work(self):
         for cwd in (self.home, self.home + '/', '', None, 'work/x', 'other-dir'):
-            self.assertEqual(bus.server_start_dir(cwd), ('"$HOME/work"', False), cwd)
+            self.assertEqual(bus.server_start_dir(cwd), ('"$HOME/work"', ''), cwd)
         self.assertEqual(self.cmds, [])  # no ssh: nothing checked, made or trusted
         self.assertFalse(os.path.exists(self.cfg))
 
@@ -4289,7 +4472,7 @@ class ServerStartDirTest(unittest.TestCase):
         folder: "$HOME/work" with no `[ -d ]` check, nothing made and nothing trusted."""
         os.symlink('/', os.path.join(self.work, 'root-link'))  # a link under ~/work to "/" is "/"
         for cwd in ('/', '//', '/.', '/..', os.path.join(self.work, 'root-link')):
-            self.assertEqual(bus.server_start_dir(cwd), ('"$HOME/work"', False), cwd)
+            self.assertEqual(bus.server_start_dir(cwd), ('"$HOME/work"', ''), cwd)
         self.assertEqual(self.cmds, [])
         self.assertFalse(os.path.exists(self.cfg))
 
@@ -4300,10 +4483,10 @@ class ServerStartDirTest(unittest.TestCase):
         os.makedirs(outside)
         for out in ('here', 'here\n', '  here  \n'):
             bus.ssh = lambda cmd, timeout=40, out=out: (0, out)
-            self.assertEqual(bus.server_start_dir(outside), (shlex.quote(outside), False), out)
+            self.assertEqual(bus.server_start_dir(outside), (shlex.quote(outside), ''), out)
         for out in ('nothere', 'not here', 'motd\nhere', 'here\nhere'):
             bus.ssh = lambda cmd, timeout=40, out=out: (0, out)
-            self.assertEqual(bus.server_start_dir(outside), ('"$HOME/work"', False), out)
+            self.assertEqual(bus.server_start_dir(outside), ('"$HOME/work"', ''), out)
 
     def test_an_existing_outside_folder_is_kept_as_is(self):
         """The session needs its own folder and CLAUDE.md. Only a `[ -d ]` check: nothing made, nothing trusted."""
@@ -4312,8 +4495,8 @@ class ServerStartDirTest(unittest.TestCase):
                 os.path.join(self.home, 'work-evil', 'x')]  # a name that only starts with "work" is outside
         for d in kept:
             os.makedirs(d)
-            self.assertEqual(bus.server_start_dir(d), (shlex.quote(d), False), d)
-            self.assertEqual(bus.server_start_dir(d + '/'), (shlex.quote(d), False), d)
+            self.assertEqual(bus.server_start_dir(d), (shlex.quote(d), ''), d)
+            self.assertEqual(bus.server_start_dir(d + '/'), (shlex.quote(d), ''), d)
         self.assertEqual(len(self.cmds), 2 * len(kept), self.cmds)
         self.assertTrue(all(c.startswith('[ -d ') for c in self.cmds), self.cmds)
         self.assertFalse(any('mkdir' in c or ' trust ' in c for c in self.cmds), self.cmds)
@@ -4323,7 +4506,7 @@ class ServerStartDirTest(unittest.TestCase):
         gone = [os.path.join(self.home, 'gone'), os.path.join(self.home, 'work-evil', 'x'),
                 os.path.join(self.home, '.local', 'share', 'agent-tasks', 'old-task')]
         for d in gone:
-            self.assertEqual(bus.server_start_dir(d), ('"$HOME/work"', False), d)
+            self.assertEqual(bus.server_start_dir(d), ('"$HOME/work"', ''), d)
             self.assertFalse(os.path.exists(d), d)  # not made again: only a ~/work folder is
         self.assertEqual(len(self.cmds), len(gone), self.cmds)
         self.assertFalse(any('mkdir' in c or ' trust ' in c for c in self.cmds), self.cmds)
@@ -4336,12 +4519,12 @@ class ServerStartDirTest(unittest.TestCase):
         os.makedirs(out)
         link = os.path.join(self.work, 'link')
         os.symlink(out, link)
-        self.assertEqual(bus.server_start_dir(link), (shlex.quote(out), False))
+        self.assertEqual(bus.server_start_dir(link), (shlex.quote(out), ''))
         os.rmdir(out)
-        self.assertEqual(bus.server_start_dir(link), ('"$HOME/work"', False))
+        self.assertEqual(bus.server_start_dir(link), ('"$HOME/work"', ''))
         self.assertFalse(os.path.exists(out))
         os.symlink(self.home, os.path.join(self.work, 'home-link'))  # a link to home is the home folder
-        self.assertEqual(bus.server_start_dir(os.path.join(self.work, 'home-link')), ('"$HOME/work"', False))
+        self.assertEqual(bus.server_start_dir(os.path.join(self.work, 'home-link')), ('"$HOME/work"', ''))
         self.assertFalse(any('mkdir' in c or ' trust ' in c for c in self.cmds), self.cmds)
         self.assertFalse(os.path.exists(self.cfg))
 
@@ -4350,8 +4533,8 @@ class ServerStartDirTest(unittest.TestCase):
         os.makedirs(outside)
         for res in ((255, ''), (0, ''), (0, None), (1, 'here'), (255, 'here')):
             bus.ssh = lambda cmd, timeout=40, res=res: res
-            self.assertEqual(bus.server_start_dir(os.path.join(self.work, 'x')), ('"$HOME/work"', False), res)
-            self.assertEqual(bus.server_start_dir(outside), ('"$HOME/work"', False), res)
+            self.assertEqual(bus.server_start_dir(os.path.join(self.work, 'x')), ('"$HOME/work"', ''), res)
+            self.assertEqual(bus.server_start_dir(outside), ('"$HOME/work"', ''), res)
 
     def test_handoff_spawn_from_home_starts_in_work(self):
         bus.ssh = self.no_tmux
@@ -4374,9 +4557,9 @@ class ServerStartDirTest(unittest.TestCase):
         bus.ssh = self.no_tmux
         bus.handoff_spawn_remote(None, A, 'c' * 36, {'cwd': gone}, 'go on', model='opus')
         new = self.cmds[-1]
-        note = f'Nota del bus: tu carpeta {gone} ya no existía (worktree borrado); la hice de nuevo vacía. '
+        note = f'Nota del bus: tu carpeta {gone} ya no existía (worktree borrado) y no encontré su rama; '
         self.assertIn(note, new)
-        self.assertIn('Haz el worktree otra vez antes de editar.', new)
+        self.assertIn('No es un worktree: haz uno antes de editar.', new)
         self.assertLess(new.index(note), new.index('go on'))
         self.assertIn('--session-id cccccccc', new)  # the note is in the text, not in the flags
         self.assertIn('--model opus ', new)
@@ -5239,6 +5422,26 @@ class StartQuestionTest(BusBase, QuestionHelpers):
         super().setUp()
         saved = (bus.herdr, bus.schedule_tab_close, bus.time)
         self.addCleanup(lambda: [setattr(bus, k, v) for k, v in zip(('herdr', 'schedule_tab_close', 'time'), saved)])
+
+
+    # The real screen, read on the server (Claude Code 2.1.33x), in an empty folder inside a repo checkout.
+    IMPORTS_SCREEN = '\n'.join([
+        '─' * 80, '  Allow external CLAUDE.md file imports?', '',
+        "  This project's CLAUDE.md or .claude/rules imports files outside the current",
+        '  working directory. Never allow this for third-party repositories.', '', '  External imports:',
+        '    /Users/me/work/repo-b/AGENTS.md', '',
+        '  Important: Only use Claude Code with files you trust. Accessing untrusted',
+        '  files may pose security risks https://code.claude.com/docs/en/security', '',
+        '  ❯ No, disable external imports', '    Yes, allow external imports', '', '  Enter to confirm · Esc to disable'])
+
+    def test_the_external_imports_question_is_a_start_question(self):
+        """11-25: the bus did not know it and typed «box is not free» for 6 h. Now the owner gets the card."""
+        self.assertEqual(bus.start_question(self.IMPORTS_SCREEN), 'Allow external CLAUDE.md file imports?')
+        self.assertEqual(bus.question_kind(self.IMPORTS_SCREEN), 'question')
+        self.assertEqual(bus.question_rows(self.IMPORTS_SCREEN),
+                         [('No, disable external imports', True), ('Yes, allow external imports', False)])
+        quoted = 'Claude asked «Allow external CLAUDE.md file imports?» earlier.\n' + INPUT_BOX
+        self.assertIsNone(bus.start_question(quoted))
 
     def test_both_questions_are_seen_and_are_not_ready(self):
         for head, opts in ((COLD_HEAD, COLD_330), (COLD_HEAD, COLD_331), (OLD_HEAD, OLD_OPTS)):
