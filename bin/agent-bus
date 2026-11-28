@@ -4429,7 +4429,14 @@ def wake_one(c, sid, wait_rows, ready_timeout=60, poll=2):
     # only after WAKE_LEASE, so a slow start is seen running and not started twice.
     keep = False
     try:
-        fresh = fresh_wake(c, sid, s, wait_rows, ready_timeout, poll)
+        why = {}
+        fresh = fresh_wake(c, sid, s, wait_rows, ready_timeout, poll, why)
+        try:  # one wake_mode event per wake: why the fresh path was or was not taken (count normal resumes by reason)
+            with c:
+                event(c, sid, "wake_mode", {"reason": why.get("reason", "unknown"), "parked_s": why.get("parked_s"),
+                                            "fresh_after_s": FRESH_AFTER_S})
+        except Exception as e:
+            log_line(f"wake_mode event {sid[:8]} not written: {type(e).__name__}: {e}")
         if fresh is None:
             ok, msg = _wake_one(c, sid, s, wait_rows, ready_timeout, poll)
         else:
@@ -4638,27 +4645,40 @@ def fresh_text(c, sid, wait_rows, parked_s, moved):
     return extra, used
 
 
-def fresh_wake(c, sid, s, wait_rows, ready_timeout=60, poll=2):
+def fresh_wake(c, sid, s, wait_rows, ready_timeout=60, poll=2, why=None):
     """Returns None when the old resume must run (feature off, not parked long enough, no note, the old session
     runs, or an error before anything was written), else (ok, msg, keep the lease). An unfinished earlier start
-    (fresh-pending) is checked first, also with the feature off: its new id may run."""
+    (fresh-pending) is checked first, also with the feature off: its new id may run.
+    `why` (a dict) gets the decision: reason code and parked_s, for the wake_mode event."""
+    why = why if why is not None else {}
     pend = fresh_pending(c, sid)  # an error here propagates: nothing started, the lease goes back
     if pend:
+        why["reason"] = "fresh_retry"
         return fresh_retry(c, sid, s, pend, wait_rows, ready_timeout, poll)
     try:
-        if FRESH_AFTER_S <= 0 or not s or not s["parked_at"]:
+        if FRESH_AFTER_S <= 0:
+            why["reason"] = "off"
+            return None
+        if not s or not s["parked_at"]:
+            why["reason"] = "no_parked_at"
             return None
         parked_s = parked_seconds(s)
+        why["parked_s"] = parked_s
         if parked_s <= FRESH_AFTER_S:
+            why["reason"] = "short_park"
             return None
         if fresh_park(c, sid)[2] and not transcript_file(sid):
+            why["reason"] = "auto_note_no_transcript"
             return None  # an automatic note with no transcript here (it is on the other machine): resume
         remote = bool(s["host"] and s["host"] != "local")
         if (remote or bus_role() != "server") and old_session_live(sid, s):
+            why["reason"] = "old_live"
             return None  # it runs: the old path types into it
     except Exception as e:
+        why["reason"] = "error"
         log_line(f"fresh wake {sid[:8]} not used, old resume: {type(e).__name__}: {e}")
         return None
+    why["reason"] = "fresh"
     moved = False
     if bus_role() == "server" and not remote:  # a staged laptop session (wake_one checked staged_ok): as _wake_one
         ok, why = move_staged(c, sid, s)  # the repos at the same path here; the old row becomes a server row

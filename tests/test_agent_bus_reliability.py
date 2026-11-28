@@ -369,5 +369,28 @@ class LogChangeTest(Base):
             bus.log_line = saved
         self.assertEqual(len(lines), 4)
 
+class WakeModeTest(Base):
+    def test_reason_codes_and_event(self):
+        self.session(A, parked_at='2026-11-27T00:00:00Z')
+        s = self.c.execute('SELECT * FROM sessions WHERE session_id=?', (A,)).fetchone()
+        old = bus.FRESH_AFTER_S
+        try:
+            bus.FRESH_AFTER_S = 0
+            w = {}
+            self.assertIsNone(bus.fresh_wake(self.c, A, s, [], why=w))
+            self.assertEqual(w['reason'], 'off')
+            bus.FRESH_AFTER_S = 10 ** 9
+            w = {}
+            self.assertIsNone(bus.fresh_wake(self.c, A, s, [], why=w))
+            self.assertEqual((w['reason'], w['parked_s'] > 0), ('short_park', True))
+            self.session(B)
+            sb = self.c.execute('SELECT * FROM sessions WHERE session_id=?', (B,)).fetchone()
+            w = {}
+            bus.fresh_wake(self.c, B, sb, [], why=w)
+            self.assertEqual(w['reason'], 'no_parked_at')
+        finally:
+            bus.FRESH_AFTER_S = old
+
+
 if __name__ == '__main__':
     unittest.main()
