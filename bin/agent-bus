@@ -830,12 +830,14 @@ def client_hook(argv):
     except ValueError:
         return
     label = None if flag(argv, "--host") else machine_label()
-    if label:  # an agent machine: its own host value; no Herdr pane or git read, no stage copy (not the laptop)
+    if label:  # an agent machine: its own host value and its git fields; no Herdr pane, no stage copy (not the laptop)
         argv = list(argv) + ["--host", label]
-    pre = laptop_fields(p) if not flag(argv, "--host") else None  # --host: a replayed server line
+        pre = machine_fields(p)
+    else:
+        pre = laptop_fields(p) if not flag(argv, "--host") else None  # --host: a replayed server line
     outbox_append({"kind": "hook", "raw": raw, "pre": pre, "args": argv})
     kick_flush()
-    if pre is not None and isinstance(p, dict) and p.get("hook_event_name") == "SessionEnd":
+    if not label and pre is not None and isinstance(p, dict) and p.get("hook_event_name") == "SessionEnd":
         spawn_stage(p.get("session_id"), wait_close=30)
 
 
@@ -1119,10 +1121,20 @@ def laptop_fields(p):
     return out
 
 
+def machine_fields(p):
+    """An agent machine's SessionStart: the git branch and repo, read there (the bus cannot read its disk). Else None."""
+    if not (isinstance(p, dict) and p.get("hook_event_name") == "SessionStart"):
+        return None
+    cwd = p.get("cwd") or os.getcwd()
+    top = git(cwd, "rev-parse", "--show-toplevel")
+    return {"branch": git(cwd, "branch", "--show-current"), "repo": os.path.basename(top) if top else ""}
+
+
 def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
     """Handle one Claude hook payload. host set and not this machine = replayed from server: cwd and
     transcript_path are server paths, so nothing is read from this disk. pre: laptop_fields() of a laptop
-    session, read on the laptop (the hook itself runs on server). at: when the hook fired (a queued line)."""
+    session, read on the laptop (the hook itself runs on server), or machine_fields() of an agent machine's
+    SessionStart (with its host). at: when the hook fired (a queued line)."""
     p = json.loads(raw)
     if not isinstance(p, dict):
         return
@@ -1162,13 +1174,20 @@ def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
                 return
             if host:
                 cwd = p.get("cwd") or ""
+                g = pre if (pre is not None and not bus_machine(host)) else {}  # an agent machine read its own git
+                branch = g.get("branch") or ""
+                repo = g.get("repo") or os.path.basename(cwd.rstrip("/"))
                 c.execute("""INSERT INTO sessions(session_id, pane, cwd, branch, repo, title, started_at, last_seen, ended_at, host, tmux)
                              VALUES(?,?,?,?,?,?,?,?,NULL,?,?)
                              ON CONFLICT(session_id) DO UPDATE SET cwd=excluded.cwd, last_seen=excluded.last_seen,
                              ended_at=NULL, host=excluded.host,
+                             branch=CASE WHEN excluded.branch!='' THEN excluded.branch ELSE branch END,
+                             repo=CASE WHEN excluded.branch!='' THEN excluded.repo ELSE repo END,
                              pane=CASE WHEN excluded.pane!='' THEN excluded.pane ELSE pane END,
                              tmux=CASE WHEN excluded.tmux!='' THEN excluded.tmux ELSE tmux END""",
-                          (sid, pane or "", cwd, "", os.path.basename(cwd.rstrip("/")), "", t, t, host, tmux or ""))
+                          (sid, pane or "", cwd, branch, repo, "", t, t, host, tmux or ""))
+                if branch and branch not in ("main", "staging", "master"):
+                    claim(c, "branch", f"{repo}:{branch}", sid, "primary")
                 return
             if pre is None:
                 pre = laptop_fields(p)

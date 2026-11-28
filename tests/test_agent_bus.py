@@ -1119,16 +1119,25 @@ class RemoteBusTest(unittest.TestCase):
     def test_agent_machine_hook_registers_under_its_name(self):
         # a VM's hooks sent no --host, so server stored its sessions as laptop sessions.
         self.env['AGENT_BUS_HOST'] = 'agent-box'
-        cwd = '/home/me.guest/gateway-app'
+        cwd = os.path.join(self.tmp.name, 'gateway-app')
+        os.makedirs(cwd)
+        for a in (['init', '-q', '-b', 'main'], ['checkout', '-q', '-b', 'fix/gate']):
+            subprocess.run(['git', '-C', cwd, *a], check=True, capture_output=True)
         hook = json.dumps({'session_id': SESS, 'hook_event_name': 'SessionStart', 'cwd': cwd})
         self.run_cli('hook', stdin=hook, cmd='false')  # queued: server away
         rec = json.loads(self.outbox()[0])
-        self.assertIsNone(rec['pre'])  # no Herdr pane or git read from the VM
+        self.assertEqual(rec['pre'], {'branch': 'fix/gate', 'repo': 'gateway-app'})  # git read there, no Herdr pane
         self.assertEqual(bus.flag(rec['args'], '--host'), 'agent-box')
         r = self.run_cli('flush')
         self.assertEqual(r.returncode, 0, r.stderr)
-        row = self.server_rows("SELECT pane, host, cwd, repo FROM sessions WHERE session_id=?", SESS)[0]
-        self.assertEqual(row, ('', 'agent-box', cwd, 'gateway-app'))
+        row = self.server_rows("SELECT pane, host, cwd, branch, repo FROM sessions WHERE session_id=?", SESS)[0]
+        self.assertEqual(row, ('', 'agent-box', cwd, 'fix/gate', 'gateway-app'))
+        self.assertEqual(self.server_rows("SELECT kind, key FROM claims WHERE session_id=? AND released_at IS NULL", SESS),
+                         [('branch', 'gateway-app:fix/gate')])
+        stop = json.dumps({'session_id': SESS, 'hook_event_name': 'Stop'})
+        self.assertEqual(self.run_cli('hook', stdin=stop).returncode, 0)
+        self.assertEqual(self.server_rows("SELECT host, branch FROM sessions WHERE session_id=?", SESS),
+                         [('agent-box', 'fix/gate')])
 
     def test_killed_flush_repeats_no_applied_line(self):
         # A flush killed after 2 of 3 lines left .sending and .sending.done=2: only the third line is applied.
