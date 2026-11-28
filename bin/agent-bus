@@ -4694,7 +4694,7 @@ def dead_ps():
 def dead_server_names():
     """Names of the tmux sessions on the server (this machine), or None when tmux or ps does not answer."""
     rc, out = ssh(f"{SERVER_TMUX} list-sessions -F '#S' 2>/dev/null")
-    return set((out or "").split()) if rc == 0 else None
+    return set((out or "").split()) or None if rc == 0 else None
 
 
 def dead_server_ps():
@@ -4714,7 +4714,16 @@ def dead_laptop_agents():
     agents = herdr_json("agent", "list").get("agents")
     if not isinstance(agents, list):
         return None
-    return {(a.get("agent_session") or {}).get("value") for a in agents} - {None, ""}
+    return {(a.get("agent_session") or {}).get("value") for a in agents} - {None, ""} or None  # none: no detection
+
+
+def dead_old(ts, seconds):
+    """Like older_than, but a missing or bad time is «not old»: the row stays."""
+    try:
+        datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        return False
+    return older_than(ts, seconds)
 
 
 def dead_candidates(c):
@@ -4727,21 +4736,23 @@ def dead_candidates(c):
         sid, host = r["session_id"], r["host"] or "local"
         succ = c.execute("SELECT session_id, started_at FROM sessions WHERE handoff_from=? ORDER BY started_at LIMIT 1",
                          (sid,)).fetchone()
-        if succ and succ["started_at"] and older_than(succ["started_at"], DEAD_SUCCESSOR_S):
+        if (succ and dead_old(succ["started_at"], DEAD_SUCCESSOR_S)
+                and dead_old(r["last_seen"], DEAD_QUIET_S)):
             out.append((sid, host, f"handoff successor {succ['session_id'][:8]} runs"))
             seen.add(sid)
     if role == "server":
         mine = [r for r in rows if (r["host"] or "local") == SERVER_LABEL and r["tmux"] and r["session_id"] not in seen
-                and r["last_seen"] and older_than(r["last_seen"], DEAD_QUIET_S)]
+                and dead_old(r["last_seen"], DEAD_QUIET_S)]
         if mine:
             names, text = dead_server_names(), dead_server_ps()
             if names is not None and text is not None:
                 for r in mine:
-                    if r["tmux"] not in names and r["session_id"] not in text:
+                    if (r["tmux"] not in names and r["session_id"] not in text
+                            and not any(r["session_id"][:8] in n for n in names)):
                         out.append((r["session_id"], SERVER_LABEL, f"tmux {r['tmux']} is gone, no process"))
     elif role == "client" or role == "local":
         mine = [r for r in rows if (r["host"] or "local") == "local" and r["pane"] and r["session_id"] not in seen
-                and r["last_seen"] and older_than(r["last_seen"], DEAD_QUIET_S)]
+                and dead_old(r["last_seen"], DEAD_QUIET_S)]
         if mine:
             panes = dead_laptop_panes()
             agents = dead_laptop_agents() if panes is not None else None

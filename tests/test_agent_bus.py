@@ -6522,13 +6522,34 @@ class DeadSweepTest(BusBase):
     def test_a_successor_older_than_10_min_closes_any_role(self):
         for role in ('local', 'server', 'client'):
             self.set_role(role)
-            self.row(A, host='server', tmux='x', seen=bus.now())
+            self.row(A, host='server', tmux='x')
             self.succ(self.OLD)
             self.assertEqual([x[0] for x in bus.dead_sweep(self.c)], [A], role)
             self.assertTrue(self.ended())
             self.assertEqual(len(self.c.execute("SELECT 1 FROM events WHERE type='dead-closed' AND session_id=?", (A,)).fetchall()), 1)
             with self.c:
                 self.c.execute("DELETE FROM events"); self.c.execute("UPDATE sessions SET ended_at=NULL")
+
+    def test_a_fresh_last_seen_keeps_a_row_with_an_old_successor(self):
+        self.row(A, seen=bus.now())
+        self.succ(self.OLD)
+        self.assertEqual(bus.dead_sweep(self.c), [])
+        self.assertIsNone(self.ended())
+
+    def test_a_bad_time_keeps_the_row(self):
+        self.row(A)
+        self.succ('garbage')
+        self.assertEqual(bus.dead_sweep(self.c), [])
+        self.succ(self.OLD)
+        with self.c:
+            self.c.execute("UPDATE sessions SET last_seen='garbage' WHERE session_id=?", (A,))
+        self.assertEqual(bus.dead_sweep(self.c), [])
+
+    def test_b_tmux_name_with_the_id8_keeps_it(self):
+        self.set_role('server')
+        self.row(A, host='server', tmux='task-gone')
+        self.tmux = {'task-w' + A[:8]}
+        self.assertEqual(bus.dead_sweep(self.c), [])
 
     def test_a_young_successor_keeps_it(self):
         self.row(A, seen=bus.now())
@@ -6612,8 +6633,54 @@ class DeadSweepTest(BusBase):
     def test_cli_dead_sweep_dry_run_prints_json(self):
         with self.c:
             self.c.execute("UPDATE sessions SET handoff_from=?, started_at=? WHERE session_id=?", (A, self.OLD, B))
+            self.c.execute("UPDATE sessions SET last_seen=? WHERE session_id=?", (self.OLD, A))
         out = [json.loads(l) for l in self.cli('dead-sweep', '--dry-run').splitlines()]
         self.assertEqual([o['session_id'] for o in out], [A])
         self.assertIsNone(self.ended())
         self.cli('dead-sweep')
         self.assertTrue(self.ended())
+
+
+class DeadHelperFailureTest(BusBase):
+    """The real helpers: a failed or empty answer is None, so the sweep closes nothing."""
+    def patch(self, **kw):
+        for k, v in kw.items():
+            m = mock.patch.object(bus, k, v)
+            m.start()
+            self.addCleanup(m.stop)
+
+    def test_server_helpers(self):
+        for res in ((1, ''), (1, 'task-wa\n'), (0, '')):
+            self.patch(ssh=lambda cmd, timeout=40, r=res: r)
+            self.assertIsNone(bus.dead_server_names(), res)
+            self.assertIsNone(bus.dead_server_ps(), res)
+        self.patch(ssh=lambda cmd, timeout=40: (0, 'task-wa\n'))
+        self.assertEqual(bus.dead_server_names(), {'task-wa'})
+
+    def test_laptop_helpers(self):
+        for res in ({}, {'panes': []}, {'panes': 'x'}):
+            self.patch(herdr_json=lambda *a, r=res: r)
+            self.assertIsNone(bus.dead_laptop_panes(), res)
+        for res in ({}, {'agents': []}, {'agents': [{'agent_session': {}}]}):
+            self.patch(herdr_json=lambda *a, r=res: r)
+            self.assertIsNone(bus.dead_laptop_agents(), res)
+        self.patch(herdr_json=lambda *a: {'agents': [{'agent_session': {'value': A}}], 'panes': [{'pane_id': 'p'}]})
+        self.assertEqual(bus.dead_laptop_agents(), {A})
+        self.assertEqual(bus.dead_laptop_panes(), {'p'})
+
+    def test_ps_failure(self):
+        self.patch(**{'subprocess': mock.Mock(run=mock.Mock(side_effect=OSError('x')), PIPE=-1)})
+        self.assertIsNone(bus.dead_ps())
+
+    def test_sweep_closes_nothing_on_real_helper_failure(self):
+        old = '2026-01-01T00:00:00Z'
+        with self.c:
+            self.c.execute("UPDATE sessions SET host='local', pane='w1:p1', last_seen=? WHERE session_id=?", (old, A))
+            self.c.execute("UPDATE sessions SET host='server', tmux='task-wb', last_seen=? WHERE session_id=?", (old, B))
+        for role, helpers in (('client', dict(herdr_json=lambda *a: {'panes': [{'pane_id': 'w9:p9'}]})),
+                              ('client', dict(herdr_json=lambda *a: {'panes': [{'pane_id': 'w9:p9'}], 'agents': []})),
+                              ('server', dict(ssh=lambda cmd, timeout=40: (1, '')))):
+            os.environ['AGENT_BUS_ROLE'] = role
+            self.addCleanup(os.environ.pop, 'AGENT_BUS_ROLE', None)
+            self.patch(dead_ps=lambda: 'zsh', **helpers)
+            self.assertEqual(bus.dead_sweep(self.c), [], role)
