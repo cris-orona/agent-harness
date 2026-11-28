@@ -5177,6 +5177,75 @@ class FreshWakeTest(BusBase):
         self.assertEqual(bus.wake(self.c, 2), [])  # no second session for one wake
         self.assertEqual(self.runs(), [])
 
+    # The follow-up command of a time wait that ends: the last part of the typed text, whole or not at all.
+    def sent_text(self, minutes, cap=None, pin=False):
+        """Park (person, polar and time:+9h), meet the person wait, wake; returns (typed text, time key)."""
+        if cap is not None:
+            self.addCleanup(setattr, bus, 'WAKE_PROMPT_CAP', bus.WAKE_PROMPT_CAP)
+            bus.WAKE_PROMPT_CAP = cap
+        self.parked(minutes)
+        if pin:  # one fixed key: two builds are compared, and the text names the key
+            with self.c:
+                self.c.execute("UPDATE waits SET key='2030-01-01T00:00:00Z' WHERE kind='time'")
+        key = self.c.execute("SELECT key FROM waits WHERE kind='time'").fetchone()[0]
+        bus.wake(self.c, 2)
+        return shlex.split(self.runs()[0])[-1], key
+
+    def reset_bus(self):
+        self.c.close()
+        os.remove(os.environ['AGENT_BUS_DB'])
+        self.c = bus.connect()
+        for s in (A, B):
+            with self.c:
+                bus.touch(self.c, s)
+
+    def commands(self, text):
+        """Every printed follow-up command, split as a shell would (fails on a cut quote)."""
+        return [shlex.split('agent-bus followup add' + part.split(' | ')[0])
+                for part in text.split('agent-bus followup add')[1:]]
+
+    def check_tail_fits(self, minutes, real_cap):
+        extra = real_cap - bus.WAKE_PROMPT_CAP  # the fresh path's cap is WAKE_PROMPT_CAP + 500
+        full, _ = self.sent_text(minutes, pin=True)
+        body = full.index(' Use these follow-up commands')
+        self.reset_bus()
+        sent, _ = self.sent_text(minutes, cap=body + 200 - extra, pin=True)  # room: 200 chars
+        self.assertEqual(sent, full[:body] + sent[body:])  # the body is the same, not cut
+        self.assertNotIn("--text 'tariff reply'", sent)  # the ready command (about 230 chars) does not fit
+        self.assertIn('A time wait of that park ends now too', sent)  # the short sentence stands in for it
+        self.assertIn('approved', sent)  # the met wait
+        self.assertIn('agent-bus note', sent)  # the note pointer
+        self.assertNotIn('Run agent-bus note for the full handoff', sent)
+        self.reset_bus()
+        sent, _ = self.sent_text(minutes, cap=body + 60 - extra, pin=True)  # room: 60 chars
+        self.assertEqual(sent, full[:body])  # no tail at all, and no cut command
+        self.assertEqual(self.commands(sent), [])
+
+    def test_resume_text_ends_with_the_follow_up_command(self):
+        sent, key = self.sent_text(10)
+        self.assertTrue(sent.endswith(shlex.quote('tariff reply')), sent)
+        (cmd,) = self.commands(sent)
+        self.assertEqual(cmd[cmd.index('--session') + 1], A)
+
+    def test_resume_text_over_the_cap_drops_the_whole_command(self):
+        self.check_tail_fits(10, bus.WAKE_PROMPT_CAP)
+
+    def test_fresh_text_ends_with_the_follow_up_command_and_it_runs(self):
+        sent, key = self.sent_text(120)
+        self.assertIn('You were parked for 2 h', sent)
+        self.assertTrue(sent.endswith(shlex.quote('tariff reply')), sent)  # nothing follows the last command
+        (cmd,) = self.commands(sent)
+        self.assertEqual(cmd[cmd.index('--session') + 1], A)  # the old id: the follow-up goes down its chain
+        out = json.loads(self.cli(*cmd[1:]))
+        self.assertNotIn('error', out)
+        f = self.c.execute('SELECT * FROM followups').fetchone()
+        self.assertEqual((f['session_id'], f['kind'], f['key'], f['text']), (A, 'time', key, 'tariff reply'))
+        new = self.c.execute('SELECT session_id FROM sessions WHERE handoff_from=?', (A,)).fetchone()[0]
+        self.assertEqual(bus.successor(self.c, A), new)  # a due follow-up is delivered to the new session
+
+    def test_fresh_text_over_the_cap_drops_the_whole_command(self):
+        self.check_tail_fits(120, bus.WAKE_PROMPT_CAP + 500)
+
     def test_ten_minutes_resumes(self):
         self.parked(10)
         bus.wake(self.c, 2)
@@ -7507,6 +7576,7 @@ class TimeWaitFollowupTest(BusBase):
     def setUp(self):
         super().setUp()
         self.with_transcripts()
+        self.real_long_wait_card = bus.long_wait_card
         p = mock.patch.object(bus, 'long_wait_card', lambda *a, **k: None)  # no Polar card from a test
         p.start()
         self.addCleanup(p.stop)
@@ -7518,11 +7588,15 @@ class TimeWaitFollowupTest(BusBase):
         self.assertEqual(code, 0, msg)
         return msg
 
+    def final(self, rows, fresh=False):
+        """The text as a wake types it: the body, then the follow-up commands in the room left."""
+        return bus.with_date_tail(self.c, A, bus.wake_text(self.c, rows, fresh)[0], bus.WAKE_PROMPT_CAP)
+
     def wake_for(self, kind):
         with self.c:
             self.c.execute('UPDATE waits SET met_at=? WHERE session_id=? AND kind=?', (bus.now(), A, kind))
         rows = self.c.execute('SELECT * FROM waits WHERE session_id=? AND kind=?', (A, kind)).fetchall()
-        return bus.wake_text(self.c, rows)[0]
+        return self.final(rows)
 
     def run_cmd(self, text):
         """Run the first printed follow-up command on the temp bus; returns the stored follow-up row."""
@@ -7561,10 +7635,10 @@ class TimeWaitFollowupTest(BusBase):
         with self.c:
             self.c.execute("UPDATE waits SET met_at=? WHERE id=(SELECT min(id) FROM waits)", (bus.now(),))
         rows = self.c.execute("SELECT * FROM waits WHERE met_at IS NOT NULL").fetchall()
-        self.assertIn('followup add', bus.wake_text(self.c, rows)[0])  # the time waits that end still get one
+        self.assertIn('followup add', self.final(rows))  # the time waits that end still get one
         with self.c:
             self.c.execute("UPDATE waits SET cancelled_at=? WHERE met_at IS NULL", (bus.now(),))
-        self.assertNotIn('followup add', bus.wake_text(self.c, rows)[0])
+        self.assertNotIn('followup add', self.final(rows))
 
     def test_a_wake_with_no_unmet_time_wait_has_no_line(self):
         self.park(['prod:repo#12', 'person:Ana'])
@@ -7598,8 +7672,52 @@ class TimeWaitFollowupTest(BusBase):
         with self.c:
             self.c.execute("UPDATE waits SET met_at=? WHERE kind='prod'", (bus.now(),))
         rows = self.c.execute("SELECT * FROM waits WHERE kind='prod'").fetchall()
-        text = bus.wake_text(self.c, rows, fresh=True)[0]
+        text = self.final(rows, fresh=True)
         self.assertIn(f'--session {A}', text)
+
+    def test_four_time_waits_show_three_commands(self):
+        self.park(['prod:repo#12', 'time:+10d', 'time:+11d', 'time:+12d', 'time:+13d'])
+        text = self.wake_for('prod')
+        self.assertIn('(1 more not shown', text)
+        self.assertEqual(text.count('agent-bus followup add --session'), 3)
+
+    def fake_polar(self, card='abcdef012345'):
+        d = os.path.join(self.tmp.name, 'polar-bin')
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, 'polar'), 'w') as fh:
+            fh.write(f'#!/bin/sh\ncat >/dev/null\necho \'{{"id": "{card}"}}\'\n')
+        os.chmod(os.path.join(d, 'polar'), 0o755)
+        p = mock.patch.dict(os.environ, PATH=d + os.pathsep + os.environ['PATH'])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_park_hint_for_a_time_only_park_with_a_real_long_wait_card(self):
+        self.fake_polar()
+        with mock.patch.object(bus, 'long_wait_card', self.real_long_wait_card):
+            msg = self.park(['time:+20d'])
+        self.assertIn('task longwait:abcdef012345', msg.replace(bus.LONGWAIT, 'longwait:'))
+        self.assertIn(f'time:{self.time_key()} ends too', msg)  # the card's answer wakes the session too
+        self.assertIn('agent-bus followup add --session', msg)
+
+    def test_park_hint_past_the_limit_has_no_command(self):
+        msg = self.park(['person:Ana', 'time:+70d'])
+        self.assertIn('more than 60 days ahead', msg)
+        self.assertNotIn('followup add --session', msg)
+
+    def test_park_hint_with_a_full_chain_has_no_command(self):
+        for n in range(bus.FOLLOWUP_MAX_OPEN):
+            bus.followup_add(self.c, A, f'+{n + 1}d', f'check {n}')
+        msg = self.park(['person:Ana', 'time:+20d'])
+        self.assertIn('already has 3 open follow-ups', msg)
+        self.assertNotIn('followup add --session', msg)
+
+    def test_a_hint_error_does_not_stop_the_park(self):
+        self.repo()
+        calls = self.fake_herdr()
+        with mock.patch.object(bus, 'long_time_hint', mock.Mock(side_effect=RuntimeError('x'))):
+            code, msg = bus.park(self.c, A, ['person:Ana', 'time:+20d'], 'x', 'n')
+        self.assertEqual(code, 0, msg)
+        self.assertIn(('close', 'w4:t1'), calls)
 
     def test_park_hint_for_another_kind_and_a_far_time(self):
         msg = self.park(['person:Ana', 'time:+8d'])

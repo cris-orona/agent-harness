@@ -1857,16 +1857,25 @@ AUTO_PARK_DELAY = 2  # s. park --auto: no turn has to end first, and a short del
 TIME_WAIT_HINT_DAYS = 7  # park: a time wait this far ahead beside a wait of another kind gets a hint
 
 
-def long_time_hint(sid, waits, about):
-    """One hint line when a time wait more than TIME_WAIT_HINT_DAYS ahead sits beside a wait of another kind, else None."""
+def long_time_hint(c, sid, waits, about):
+    """One hint line when a time wait more than TIME_WAIT_HINT_DAYS ahead sits beside a wait of another kind, else
+    None. `waits` is the final list of the park: a time-only park of more than a day has the task wait of its
+    long-wait card here too, and that card's answer also wakes the session, so it gets the hint on purpose."""
     if all(k == "time" for k, _ in waits):
         return None
     t = utc_dt(now())
     far = sorted(v for k, v in waits if k == "time" and utc_dt(v) - t > timedelta(days=TIME_WAIT_HINT_DAYS))
     if not far:
         return None
-    return (f"Note: when another wait wakes this session, time:{far[0]} ends too. If that date is its own task, "
-            "keep it as a follow-up: " + followup_cmd(sid, followup_spec(far[0]), about))
+    head = f"Note: when another wait wakes this session, time:{far[0]} ends too."
+    if utc_dt(far[0]) - t > timedelta(days=FOLLOWUP_MAX_DAYS):
+        return (head + f" It is more than {FOLLOWUP_MAX_DAYS} days ahead, the follow-up limit: if that date is its "
+                "own task, add a follow-up with agent-bus followup add when it is in range.")
+    if len(followup_open(c, sid)) >= FOLLOWUP_MAX_OPEN:
+        return (head + f" Your chain already has {FOLLOWUP_MAX_OPEN} open follow-ups: if that date is its own task, "
+                "cancel one first (agent-bus followup list), then use agent-bus followup add.")
+    return (head + " If that date is its own task, keep it as a follow-up: "
+            + followup_cmd(sid, followup_spec(far[0]), about))
 
 
 def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=False, pane=None):
@@ -1946,7 +1955,11 @@ def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=Fals
     lines = [f"Parked. This session waits for: {about}"] + [f"  - {k} {v}" for k, v in waits]
     if added:
         lines.append("Added polar waits for open cards: " + ", ".join(added))
-    hint = long_time_hint(sid, waits, about)
+    try:  # the park is stored: a hint error must not stop the tab close below
+        hint = long_time_hint(c, sid, waits, about)
+    except Exception as e:
+        hint = None
+        log_line(f"park {sid[:8]}: no time-wait hint: {type(e).__name__}: {e}")
     if hint:
         lines.append(hint)
     if warn:
@@ -2029,11 +2042,12 @@ def handoff(c, sid, about, note, new_sid=None, allow_dirty=False, spawn=True):
 
 
 def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap=1500, model_extra=None,
-                  close_old=True):
+                  close_old=True, date_tail=False):
     """Start the successor session (local: new Herdr tab; server: new tmux session). Close the old tab last.
     `extra`: more text for the prompt (a fresh wake gives the reason); `cap`: its length limit.
     `close_old=False` (a fresh wake): the old session parked hours ago and its tab is closed; the pane id in its
-    row is stale and Herdr may have given it to another session, so no tab is closed."""
+    row is stale and Herdr may have given it to another session, so no tab is closed.
+    `date_tail` (a fresh wake): the follow-up commands of the old session's time waits go last, in the room left."""
     time.sleep(delay)
     s = c.execute("SELECT * FROM sessions WHERE session_id=?", (old,)).fetchone()
     if not s:
@@ -2041,7 +2055,10 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
     if model_extra is None:  # the about line of the handoff (its park event) can mark a hard task
         model_extra = last_park(c, old).get("about") or ""
     base = handoff_prompt(s["title"], old) + ((" " + extra) if extra else "")
-    text = wake_prompt(base, cap)
+
+    def prompt(t):
+        return with_date_tail(c, old, t, cap) if date_tail else wake_prompt(t, cap)
+    text = prompt(base)
     base_m = handoff_prompt(s["title"], old) + " " + (model_extra or "")  # not the wake reason: it may quote a message
     # The predecessor's recorded model (a [difícil] task) wins over the about line; the new session records it too.
     model, rec = successor_model(c, old, base_m)
@@ -2052,13 +2069,13 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
         return handoff_spawn_remote(c, old, new, s, text, ready_timeout, poll, model=model)
     ns = c.execute("SELECT * FROM sessions WHERE session_id=?", (new,)).fetchone()
     if ns is not None and (ns["host"] or "local") != "local":  # an earlier try of this start moved it already
-        return handoff_spawn_remote(c, old, new, ns, wake_prompt(MOVE_NOTE + base, cap), ready_timeout, poll,
+        return handoff_spawn_remote(c, old, new, ns, prompt(MOVE_NOTE + base), ready_timeout, poll,
                                     model=model)
     moved, why = move_to_server(c, new, ns, transcript=False, history_sid=old)
     if moved:
         old_tab = session_tab(c, old) if close_old else None
         ok, msg = handoff_spawn_remote(c, old, new, c.execute("SELECT * FROM sessions WHERE session_id=?", (new,)).fetchone(),
-                                       wake_prompt(MOVE_NOTE + base, cap), ready_timeout, poll,
+                                       prompt(MOVE_NOTE + base), ready_timeout, poll,
                                        model=model)
         if ok and old_tab:
             schedule_tab_close(old_tab)
@@ -3133,7 +3150,8 @@ def wait_summary(w):
 
 def wake_text(c, wait_rows, fresh=False):
     """The resume prompt with the summary of every met wait in `wait_rows` (one wait: the classic text).
-    `fresh`: only the reason (a new session from the note gets it after the handoff prompt)."""
+    `fresh`: only the reason (a new session from the note gets it after the handoff prompt).
+    The follow-up commands for time waits are not in it: the caller adds them last with with_date_tail."""
     w = wait_rows[0]
     summ = wait_summary(w)
     if len(wait_rows) == 1:
@@ -3143,14 +3161,13 @@ def wake_text(c, wait_rows, fresh=False):
                 " | ".join(f"«{x['about']}» {x['kind']} {x['key']}: {wait_summary(x)}" for x in wait_rows))
     wsid = w["session_id"] if "session_id" in w.keys() else None
     if fresh:
-        return f"Woken by agent-bus: {head}." + keep_date_tail(c, wsid), summ
+        return f"Woken by agent-bus: {head}.", summ
     ended = c.execute("SELECT kind, key FROM waits WHERE session_id=? AND met_at IS NULL AND cancelled_at IS NULL "
                       "ORDER BY id", (wsid,)).fetchall() if wsid else []
     tail = ""
     if ended:
         tail = (" Your other waits of that park end now: " + ", ".join(f"{x['kind']}:{x['key']}" for x in ended[:8]) +
                 (" …" if len(ended) > 8 else "") + "; declare again in your next park any you still need.")
-    tail += keep_date_tail(c, wsid)
     if wsid and last_park(c, wsid).get("auto"):
         note = "The coordinator parked you while you waited for this answer: there is no handoff note. Continue the task."
     else:
@@ -3175,20 +3192,14 @@ def followup_cmd(sid, when, about):
             f"--text {shlex_quote(text)}")
 
 
-def keep_date_tail(c, wsid):
-    """The wake text part for the unmet time waits of `wsid` that end at this wake: one ready command each that
-    keeps the date as a follow-up. Empty when there is no such wait."""
+def keep_date_items(c, wsid):
+    """The unmet time waits of `wsid` that end at its next wake: (chain full, [one item with its command each])."""
     if not wsid:
-        return ""
+        return False, []
     rows = c.execute("SELECT key, about FROM waits WHERE session_id=? AND kind='time' AND met_at IS NULL "
                      "AND cancelled_at IS NULL ORDER BY key", (wsid,)).fetchall()
-    if not rows:
-        return ""
-    if len(followup_open(c, wsid)) >= FOLLOWUP_MAX_OPEN:
-        return (f" Your chain already has {FOLLOWUP_MAX_OPEN} open follow-ups, so a time wait that ends now cannot "
-                "become one: cancel one first (agent-bus followup list) if a date is its own task.")
     t, out = utc_dt(now()), []
-    for r in rows[:KEEP_DATE_MAX]:
+    for r in rows:
         try:
             at = utc_dt(r["key"])
         except ValueError:  # not a stored time key: no command
@@ -3203,11 +3214,44 @@ def keep_date_tail(c, wsid):
             out.append(f"time:{r['key']} ({bus_label(r['key'])} bus time zone): "
                        + followup_cmd(wsid, followup_spec(r["key"]), r["about"]))
     if not out:
+        return False, []
+    return len(followup_open(c, wsid)) >= FOLLOWUP_MAX_OPEN, out
+
+
+def keep_date_tail(c, wsid, room=None):
+    """The last part of a wake text: one ready command for each unmet time wait of `wsid` that ends at this wake.
+    At most `room` chars (None: no limit). A command is in it whole or not at all; when commands do not fit, a
+    short fixed sentence stands in for them if it fits. The text ends with the last command, with no full stop:
+    a copied command must not get a «.» at the end of its text. Empty when there is no such wait."""
+    full, items = keep_date_items(c, wsid)
+    if not items:
         return ""
-    more = f" ({len(rows) - KEEP_DATE_MAX} more not shown)" if len(rows) > KEEP_DATE_MAX else ""
-    # No full stop after the last command: a copied command must not get a «.» at the end of its text.
-    return (" Use these follow-up commands only when the date is its own task, not a fallback for the other "
-            "waits: " + " | ".join(out) + more)
+    fits = (lambda x: True) if room is None else (lambda x: len(x) <= room)
+    if full:
+        x = (f" Your chain already has {FOLLOWUP_MAX_OPEN} open follow-ups, so a time wait that ends now cannot "
+             "become one: cancel one first (agent-bus followup list) if a date is its own task.")
+        return x if fits(x) else ""
+    for k in range(min(len(items), KEEP_DATE_MAX), 0, -1):
+        more = (f" ({len(items) - k} more not shown; keep one with agent-bus followup add if its date is its own task)"
+                if k < len(items) else "")
+        x = (" Use these follow-up commands only when the date is its own task, not a fallback for the other waits"
+             + more + ": " + " | ".join(items[:k]))
+        if fits(x):
+            return x
+    x = (f" A time wait of that park ends now too: if its date is its own task, run agent-bus followup add "
+         f"--session {shlex_quote(wsid)} --when <time> --text <what> for it.")
+    return x if fits(x) else ""
+
+
+def with_date_tail(c, wsid, text, cap=None):
+    """`text` as one line under `cap` (wake_prompt), then the follow-up commands of `wsid` in the room left.
+    The met waits and the note pointer come first: only the tail gives way. `cap` None: the text as it is."""
+    text = text if cap is None else wake_prompt(text, cap)
+    try:  # the tail is an extra: an error in it must not stop a wake
+        return text + keep_date_tail(c, wsid, None if cap is None else cap - len(text))
+    except Exception as e:
+        log_line(f"wake {str(wsid)[:8]}: no follow-up tail: {type(e).__name__}: {e}")
+        return text
 
 
 def fitted_wake_text(c, rows, cap, fresh=False):
@@ -3474,12 +3518,13 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
         time.sleep(poll)
     rows = met_waits(c, sid) or wait_rows  # read again: a wait met during the start goes into this text too
     text, summ = wake_text(c, rows)
-    rc = deliver_tmux(name, (note + text) if note else text)
+    text = with_date_tail(c, sid, (note + text) if note else text)  # no cap on this path, as before
+    rc = deliver_tmux(name, text)
     for _ in range(0 if existed else 2):  # a slow start: Claude shows no input box yet
         if rc not in (5, 6):
             break
         time.sleep(30 if poll else 0)
-        rc = deliver_tmux(name, (note + text) if note else text)
+        rc = deliver_tmux(name, text)
     if rc not in (0, 4, 7):
         key = answer_limit_screen(SERVER_LABEL, name)
         if key == "model":
@@ -4825,7 +4870,8 @@ def fresh_start(c, sid, s, new, extra, used, parked_s, ready_timeout, poll):
         ssh(f'"$HOME/.local/bin/agent-bus" trust {shlex_quote(n["cwd"])}')  # as wake_remote: a new folder asks
     try:
         ok, msg = handoff_spawn(c, sid, new, delay=0, ready_timeout=ready_timeout, poll=poll, extra=extra,
-                                cap=WAKE_PROMPT_CAP + 500, model_extra=park.get("about") or "", close_old=False)
+                                cap=WAKE_PROMPT_CAP + 500, model_extra=park.get("about") or "", close_old=False,
+                                date_tail=True)
     except Exception as e:  # a bus write after the start may fail: not known if it started
         log_line(f"fresh wake {sid[:8]} -> {new[:8]}: start error: {type(e).__name__}: {e}; next wake checks it")
         return False, f"{sid}: not known if the fresh session {new[:8]} started ({type(e).__name__}); next wake checks it", True
@@ -4941,7 +4987,7 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
     live = live_agent_panes().get(sid)
     if live:  # it runs already (a resume whose bus write was lost, or a tab never closed): no second claude
         text, summ, rows = fitted_wake_text(c, met_waits(c, sid) or wait_rows, WAKE_PROMPT_CAP)
-        rc = deliver_pane(live, wake_prompt(text, WAKE_PROMPT_CAP))
+        rc = deliver_pane(live, with_date_tail(c, sid, text, WAKE_PROMPT_CAP))
         if rc in (3, 5, 6):
             holds = ""
             if rc == 5:  # no input box: when a question of Claude Code holds it, the owner gets its one card
@@ -4983,7 +5029,7 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
     # Read again: a wait met since wake() listed them goes in too. Waits that do not fit stay met (not cut).
     text, summ, rows = fitted_wake_text(c, met_waits(c, sid) or wait_rows, WAKE_PROMPT_CAP)
     w = rows[0]
-    text = wake_prompt(folder_gone + text, WAKE_PROMPT_CAP)
+    text = with_date_tail(c, sid, folder_gone + text, WAKE_PROMPT_CAP)
     # The wake text is the initial prompt argument. Do not type it later: a trust question
     # would take the Enter key and exit Claude. Never answer that question here.
     got = start_in_pane(pane, f"{prefix}claude --resume {sid} {shlex_quote(text)}", f"--resume {sid}",
