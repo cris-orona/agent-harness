@@ -6770,6 +6770,138 @@ class DeadSweepTest(BusBase):
         self.assertTrue(self.ended())
 
 
+class ParkedEmptySweepTest(BusBase):
+    """2026-11-26 bus review: a failed resume and a cancelled wait stayed «parked» with no open
+    wait. Nothing could wake them; the sweep gives them the `unpark` write."""
+    OLD = '2026-01-01T00:00:00Z'
+
+    def row(self, sid=A, parked=OLD, ended=OLD):
+        with self.c:
+            self.c.execute("UPDATE sessions SET parked_at=?, ended_at=? WHERE session_id=?", (parked, ended, sid))
+
+    def wait(self, sid=A, created=OLD, met=None, woken=None, cancelled=None, key='b836309e6ed5'):
+        with self.c:
+            self.c.execute("INSERT INTO waits(session_id, kind, key, about, created_at, met_at, woken_at, cancelled_at) "
+                           "VALUES(?,?,?,?,?,?,?,?)", (sid, 'polar', key, 'x', created, met, woken, cancelled))
+
+    def parked(self, sid=A):
+        return self.c.execute("SELECT parked_at FROM sessions WHERE session_id=?", (sid,)).fetchone()[0]
+
+    def events(self, sid=A):
+        return self.c.execute("SELECT data FROM events WHERE type='unpark-empty' AND session_id=?", (sid,)).fetchall()
+
+    def test_a_closed_row_with_only_woken_or_cancelled_waits_is_unparked_once(self):
+        self.row(A)
+        self.wait(A, met=self.OLD, woken=self.OLD, cancelled=self.OLD)  # met, woken, the resume failed
+        self.wait(A, key="alex", cancelled=self.OLD)  # a cancelled person wait
+        self.assertEqual(bus.parked_empty_sweep(self.c), [A])
+        self.assertIsNone(self.parked())
+        self.assertEqual(json.loads(self.events()[0][0]), {'parked_at': self.OLD})
+        self.assertEqual(bus.parked_empty_sweep(self.c), [])
+        self.assertEqual(len(self.events()), 1)
+
+    def test_a_closed_parked_row_with_no_wait_at_all_is_unparked(self):
+        self.row(A)
+        self.assertEqual(bus.parked_empty_sweep(self.c), [A])
+        self.assertIsNone(self.parked())
+
+    def test_keep_cases(self):
+        now = bus.now()
+        cases = [
+            ('open wait', dict(), dict(wait=dict())),
+            ('met, not woken (wake runs)', dict(), dict(wait=dict(met=self.OLD))),
+            ('live: not ended', dict(ended=None), dict()),
+            ('parked just now', dict(parked=now), dict()),
+            ('ended just now', dict(ended=now), dict()),
+            ('a wait cancelled just now', dict(), dict(wait=dict(cancelled=now))),
+            ('a wait woken just now', dict(), dict(wait=dict(met=self.OLD, woken=now))),
+            ('bad park time', dict(parked='garbage'), dict()),
+        ]
+        for name, r, extra in cases:
+            with self.subTest(name):
+                with self.c:
+                    self.c.execute("DELETE FROM waits")
+                self.row(A, **r)
+                if 'wait' in extra:
+                    self.wait(A, **extra['wait'])
+                self.assertEqual(bus.parked_empty_sweep(self.c), [], name)
+                self.assertEqual(self.parked(), r.get('parked', self.OLD), name)
+                self.assertEqual(self.events(), [], name)
+
+    def test_an_unfinished_fresh_start_keeps_the_row(self):
+        self.row(A)
+        with self.c:
+            bus.event(self.c, A, 'fresh-pending', {'new': B, 'waits': [], 'parked_s': 9, 'moved': False})
+        self.assertIsNotNone(bus.fresh_pending(self.c, A))
+        self.assertEqual(bus.parked_empty_sweep(self.c), [])
+        self.assertEqual(self.parked(), self.OLD)
+
+    def test_a_wait_that_comes_in_after_the_read_keeps_the_row(self):
+        self.row(A)
+        real = bus.fresh_pending
+
+        def race(c, sid):  # runs between the read and the write
+            self.wait(sid, met=bus.now())
+            return real(c, sid)
+        with mock.patch.object(bus, 'fresh_pending', race):
+            self.assertEqual(bus.parked_empty_sweep(self.c), [])
+        self.assertEqual(self.parked(), self.OLD)
+        self.assertEqual(self.events(), [])
+
+    def test_dry_run_changes_nothing_and_a_run_has_a_cap(self):
+        ids = [f'{i:08x}-0000-0000-0000-000000000000' for i in range(bus.DEAD_MAX_PER_RUN + 2)]
+        for sid in ids:
+            with self.c:
+                bus.touch(self.c, sid)
+            self.row(sid)
+        self.assertEqual(sorted(bus.parked_empty_sweep(self.c, dry=True)), sorted(ids))
+        self.assertTrue(all(self.parked(sid) for sid in ids))
+        self.assertEqual(len(bus.parked_empty_sweep(self.c)), bus.DEAD_MAX_PER_RUN)
+        self.assertEqual(len(bus.parked_empty_sweep(self.c)), 2)
+
+    def test_a_later_message_still_resumes_the_unparked_row(self):
+        self.row(A)
+        self.wait(A, cancelled=self.OLD)
+        bus.parked_empty_sweep(self.c)
+        self.assertIsNone(self.parked())
+        n = bus.meet(self.c, 'task', 'deliver-9', 'hola', A, add=True, resume=True, delivery=9)
+        self.assertEqual(n, 1)
+        self.assertIsNotNone(self.parked())
+        w = self.c.execute("SELECT met_at, woken_at, cancelled_at FROM waits WHERE session_id=? AND key='deliver-9'",
+                           (A,)).fetchone()
+        self.assertTrue(w[0])
+        self.assertIsNone(w[1])
+        self.assertIsNone(w[2])
+
+    def test_pull_runs_it_on_the_owner_of_the_bus_only(self):
+        for role, want in (('local', True), ('server', True), ('client', False)):
+            with self.subTest(role):
+                self.row(A)
+                seen = []
+                with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': role}), \
+                        mock.patch.object(bus, 'dead_sweep', lambda c: seen.append('dead') or []), \
+                        mock.patch.object(bus, 'parked_empty_sweep', lambda c: seen.append('empty') or []):
+                    try:
+                        bus.pull(self.c)
+                    except Exception:
+                        pass  # a client or server pull reaches for other machines; only the sweeps count here
+                if role != 'local':
+                    self.assertIn('dead', seen, role)  # pull got as far as the sweeps
+                self.assertEqual('empty' in seen, want, role)
+        with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'local'}):
+            self.row(A)
+            bus.pull(self.c)  # the real sweep in a real pull
+        self.assertIsNone(self.parked())
+
+    def test_cli_dry_run_then_run(self):
+        self.row(A)
+        self.assertEqual(self.cli('unpark-sweep', '--dry-run').split(), [A])
+        self.assertEqual(self.parked(), self.OLD)
+        self.assertEqual(self.cli('unpark-sweep').split(), [A])
+        self.assertIsNone(self.parked())
+        self.assertEqual(json.loads(self.cli('session', A))['state'], 'closed')
+
+
 class DeadHelperFailureTest(BusBase):
     """The real helpers: a failed or empty answer is None, so the sweep closes nothing."""
     def patch(self, **kw):

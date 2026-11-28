@@ -15,6 +15,8 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       tmux, cwd, state live|parked|closed)
   agent-bus dead-sweep [--dry-run]   (close live rows whose handoff successor runs, tmux (server) or Herdr pane
       (laptop) is gone; prints one JSON line per row; --dry-run closes nothing; pull runs it too)
+  agent-bus unpark-sweep [--dry-run]   (unpark closed rows with no open wait, quiet 10 min; prints one id a line;
+      --dry-run unparks nothing; pull runs it on server)
   agent-bus sync-polar
   agent-bus initiatives [--json] [--all]   (the owner's top-level goals; --all: also the done ones)
   agent-bus initiative join <slug> | show <slug>
@@ -4927,6 +4929,43 @@ def dead_sweep(c, dry=False):
     return done
 
 
+PARKED_EMPTY_S = 600  # s: a closed parked row and its waits must be this quiet before the sweep unparks it
+
+
+def parked_empty_sweep(c, dry=False):
+    """Unpark the closed rows that no wait can wake: each wait is woken or cancelled, or there is none. A path that
+    ends the last wait without `unpark` left such rows «parked» for ever (2026-11-26: after a resume with
+    no transcript, and after a cancelled wait). Same write as `unpark` (parked_at NULL) plus an `unpark-empty`
+    event; a later message resumes the row as any closed session. The row (parked_at, ended_at) and its waits must
+    be quiet for PARKED_EMPTY_S, and no fresh start may be unfinished. At most DEAD_MAX_PER_RUN each run. Returns
+    the session ids; dry=True changes nothing."""
+    open_w = "SELECT 1 FROM waits w WHERE w.session_id=s.session_id AND w.cancelled_at IS NULL AND w.woken_at IS NULL"
+    rows = c.execute(f"SELECT s.session_id, s.parked_at, s.ended_at FROM sessions s WHERE s.parked_at IS NOT NULL "
+                     f"AND s.ended_at IS NOT NULL AND NOT EXISTS ({open_w}) ORDER BY s.parked_at").fetchall()
+    cands = []
+    for r in rows:
+        sid = r["session_id"]
+        last = c.execute("SELECT max(max(COALESCE(created_at, ''), COALESCE(met_at, ''), COALESCE(woken_at, ''), "
+                         "COALESCE(cancelled_at, ''))) FROM waits WHERE session_id=?", (sid,)).fetchone()[0]
+        if (dead_old(r["parked_at"], PARKED_EMPTY_S) and dead_old(r["ended_at"], PARKED_EMPTY_S)
+                and (not last or dead_old(last, PARKED_EMPTY_S)) and not fresh_pending(c, sid)):
+            cands.append((sid, r["parked_at"]))
+    if dry:
+        return [sid for sid, _ in cands]
+    done = []
+    for sid, parked in cands[:DEAD_MAX_PER_RUN]:
+        with c:  # the same tests in the write: a wait or a park that came in since the read keeps the row parked
+            n = c.execute(f"UPDATE sessions SET parked_at=NULL WHERE session_id=? AND parked_at=? AND ended_at IS NOT "
+                          f"NULL AND NOT EXISTS ({open_w.replace('s.session_id', 'sessions.session_id')})",
+                          (sid, parked)).rowcount
+            if n:
+                event(c, sid, "unpark-empty", {"parked_at": parked})
+        if n:
+            log_line(f"unparked {sid[:8]}: closed, no open wait since {parked}")
+            done.append(sid)
+    return done
+
+
 def laptop_polar_notice(title, body, sid):
     """Laptop: one Polar report card with the laptop `polar` CLI. True when sent."""
     polar = polar_bin()
@@ -5376,6 +5415,13 @@ def pull(c, max_n=5, budget=60.0):
             raise
         except Exception as e:
             log_line(f"dead sweep: {e}")
+    if role in ("server", "local"):  # bus data only: the machine that owns bus.db runs it
+        try:
+            parked_empty_sweep(c)
+        except BusOffline:
+            raise
+        except Exception as e:
+            log_line(f"parked-empty sweep: {e}")
     # The server also takes the rows of an agent machine's sessions (no pull runs there): they go to the router.
     if role == "server" and laptop_away(c):  # slice 5b: a message for a staged laptop session may take it over
         where, a = ("(host=? OR host NOT IN ('local', ?) OR (host='local' AND created_at<?))",
@@ -6000,6 +6046,9 @@ def cli(argv):
     elif cmd == "dead-sweep":  # live rows that look dead: JSON lines; --dry-run closes nothing
         for sid, host, reason in dead_sweep(c, dry="--dry-run" in args):
             print(json.dumps({"session_id": sid, "host": host, "reason": reason}, ensure_ascii=False))
+    elif cmd == "unpark-sweep":  # closed parked rows with no open wait: one id a line; --dry-run unparks nothing
+        for sid in parked_empty_sweep(c, dry="--dry-run" in args):
+            print(sid)
     elif cmd == "sync-polar":
         print(f"claimed {sync_polar(c)}")
     elif cmd == "park":
