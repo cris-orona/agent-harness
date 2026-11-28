@@ -7497,3 +7497,126 @@ class AgentMachineTest(BusBase):
             self.assertIn('agent machine', bus.pull(self.c)[0])
             self.assertIn('agent machine', bus.wake(self.c, 2)[0])
         self.assertEqual(beats, [])  # no laptop heartbeat from the VM
+
+
+class TimeWaitFollowupTest(BusBase):
+    """A time wait ends when another wait wakes the session: the wake text and the park give the follow-up command."""
+    repo = ParkTest.repo
+    fake_herdr = ParkTest.fake_herdr
+
+    def setUp(self):
+        super().setUp()
+        self.with_transcripts()
+        p = mock.patch.object(bus, 'long_wait_card', lambda *a, **k: None)  # no Polar card from a test
+        p.start()
+        self.addCleanup(p.stop)
+
+    def park(self, specs, about='tariff for Acme: «revisar» it\'s due'):
+        self.repo()
+        self.fake_herdr()
+        code, msg = bus.park(self.c, A, specs, about, 'next: apply tariff')
+        self.assertEqual(code, 0, msg)
+        return msg
+
+    def wake_for(self, kind):
+        with self.c:
+            self.c.execute('UPDATE waits SET met_at=? WHERE session_id=? AND kind=?', (bus.now(), A, kind))
+        rows = self.c.execute('SELECT * FROM waits WHERE session_id=? AND kind=?', (A, kind)).fetchall()
+        return bus.wake_text(self.c, rows)[0]
+
+    def run_cmd(self, text):
+        """Run the first printed follow-up command on the temp bus; returns the stored follow-up row."""
+        cmd = text.split('agent-bus followup add', 1)[1].split(' | ')[0]
+        args = shlex.split('followup add' + cmd)
+        self.assertIn(A, args)  # the full id of the parked session
+        out = json.loads(self.cli(*args))
+        self.assertNotIn('error', out)
+        return self.c.execute('SELECT * FROM followups ORDER BY id DESC').fetchone()
+
+    def time_key(self):
+        return self.c.execute("SELECT key FROM waits WHERE session_id=? AND kind='time'", (A,)).fetchone()[0]
+
+    def test_prod_and_future_time_wake_has_a_command_with_the_same_moment(self):
+        self.park(['prod:repo#12', 'time:+20d'])
+        key = self.time_key()
+        text = self.wake_for('prod')
+        self.assertIn('Your other waits of that park end now', text)
+        self.assertIn('only when the date is its own task', text)
+        self.assertFalse(text.endswith('.'), text)
+        self.assertIn(f'--session {A}', text)
+        self.assertIn(bus.followup_spec(key), text)
+        f = self.run_cmd(text)
+        self.assertEqual((f['session_id'], f['kind'], f['key']), (A, 'time', key))
+        self.assertEqual(f['text'], 'tariff for Acme: «revisar» it\'s due')
+
+    def test_spec_round_trip_keeps_seconds_and_minutes(self):
+        for key in ('2026-12-01T15:00:00Z', '2026-12-01T15:07:00Z', '2026-12-01T15:07:42Z', '2026-12-02T05:59:00Z'):
+            with mock.patch.object(bus, 'now', lambda: '2026-11-28T12:00:00Z'):
+                self.assertEqual(bus.parse_when(bus.followup_spec(key)), ('time', key))
+
+    def test_time_only_park_has_no_line(self):
+        msg = self.park(['time:+20d'])
+        self.assertNotIn('followup add', msg)
+        self.park(['time:+2h', 'time:+20d'])
+        with self.c:
+            self.c.execute("UPDATE waits SET met_at=? WHERE id=(SELECT min(id) FROM waits)", (bus.now(),))
+        rows = self.c.execute("SELECT * FROM waits WHERE met_at IS NOT NULL").fetchall()
+        self.assertIn('followup add', bus.wake_text(self.c, rows)[0])  # the time waits that end still get one
+        with self.c:
+            self.c.execute("UPDATE waits SET cancelled_at=? WHERE met_at IS NULL", (bus.now(),))
+        self.assertNotIn('followup add', bus.wake_text(self.c, rows)[0])
+
+    def test_a_wake_with_no_unmet_time_wait_has_no_line(self):
+        self.park(['prod:repo#12', 'person:Ana'])
+        self.assertNotIn('followup add', self.wake_for('prod'))
+
+    def test_a_past_due_time_wait_gets_a_line_too(self):
+        self.park(['prod:repo#12', 'time:+2h'])
+        with self.c:
+            self.c.execute("UPDATE waits SET key=? WHERE kind='time'", (minutes_ago(30),))
+        text = self.wake_for('prod')
+        self.assertIn('has passed', text)
+        self.assertIn("--when +1h", text)
+        f = self.run_cmd(text)
+        self.assertEqual(f['session_id'], A)
+
+    def test_a_wait_past_the_limit_names_the_limit(self):
+        self.park(['prod:repo#12', 'time:+90d'])
+        text = self.wake_for('prod')
+        self.assertIn('more than 60 days ahead', text)
+
+    def test_a_full_chain_gets_one_sentence_and_no_command(self):
+        self.park(['prod:repo#12', 'time:+20d'])
+        for n in range(bus.FOLLOWUP_MAX_OPEN):
+            bus.followup_add(self.c, A, f'+{n + 1}d', f'check {n}')
+        text = self.wake_for('prod')
+        self.assertIn('already has 3 open follow-ups', text)
+        self.assertNotIn('followup add', text)
+
+    def test_fresh_text_has_the_line(self):
+        self.park(['prod:repo#12', 'time:+20d'])
+        with self.c:
+            self.c.execute("UPDATE waits SET met_at=? WHERE kind='prod'", (bus.now(),))
+        rows = self.c.execute("SELECT * FROM waits WHERE kind='prod'").fetchall()
+        text = bus.wake_text(self.c, rows, fresh=True)[0]
+        self.assertIn(f'--session {A}', text)
+
+    def test_park_hint_for_another_kind_and_a_far_time(self):
+        msg = self.park(['person:Ana', 'time:+8d'])
+        key = self.time_key()
+        self.assertIn(f'time:{key} ends too', msg)
+        self.assertIn(f"agent-bus followup add --session {A} --when '{bus.followup_spec(key)}'", msg)
+        self.assertTrue(self.c.execute('SELECT parked_at FROM sessions WHERE session_id=?', (A,)).fetchone()[0])
+        self.assertEqual([tuple(r) for r in self.c.execute('SELECT kind, about FROM waits ORDER BY id')],
+                         [('person', 'tariff for Acme: «revisar» it\'s due'), ('time', 'tariff for Acme: «revisar» it\'s due')])
+        self.assertEqual(self.c.execute('SELECT count(*) FROM followups').fetchone()[0], 0)
+
+    def test_no_park_hint_for_a_near_time_or_a_time_only_park(self):
+        for specs in (['person:Ana', 'time:+7d'], ['person:Ana', 'time:+2h'], ['time:+20d'], ['time:+20d', 'time:+30d']):
+            with self.subTest(specs=specs):
+                msg = self.park(specs)
+                self.assertNotIn('followup add', msg)
+                self.assertNotIn('ends too', msg)
+                with self.c:
+                    self.c.execute('DELETE FROM waits')
+                    self.c.execute('UPDATE sessions SET parked_at=NULL')

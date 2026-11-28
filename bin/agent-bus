@@ -1854,6 +1854,21 @@ def initiative_note_due(c, sid):
 AUTO_PARK_DELAY = 2  # s. park --auto: no turn has to end first, and a short delay leaves the owner no time to type
 
 
+TIME_WAIT_HINT_DAYS = 7  # park: a time wait this far ahead beside a wait of another kind gets a hint
+
+
+def long_time_hint(sid, waits, about):
+    """One hint line when a time wait more than TIME_WAIT_HINT_DAYS ahead sits beside a wait of another kind, else None."""
+    if all(k == "time" for k, _ in waits):
+        return None
+    t = utc_dt(now())
+    far = sorted(v for k, v in waits if k == "time" and utc_dt(v) - t > timedelta(days=TIME_WAIT_HINT_DAYS))
+    if not far:
+        return None
+    return (f"Note: when another wait wakes this session, time:{far[0]} ends too. If that date is its own task, "
+            "keep it as a follow-up: " + followup_cmd(sid, followup_spec(far[0]), about))
+
+
 def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=False, pane=None):
     """Returns (exit code, message). `polar_fn(sid)` lists open Polar card ids to add as polar waits.
     `auto` (park --auto, from the task runner): the coordinator parks a session that sits quiet on an open Polar card, so
@@ -1931,6 +1946,9 @@ def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=Fals
     lines = [f"Parked. This session waits for: {about}"] + [f"  - {k} {v}" for k, v in waits]
     if added:
         lines.append("Added polar waits for open cards: " + ", ".join(added))
+    hint = long_time_hint(sid, waits, about)
+    if hint:
+        lines.append(hint)
     if warn:
         lines.append(warn)
     if bus_role() == "server":
@@ -3123,20 +3141,73 @@ def wake_text(c, wait_rows, fresh=False):
     else:
         head = (f"{len(wait_rows)} of your waits were met — " +
                 " | ".join(f"«{x['about']}» {x['kind']} {x['key']}: {wait_summary(x)}" for x in wait_rows))
-    if fresh:
-        return f"Woken by agent-bus: {head}.", summ
     wsid = w["session_id"] if "session_id" in w.keys() else None
+    if fresh:
+        return f"Woken by agent-bus: {head}." + keep_date_tail(c, wsid), summ
     ended = c.execute("SELECT kind, key FROM waits WHERE session_id=? AND met_at IS NULL AND cancelled_at IS NULL "
                       "ORDER BY id", (wsid,)).fetchall() if wsid else []
     tail = ""
     if ended:
         tail = (" Your other waits of that park end now: " + ", ".join(f"{x['kind']}:{x['key']}" for x in ended[:8]) +
                 (" …" if len(ended) > 8 else "") + "; declare again in your next park any you still need.")
+    tail += keep_date_tail(c, wsid)
     if wsid and last_park(c, wsid).get("auto"):
         note = "The coordinator parked you while you waited for this answer: there is no handoff note. Continue the task."
     else:
         note = "Your handoff note is the last park event (run `agent-bus note`). Continue the task."
     return f"Resumed by agent-bus: {head}. " + note + tail, summ
+
+
+KEEP_DATE_MAX = 3       # time waits with a follow-up command in one wake text
+KEEP_DATE_ABOUT = 200   # chars of the park's about in that command
+
+
+def followup_spec(key):
+    """A `followup add --when` text for the UTC wait key `key` that parses back to the same moment (bus time zone)."""
+    dt = utc_dt(key).astimezone(bus_tz())
+    return dt.strftime("%Y-%m-%d %H:%M" + (":%S" if dt.second else ""))
+
+
+def followup_cmd(sid, when, about):
+    """The shell command that keeps a date as a follow-up of the chain of `sid`."""
+    text = " ".join((about or "").split())[:KEEP_DATE_ABOUT] or "revisar la fecha de la espera"
+    return (f"agent-bus followup add --session {shlex_quote(sid)} --when {shlex_quote(when)} "
+            f"--text {shlex_quote(text)}")
+
+
+def keep_date_tail(c, wsid):
+    """The wake text part for the unmet time waits of `wsid` that end at this wake: one ready command each that
+    keeps the date as a follow-up. Empty when there is no such wait."""
+    if not wsid:
+        return ""
+    rows = c.execute("SELECT key, about FROM waits WHERE session_id=? AND kind='time' AND met_at IS NULL "
+                     "AND cancelled_at IS NULL ORDER BY key", (wsid,)).fetchall()
+    if not rows:
+        return ""
+    if len(followup_open(c, wsid)) >= FOLLOWUP_MAX_OPEN:
+        return (f" Your chain already has {FOLLOWUP_MAX_OPEN} open follow-ups, so a time wait that ends now cannot "
+                "become one: cancel one first (agent-bus followup list) if a date is its own task.")
+    t, out = utc_dt(now()), []
+    for r in rows[:KEEP_DATE_MAX]:
+        try:
+            at = utc_dt(r["key"])
+        except ValueError:  # not a stored time key: no command
+            continue
+        if at <= t:
+            out.append(f"time:{r['key']} has passed and no other wait was met first; to check it later: "
+                       + followup_cmd(wsid, "+1h", r["about"]))
+        elif at - t > timedelta(days=FOLLOWUP_MAX_DAYS):
+            out.append(f"time:{r['key']} is more than {FOLLOWUP_MAX_DAYS} days ahead, the follow-up limit; "
+                       "add it later with: " + followup_cmd(wsid, followup_spec(r["key"]), r["about"]))
+        else:
+            out.append(f"time:{r['key']} ({bus_label(r['key'])} bus time zone): "
+                       + followup_cmd(wsid, followup_spec(r["key"]), r["about"]))
+    if not out:
+        return ""
+    more = f" ({len(rows) - KEEP_DATE_MAX} more not shown)" if len(rows) > KEEP_DATE_MAX else ""
+    # No full stop after the last command: a copied command must not get a «.» at the end of its text.
+    return (" Use these follow-up commands only when the date is its own task, not a fallback for the other "
+            "waits: " + " | ".join(out) + more)
 
 
 def fitted_wake_text(c, rows, cap, fresh=False):
