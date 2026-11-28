@@ -128,6 +128,10 @@ set. The result of the last run is in `<state>/last.json`. `harness-canary --rea
 | `HARNESS_CANARY_POLAR_API`, `HARNESS_CANARY_TOKEN` | web API URL and token file used to answer the card | none: answer and delivery steps skipped |
 | `HARNESS_CANARY_MANDO_STORE_CMD` | command run as `<cmd> canary-visible <card id>` | none: step skipped |
 | `HARNESS_CANARY_MANDO_PUSH_CMD` | command run as `<cmd> health` | none: step skipped |
+| `HARNESS_CANARY_PUSH_HINT` | text of the push-off alarm (one alarm per 12 h) | a generic «turn push on again» line |
+| `HARNESS_CANARY_DRIFT_REPOS` | colon-separated git repos that must match `origin/main` (dirty tree or unmerged HEAD alarms once per 12 h) | none: drift step skipped |
+| `HARNESS_CANARY_FETCH_TIMEOUT` | seconds for the drift step's `git fetch` (a failed fetch is not drift) | `20` |
+| `AGENT_BUS_TZ` | time zone of `agent-bus followup` times (an IANA name) | `UTC` |
 | `HARNESS_CANARY_MANDO_CWD` | folder where those two commands run | current folder |
 | `HARNESS_CANARY_WAIT`, `HARNESS_CANARY_SHOWN_WAIT` | seconds to wait for delivery (90) and for the card to be shown (45) | 90, 45 |
 
