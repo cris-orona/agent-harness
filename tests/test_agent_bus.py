@@ -6882,7 +6882,7 @@ class ParkedEmptySweepTest(BusBase):
         self.wait(A, cancelled=self.OLD)
         bus.parked_empty_sweep(self.c)
         self.assertIsNone(self.parked())
-        n = bus.meet(self.c, 'task', 'deliver-9', 'hola', A, add=True, resume=True, delivery=9)
+        n = bus.meet(self.c, 'task', 'deliver-9', 'hello', A, add=True, resume=True, delivery=9)
         self.assertEqual(n, 1)
         self.assertIsNotNone(self.parked())
         w = self.c.execute("SELECT met_at, woken_at, cancelled_at FROM waits WHERE session_id=? AND key='deliver-9'",
@@ -6890,6 +6890,40 @@ class ParkedEmptySweepTest(BusBase):
         self.assertTrue(w[0])
         self.assertIsNone(w[1])
         self.assertIsNone(w[2])
+
+    def test_a_resume_after_the_sweep_gets_the_old_park_time_so_a_long_park_starts_fresh(self):
+        self.row(A)
+        self.wait(A, cancelled=self.OLD)
+        bus.parked_empty_sweep(self.c)
+        bus.meet(self.c, 'task', 'deliver-9', 'hello', A, add=True, resume=True, delivery=9)
+        self.assertEqual(self.parked(), self.OLD)  # not now(): parked_seconds stays above FRESH_AFTER_S
+        s = self.c.execute("SELECT * FROM sessions WHERE session_id=?", (A,)).fetchone()
+        self.assertGreater(bus.parked_seconds(s), bus.FRESH_AFTER_S)
+
+    def test_a_session_that_ran_after_the_sweep_gets_a_new_park_time(self):
+        self.row(A)
+        bus.parked_empty_sweep(self.c)
+        later = '2099-01-01T00:00:00Z'  # it ran again and ended after the sweep event
+        with self.c:
+            self.c.execute("UPDATE sessions SET ended_at=? WHERE session_id=?", (later, A))
+        bus.meet(self.c, 'task', 'deliver-9', 'hello', A, add=True, resume=True, delivery=9)
+        self.assertNotEqual(self.parked(), self.OLD)
+        self.assertIsNotNone(self.parked())
+
+    def test_a_row_that_holds_an_initiative_stays_parked_and_gets_its_text(self):
+        self.row(A)
+        self.cli("initiative", "set", "demand", "--title", "Demand")
+        self.cli("initiative", "join", "demand", '--session', A)
+        self.row(A)  # join may touch the row; park it again as closed
+        self.assertEqual(bus.parked_empty_sweep(self.c), [])
+        self.assertEqual(self.parked(), self.OLD)
+        code, out = bus.initiative_deliver(self.c, "demand", "hello")
+        self.assertEqual((code, out['route'], out['session']), (0, 'parked', A))
+        self.cli("initiative", "join", "demand", '--session', B)  # a released claim does not keep the row
+        self.row(B)
+        self.c.execute("UPDATE claims SET released_at=? WHERE kind='initiative' AND session_id=?", (self.OLD, B))
+        self.c.commit()
+        self.assertEqual(bus.parked_empty_sweep(self.c), [B])
 
     def test_pull_runs_it_on_the_owner_of_the_bus_only(self):
         for role, want in (('local', True), ('server', True), ('client', False)):

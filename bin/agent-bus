@@ -1988,7 +1988,7 @@ def meet(c, kind, key, summary, sid=None, add=False, resume=False, delivery=None
     with c:
         if resume and sid:  # a closed session: park it so `wake` resumes it, also when an open wait matches
             c.execute("UPDATE sessions SET parked_at=? WHERE session_id=? AND ended_at IS NOT NULL AND parked_at IS NULL",
-                      (now(), sid))
+                      (repark_time(c, sid), sid))
         if not rows and add and sid:
             s = c.execute("SELECT parked_at FROM sessions WHERE session_id=?", (sid,)).fetchone()
             if s and not s["parked_at"] and resume:
@@ -2001,6 +2001,22 @@ def meet(c, kind, key, summary, sid=None, add=False, resume=False, delivery=None
         for w in rows:
             mark_met(c, w, {"summary": summary}, delivery)
     return len(rows)
+
+
+def repark_time(c, sid):
+    """The park time that meet(resume=True) gives a closed row: the parked_at that parked_empty_sweep cleared, when
+    the session has not run since that sweep (its ended_at is not newer than the event), so a long park still gets
+    its fresh start from the park note (parked_seconds, FRESH_AFTER_S) as before the sweep; else now()."""
+    r = c.execute("SELECT e.at, e.data, s.ended_at FROM events e JOIN sessions s ON s.session_id=e.session_id "
+                  "WHERE e.session_id=? AND e.type='unpark-empty' ORDER BY e.rowid DESC LIMIT 1", (sid,)).fetchone()
+    if r and r["ended_at"] and (r["at"] or "") >= r["ended_at"]:
+        try:
+            p = json.loads(r["data"] or "{}").get("parked_at")
+        except (ValueError, AttributeError):
+            p = None
+        if isinstance(p, str) and p:
+            return p
+    return now()
 
 
 def slack_hhmm(ts):
@@ -4940,10 +4956,15 @@ def parked_empty_sweep(c, dry=False):
     """Unpark the closed rows that no wait can wake: each wait is woken or cancelled, or there is none. A path that
     ends the last wait without `unpark` left such rows «parked» for ever (2026-11-26: after a resume with
     no transcript, and after a cancelled wait). Same write as `unpark` (parked_at NULL) plus an `unpark-empty`
-    event; a later message resumes the row as any closed session. The row (parked_at, ended_at) and its waits must
-    be quiet for PARKED_EMPTY_S, and no fresh start may be unfinished. At most DEAD_MAX_PER_RUN each run. Returns
-    the session ids; dry=True changes nothing."""
-    open_w = "SELECT 1 FROM waits w WHERE w.session_id=s.session_id AND w.cancelled_at IS NULL AND w.woken_at IS NULL"
+    event. A later message resumes the row with its old park time (repark_time), so a long park still starts fresh
+    from its note. A row with an open initiative claim stays (initiative_route). The row (parked_at, ended_at) and
+    its waits must be quiet for PARKED_EMPTY_S, and no fresh start may be unfinished. At most DEAD_MAX_PER_RUN each
+    run. Returns the session ids; dry=True changes nothing."""
+    # An open wait can still wake the row. An open initiative claim keeps it too: initiative_route sends the
+    # initiative's text to its newest parked session, and that delivery resumes it.
+    open_w = ("SELECT 1 FROM waits w WHERE w.session_id=s.session_id AND w.cancelled_at IS NULL AND w.woken_at IS NULL "
+              "UNION ALL SELECT 1 FROM claims cl WHERE cl.session_id=s.session_id AND cl.kind='initiative' "
+              "AND cl.released_at IS NULL")
     rows = c.execute(f"SELECT s.session_id, s.parked_at, s.ended_at FROM sessions s WHERE s.parked_at IS NOT NULL "
                      f"AND s.ended_at IS NOT NULL AND NOT EXISTS ({open_w}) ORDER BY s.parked_at").fetchall()
     cands = []
