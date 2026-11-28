@@ -2036,10 +2036,52 @@ def mail_person_hit(key, m, sender, addr):
     return bool(k) and (k == name or k in re.findall(r"\w+", name) or k == fold(addr.split("@", 1)[0]))
 
 
+def person_hit(key, sender, sender_id, sender_name):
+    """True when a person wait names this Slack sender: the username or the user id (as before), or one word of
+    the real name or of the username («alex» for «Alex Rivera», «rivera» for «a.rivera»). A nickname that
+    is in neither («bob» for «Robert») does not match: the DM rule in match_slack and the router cover it."""
+    k = fold(key).strip()
+    if not k:
+        return False
+    if k in (fold(sender), str(sender_id or "").lower(), fold(sender_name)):
+        return True
+    words = set(re.findall(r"\w+", fold(sender_name))) | {x for x in re.findall(r"\w+", fold(sender)) if len(x) >= 3}
+    return k in words
+
+
+def dm_question(waits, channel, tepoch):
+    """The id of the open thread wait that a top-level message in a 1:1 DM answers: the newest question (thread
+    ts) of that DM that is older than the message. People answer in the DM, not in the thread of the question
+    (2026-11-25: a plain «300.» reached no session). None when the channel is not a 1:1 DM or no wait fits."""
+    channel = str(channel or "")
+    if not channel.startswith("D"):
+        return None
+    best = None
+    for w in waits:
+        if w["kind"] != "thread" or not str(w["key"]).startswith(channel + ":"):
+            continue
+        try:
+            asked = float(str(w["key"]).split(":", 1)[1])
+        except ValueError:
+            continue
+        if asked < tepoch and wait_created(w) < tepoch and (best is None or asked > best[0]):
+            best = (asked, w["id"])
+    return best[1] if best else None
+
+
+def wait_created(w):
+    try:
+        return datetime.strptime(w["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except Exception:
+        return 0
+
+
 def match_slack(c, msgs, hits=None):
     """Mark open thread/person waits met by Slack messages or mail lines (polar inbox shape; a mail line has
     channel "mail", thread_ts = the Gmail thread id, and message_id). Returns count.
-    `hits`, when a list, receives {ts, kind, session_id} for each match."""
+    `hits`, when a list, receives {ts, kind, session_id} for each match.
+    A thread wait is met by a reply in its thread, and also by a top-level message in the same 1:1 DM (see
+    dm_question)."""
     n = 0
     for m in msgs:
         ts = str(m.get("ts") or "")
@@ -2054,22 +2096,21 @@ def match_slack(c, msgs, hits=None):
         is_mail = m.get("channel") == "mail"
         if is_mail:
             sender = plain(sender, 80)
-        for w in open_waits(c):
-            try:
-                created = datetime.strptime(w["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
-            except Exception:
-                created = 0
-            if tepoch <= created:
+        waits = open_waits(c)
+        # `polar inbox` has no thread_ts field for DM replies; the permalink carries it (?thread_ts=…).
+        tts = m.get("thread_ts") or (re.search(r"thread_ts=([0-9.]+)", str(m.get("permalink") or "")) or [None, None])[1]
+        top_level = not is_mail and (not tts or str(tts) == ts)
+        dm_wait = dm_question(waits, m.get("channel"), tepoch) if top_level else None
+        for w in waits:
+            if tepoch <= wait_created(w):
                 continue
             hit = False
             if w["kind"] == "thread":
-                # `polar inbox` has no thread_ts field for DM replies; the permalink carries it (?thread_ts=…).
-                tts = m.get("thread_ts") or (re.search(r"thread_ts=([0-9.]+)", str(m.get("permalink") or "")) or [None, None])[1]
-                hit = w["key"] == f"{m.get('channel')}:{tts}"
+                hit = w["key"] == f"{m.get('channel')}:{tts}" or w["id"] == dm_wait
             elif w["kind"] == "person" and is_mail:
                 hit = mail_person_hit(w["key"], m, sender, sid_.lower())
             elif w["kind"] == "person":
-                hit = w["key"] in (sender.lower(), sid_.lower())
+                hit = person_hit(w["key"], sender, sid_, m.get("sender_name"))
             if hit:
                 where = "DM" if m.get("is_dm") else "#" + str(m.get("channel_name") or m.get("channel"))
                 text = str(m.get("text") or "").replace("\n", " ")[:600]  # the router does not type it again

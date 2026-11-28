@@ -634,6 +634,43 @@ class ParkTest(BusBase):
         link = 'https://x.slack.com/archives/D9/p1795096369256619?thread_ts=1795070915.693709'
         self.assertEqual(bus.match_slack(self.c, [self.msg(channel='D9', sender='Ana', permalink=link)]), 1)
 
+    def test_match_slack_dm_top_level_answer_meets_the_question(self):
+        # People answer in the DM, not in the thread of the question (a plain «300.» reached no session, 2026-11-25).
+        self.park(['thread:D9:1.5'])
+        self.assertEqual(bus.match_slack(self.c, [self.msg(channel='C9', sender='Ana')]), 0)   # other channel
+        self.assertEqual(bus.match_slack(self.c, [self.msg(channel='D8', sender='Ana')]), 0)   # other DM
+        link = 'https://x.slack.com/archives/D9/p2?thread_ts=7.7&cid=D9'
+        self.assertEqual(bus.match_slack(self.c, [self.msg(channel='D9', sender='Ana', permalink=link)]), 0)  # other thread
+        hits = []
+        self.assertEqual(bus.match_slack(self.c, [self.msg(channel='D9', sender='a.rivera', text='300.')], hits), 1)
+        self.assertEqual(hits[0]['kind'], 'thread')
+        self.assertEqual(len(bus.open_waits(self.c)), 0)
+
+    def test_match_slack_dm_rule_not_for_channels(self):
+        self.park(['thread:C9:1.5'])
+        self.assertEqual(bus.match_slack(self.c, [self.msg(channel='C9', sender='Ana')]), 0)
+        self.assertEqual(len(bus.open_waits(self.c)), 1)
+
+    def test_match_slack_dm_answer_goes_to_the_newest_question(self):
+        self.park(['thread:D9:1.5', 'thread:D9:2.5', 'thread:D8:3.5'])
+        self.assertEqual(bus.match_slack(self.c, [self.msg(channel='D9', sender='Ana')]), 1)
+        self.assertEqual(sorted(w['key'] for w in bus.open_waits(self.c)), ['D8:3.5', 'D9:1.5'])
+
+    def test_person_hit_by_name_words(self):
+        self.assertTrue(bus.person_hit('alex', 'a.rivera', 'U1', 'Alex Rivera'))
+        self.assertTrue(bus.person_hit('pérez', 'j.p', 'U1', 'Jorge Perez Rubio'))
+        self.assertTrue(bus.person_hit('rivera', 'a.rivera', 'U1', None))
+        self.assertTrue(bus.person_hit('u1', 'a.rivera', 'U1', None))
+        self.assertTrue(bus.person_hit('a.rivera', 'A.Rivera', '', None))
+        self.assertFalse(bus.person_hit('bob', 'r.smith', 'U1', 'Robert Smith'))  # a nickname: the DM rule covers it
+        self.assertFalse(bus.person_hit('a', 'a.rivera', 'U1', None))
+        self.assertFalse(bus.person_hit('', 'a.rivera', 'U1', 'Alex Rivera'))
+
+    def test_match_slack_person_by_real_name(self):
+        self.park(['person:Alex'])
+        self.assertEqual(bus.match_slack(self.c, [self.msg(channel='C9', sender='a.rivera', sender_name='Other Person')]), 0)
+        self.assertEqual(bus.match_slack(self.c, [self.msg(channel='C9', sender='a.rivera', sender_name='Alex Rivera')]), 1)
+
     def test_match_slack_met_by_has_permalink_and_capped_text(self):
         self.park(['thread:D9:1795070915.693709', 'person:Alex'])
         link = 'https://x.slack.com/archives/D9/p1795096369256619?thread_ts=1795070915.693709'
@@ -727,9 +764,12 @@ class ParkTest(BusBase):
         self.park(['person:wall'])
         self.assertEqual(bus.match_slack(self.c, [self.mail(internal=True)]), 0)
 
-    def test_slack_person_wait_still_needs_the_exact_sender(self):
-        self.park(['person:Ana'])
-        self.assertEqual(bus.match_slack(self.c, [self.msg(sender='Ana Pérez')]), 0)
+    def test_slack_person_wait_matches_a_whole_word_of_the_name(self):
+        # Until 2026-11-26 a Slack person wait needed the exact username.
+        self.park(['person:wall'])
+        self.assertEqual(bus.match_slack(self.c, [self.msg(channel='C9', sender='Waller Pérez')]), 0)  # a piece of a word
+        self.park(['person:Waller'])
+        self.assertEqual(bus.match_slack(self.c, [self.msg(channel='C9', sender='Waller Pérez')]), 1)
 
     def test_due_time_and_prod(self):
         self.park(['time:+1h', 'prod:sales#5', 'prod:sales#6'])
