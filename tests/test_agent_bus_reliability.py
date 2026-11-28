@@ -95,6 +95,16 @@ class InitiativeDeliverTest(Base):
         code, res = bus.initiative_deliver(self.c, 'plan-x', 'hi')
         self.assertEqual((code, res['route'], res['session']), (0, 'parked', A))
 
+    def test_cli_arg_order_of_a_web_app(self):
+        """A web app runs `initiative deliver --text-file - --source mando -- <slug>`: the --source value is no slug."""
+        self.c.close()
+        env = dict(os.environ)
+        p = subprocess.run([sys.executable, str(PATH), 'initiative', 'deliver', '--text-file', '-', '--source', 'webapp',
+                            '--', 'plan-x'], input='hi', capture_output=True, text=True, env=env, timeout=30)
+        self.c = bus.connect()
+        self.assertEqual(p.returncode, 3, p.stderr)
+        self.assertEqual(json.loads(p.stdout)['route'], 'none')
+
 
 
 BOX = '─' * 30

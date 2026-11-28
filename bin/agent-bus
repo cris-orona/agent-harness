@@ -4941,7 +4941,7 @@ def positional(args):
             skip = False
         elif a in ("--role", "--session", "--wait", "--about", "--note-file", "--max", "--host", "--pane", "--cwd", "--title",
                    "--tmux", "--new-session", "--text-file", "--text", "--ref", "--from", "--budget", "--summary", "--place",
-                   "--days", "--pmo", "--state", "--next", "--waits"):
+                   "--days", "--pmo", "--state", "--next", "--waits", "--source"):
             skip = True
         elif not a.startswith("--"):
             out.append(a)
