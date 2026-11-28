@@ -4407,6 +4407,24 @@ class TrustFolderTest(unittest.TestCase):
         self.assertEqual(bus.trust_folder(os.path.join(self.home, 'work-evil'), self.home), 'refused')
         self.assertFalse(os.path.exists(self.cfg))
 
+    def test_trusts_another_configured_root_and_inside_it_but_not_a_look_alike(self):
+        # AGENT_BUS_TRUST_ROOTS adds folders in ~ (default: work only)
+        extra = os.path.join(self.home, 'notes-area')
+        inner = os.path.join(extra, 'sub')
+        os.makedirs(inner)
+        self.assertEqual(bus.trust_folder(extra, self.home), 'refused')  # not a root by default
+        with mock.patch.object(bus, 'TRUST_ROOTS', ('work', 'notes-area')):
+            self.assertEqual(bus.trust_folder(extra, self.home), 'trusted')
+            self.assertEqual(bus.trust_folder(inner, self.home), 'trusted')
+            self.assertTrue(self.read()['projects'][extra]['hasTrustDialogAccepted'])
+            for bad in ('notes-area-evil', 'notes-areax'):
+                os.makedirs(os.path.join(self.home, bad))
+                self.assertEqual(bus.trust_folder(os.path.join(self.home, bad), self.home), 'refused')
+            link = os.path.join(extra, 'up')
+            os.symlink(self.home, link)
+            self.assertEqual(bus.trust_folder(link, self.home), 'refused')
+            self.assertEqual(bus.trust_folder(os.path.join(self.home, 'nope'), self.home), 'refused')
+
     def test_refuses_a_symlink_out_of_work(self):
         out = os.path.join(self.home, 'secret')
         os.makedirs(out)

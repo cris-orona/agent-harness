@@ -65,7 +65,7 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       resumed (outcome «not delivered: …», no inbox line). Prints one outcome line.
   agent-bus pull [--max 5] [--budget 60]   (retry the queued deliveries of this machine's sessions)
   agent-bus deliveries [--open] [--max 30] [--session ID] [--json]
-  agent-bus trust <dir> [--imports]   (server: pre-accept Claude folder trust, only inside ~/work; --imports: also
+  agent-bus trust <dir> [--imports]   (pre-accept Claude folder trust, only inside ~/work or AGENT_BUS_TRUST_ROOTS; --imports: also
                           its «Allow external CLAUDE.md file imports?»)
   agent-bus router-host   (where the Slack router runs: local = laptop, or server; file ~/.config/agent-bus/router-host)
 
@@ -2979,19 +2979,23 @@ def attach_cmd(name):
 
 
 TRUST_KEYS = ("hasTrustDialogAccepted", "hasCompletedProjectOnboarding")
+# The folders whose trust agent-bus may pre-accept: folders in ~, set with AGENT_BUS_TRUST_ROOTS (comma list of
+# plain folder names, default "work").
+TRUST_ROOTS = tuple(x for x in (n.strip() for n in (os.environ.get("AGENT_BUS_TRUST_ROOTS") or "work").split(","))
+                    if x and x not in (".", "..") and os.sep not in x)
 IMPORT_KEYS = ("hasClaudeMdExternalIncludesApproved", "hasClaudeMdExternalIncludesWarningShown")
 
 
 def trust_folder(path, home=None, imports=False):
-    """Pre-accept Claude Code's folder trust for `path`, only inside ~/work (the owner's repos; owner, 2026-11-20).
+    """Pre-accept Claude Code's folder trust for `path`, only inside a TRUST_ROOTS folder (default ~/work).
     Same edit as Polar's ensure_trust. `imports`: also pre-accept «Allow external CLAUDE.md file imports?». An empty
     folder inside a repo checkout (a removed worktree made again) loads the CLAUDE.md of that checkout, and its
     `@AGENTS.md` is outside the folder: Claude asks that question and waits. The import is the
     owner's own repo file. Returns "trusted", "already", "refused" or "failed"."""
     home = home or os.path.expanduser("~")
-    work = os.path.realpath(os.path.join(home, "work"))
+    roots = [os.path.realpath(os.path.join(home, n)) for n in TRUST_ROOTS]
     real = os.path.realpath(path or "")
-    if not (real == work or real.startswith(work + os.sep)) or not os.path.isdir(real):
+    if not any(real == r or real.startswith(r + os.sep) for r in roots) or not os.path.isdir(real):
         return "refused"
     cfg = os.path.join(home, ".claude.json")
     try:
