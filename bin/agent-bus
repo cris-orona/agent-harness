@@ -1864,10 +1864,8 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
         return ok, msg
     log_line(f"handoff {old[:8]} stays on the laptop: {why}")
     old_tab = session_tab(c, old) if close_old else None
-    cwd = s["cwd"] if s["cwd"] and os.path.isdir(s["cwd"]) else os.path.expanduser("~/work")
-    real, home = os.path.realpath(cwd), os.path.realpath(os.path.expanduser("~"))
-    if real == home or real.startswith(os.path.join(home, ".claude") + os.sep):  # as in _wake_one: start from ~/work
-        cwd = os.path.expanduser("~/work")
+    cwd, folder_gone = prepare_start(s["cwd"])  # the one trust step (prepare_start)
+    text = folder_gone + text
     res = herdr_json("tab", "create", "--workspace", work_space(), "--cwd", cwd, "--label", "0", "--no-focus")
     tab = (res.get("tab") or {}).get("tab_id")
     if not tab:
@@ -1926,7 +1924,11 @@ def server_start_dir(cwd, branch=""):
         return '"$HOME/work"', ""
     q = shlex.quote(real)
     if not (real == work or real.startswith(work + os.sep)):
-        rc, out = ssh(f"[ -d {q} ] && echo here")
+        if _in_trust_roots(real, home):  # another trusted root: the same trust step as prepare_start
+            probe = f'[ -d {q} ] && {{ "$HOME/.local/bin/agent-bus" trust {q} >/dev/null 2>&1; echo here; }}'
+        else:  # a folder that is not in a trusted root: only a `[ -d ]` check, nothing trusted
+            probe = f"[ -d {q} ] && echo here"
+        rc, out = ssh(probe)
         here = rc == 0 and isinstance(out, str) and out.strip() == "here"
         return (q if here else '"$HOME/work"'), ""
     hint = branch if branch and branch not in ("main", "staging", "master", "HEAD") else ""
@@ -3046,19 +3048,58 @@ TRUST_KEYS = ("hasTrustDialogAccepted", "hasCompletedProjectOnboarding")
 # plain folder names, default "work").
 TRUST_ROOTS = tuple(x for x in (n.strip() for n in (os.environ.get("AGENT_BUS_TRUST_ROOTS") or "work").split(","))
                     if x and x not in (".", "..") and os.sep not in x)
+# The area (a folder in ~, set with AGENT_BUS_AREA_ROOTS, comma list, default "work") where a session starts when its
+# own folder is ~, "/" or gone. The first one is the default area. Keep each area in TRUST_ROOTS.
+AREA_ROOTS = tuple(x for x in (n.strip() for n in (os.environ.get("AGENT_BUS_AREA_ROOTS") or "work").split(","))
+                   if x and x not in (".", "..") and os.sep not in x) or ("work",)
 IMPORT_KEYS = ("hasClaudeMdExternalIncludesApproved", "hasClaudeMdExternalIncludesWarningShown")
 
 
+def _in_trust_roots(real, home):
+    """`real` (a real path) is a TRUST_ROOTS folder or inside one. Never ~ or "/"."""
+    home = os.path.realpath(home)
+    if real in (home, "/", ""):
+        return False
+    return any(real == r or real.startswith(r + os.sep) for r in (os.path.realpath(os.path.join(home, n)) for n in TRUST_ROOTS))
+
+
+def trust_keys(path, home=None):
+    """The ~/.claude.json `projects` keys to trust for a start in `path`: the folder, its Git root, and for a git
+    worktree the main checkout root too (Claude Code may key by either). A key outside the TRUST_ROOTS folders is
+    left out."""
+    home = home or os.path.expanduser("~")
+    real = os.path.realpath(path or "")
+    keys = [path, real]
+    try:
+        def git(*a):
+            r = subprocess.run(["git", "-C", real, *a], capture_output=True, text=True, timeout=10)
+            return r.stdout.strip() if r.returncode == 0 else ""
+        top = git("rev-parse", "--show-toplevel")
+        common = git("rev-parse", "--git-common-dir")
+        if top:
+            keys.append(os.path.realpath(top))
+        if common:
+            common = os.path.realpath(os.path.join(real, common))
+            if os.path.basename(common) == ".git":
+                keys.append(os.path.dirname(common))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    out = []
+    for k in keys:
+        if k and k not in out and (k == path or _in_trust_roots(os.path.realpath(k), home)) and k not in ("/", home):
+            out.append(k)
+    return out
+
+
 def trust_folder(path, home=None, imports=False):
-    """Pre-accept Claude Code's folder trust for `path`, only inside a TRUST_ROOTS folder (default ~/work).
-    Same edit as Polar's ensure_trust. `imports`: also pre-accept «Allow external CLAUDE.md file imports?». An empty
+    """Pre-accept Claude Code's folder trust for `path`, only inside a TRUST_ROOTS folder (default ~/work). Writes
+    every key of trust_keys (folder, Git root, main checkout root). Same edit as Polar's ensure_trust. `imports`: also pre-accept «Allow external CLAUDE.md file imports?». An empty
     folder inside a repo checkout (a removed worktree made again) loads the CLAUDE.md of that checkout, and its
     `@AGENTS.md` is outside the folder: Claude asks that question and waits. The import is the
     owner's own repo file. Returns "trusted", "already", "refused" or "failed"."""
     home = home or os.path.expanduser("~")
-    roots = [os.path.realpath(os.path.join(home, n)) for n in TRUST_ROOTS]
     real = os.path.realpath(path or "")
-    if not any(real == r or real.startswith(r + os.sep) for r in roots) or not os.path.isdir(real):
+    if not _in_trust_roots(real, home) or not os.path.isdir(real):
         return "refused"
     cfg = os.path.join(home, ".claude.json")
     try:
@@ -3069,12 +3110,18 @@ def trust_folder(path, home=None, imports=False):
     except (OSError, ValueError):
         return "failed"  # never rewrite a file we cannot read
     try:
-        proj = data.setdefault("projects", {}).setdefault(path, {})
+        projects = data.setdefault("projects", {})
         keys = TRUST_KEYS + (IMPORT_KEYS if imports else ())
-        if all(proj.get(k) for k in keys):
+        changed = False
+        for key in trust_keys(path, home):
+            proj = projects.setdefault(key, {})
+            if all(proj.get(k) for k in keys):
+                continue
+            for k in keys:
+                proj[k] = True
+            changed = True
+        if not changed:
             return "already"
-        for k in keys:
-            proj[k] = True
         tmp = cfg + ".agent-bus-tmp"
         with open(tmp, "w") as fh:
             json.dump(data, fh, indent=2)
@@ -3082,6 +3129,38 @@ def trust_folder(path, home=None, imports=False):
         return "trusted"
     except (OSError, TypeError, AttributeError):
         return "failed"
+
+
+def prepare_start(cwd, home=None):
+    """The one trust step for every start of Claude on this machine (handoff tab, resume tab). Returns (folder, note).
+    ~, "/" and ~/.claude: start in the area folder instead (no note). A recorded folder that is gone: the area
+    folder (the AREA_ROOTS folder the old path was under; default the first one) and a note for the first prompt.
+    Then trust_folder on the folder (a no-op outside TRUST_ROOTS). Never raises."""
+    home = home or os.path.expanduser("~")
+    rhome = os.path.realpath(home)
+    area = os.path.join(home, AREA_ROOTS[0])
+    real = os.path.realpath(cwd) if cwd and os.path.isabs(cwd) else ""
+    for n in AREA_ROOTS:
+        r = os.path.realpath(os.path.join(home, n))
+        if real == r or real.startswith(r + os.sep):
+            area = os.path.join(home, n)
+            break
+    note = ""
+    if not real or real in (rhome, "/") or real.startswith(os.path.join(rhome, ".claude") + os.sep):
+        folder = area
+    elif not os.path.isdir(real):
+        folder = area
+        note = (f"Nota del bus: tu carpeta {cwd} ya no existía. Empecé en {area}. "
+                "Si necesitas ese repo o worktree, créalo otra vez antes de editar.\n\n")
+    else:
+        folder = cwd
+    if folder == area:
+        os.makedirs(folder, exist_ok=True)
+    try:
+        trust_folder(folder, home)
+    except Exception as e:  # a trust failure must never stop a start
+        log_line(f"trust {folder}: {type(e).__name__}: {e}")
+    return folder, note
 
 
 def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
@@ -4610,7 +4689,8 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
         return wake_remote(c, sid, s, wait_rows, ready_timeout, poll, note=MOVE_NOTE)
     if s:
         log_line(f"resume {sid[:8]} on the laptop: {why}")
-    cwd = (s["cwd"] if s and s["cwd"] else os.path.expanduser("~/work"))
+    cwd, folder_gone = prepare_start(s["cwd"] if s else None)  # the one trust step (prepare_start)
+    prefix = f"cd {shlex_quote(cwd)} && " if folder_gone or not (s and s["cwd"]) or os.path.realpath(cwd) != os.path.realpath(s["cwd"]) else ""
     label = "0"  # herdr-renumber sets the position number
     res = herdr_json("tab", "create", "--workspace", work_space(), "--cwd", cwd, "--label", label, "--no-focus")
     tab = (res.get("tab") or {}).get("tab_id")
@@ -4629,15 +4709,9 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
     # Read again: a wait met since wake() listed them goes in too. Waits that do not fit stay met (not cut).
     text, summ, rows = fitted_wake_text(c, met_waits(c, sid) or wait_rows, WAKE_PROMPT_CAP)
     w = rows[0]
-    text = wake_prompt(text, WAKE_PROMPT_CAP)
+    text = wake_prompt(folder_gone + text, WAKE_PROMPT_CAP)
     # The wake text is the initial prompt argument. Do not type it later: a trust question
     # would take the Enter key and exit Claude. Never answer that question here.
-    # A session from the home folder resumes from ~/work (trusted); resume finds it by id.
-    work = os.path.expanduser("~/work")
-    # The same for a session that started inside ~/.claude (2026-11-20: a memory folder; Claude did not start there).
-    real, home = os.path.realpath(cwd), os.path.realpath(os.path.expanduser("~"))
-    odd = real == home or real.startswith(os.path.join(home, ".claude") + os.sep)
-    prefix = f"cd {shlex_quote(work)} && " if odd else ""
     got = start_in_pane(pane, f"{prefix}claude --resume {sid} {shlex_quote(text)}", f"--resume {sid}",
                         ready_timeout, poll)
     told = None  # one card per wake: each wake starts a new Claude, so its question is a new one

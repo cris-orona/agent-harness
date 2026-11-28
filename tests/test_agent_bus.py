@@ -4569,6 +4569,104 @@ class TrustFolderTest(unittest.TestCase):
         self.assertTrue(trust and new and trust[0] < new[0], cmds)
 
 
+class FolderTrustStartTest(unittest.TestCase):
+    """One trust step (prepare_start) for every start. The trust roots and the area roots are set per test."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = os.path.realpath(self.tmp.name)
+        self.cfg = os.path.join(self.home, '.claude.json')
+        self.saved = (bus.TRUST_ROOTS, bus.AREA_ROOTS)
+        bus.TRUST_ROOTS = ('work', 'personal', 'extra')
+        bus.AREA_ROOTS = ('work', 'personal')
+
+    def tearDown(self):
+        bus.TRUST_ROOTS, bus.AREA_ROOTS = self.saved
+        self.tmp.cleanup()
+
+    def keys(self):
+        if not os.path.exists(self.cfg):
+            return {}
+        with open(self.cfg) as fh:
+            return {k: v.get('hasTrustDialogAccepted') for k, v in json.load(fh).get('projects', {}).items()}
+
+    def mk(self, *parts):
+        p = os.path.join(self.home, *parts)
+        os.makedirs(p, exist_ok=True)
+        return p
+
+    def git(self, cwd, *a):
+        subprocess.run(['git', '-C', cwd, '-c', 'user.email=a@b', '-c', 'user.name=a', *a], check=True, capture_output=True)
+
+    def test_a_folder_made_again_with_no_entry_is_trusted(self):
+        d = self.mk('work', 'repo', '.worktrees', 'x')
+        with open(self.cfg, 'w') as fh:
+            json.dump({'keep': 1, 'projects': {'/other': {'a': 1}}}, fh)
+        folder, note = bus.prepare_start(d, self.home)
+        self.assertEqual((folder, note), (d, ''))
+        self.assertTrue(self.keys()[d])
+        with open(self.cfg) as fh:
+            self.assertEqual(json.load(fh)['keep'], 1)
+
+    def test_a_start_in_the_home_folder_goes_to_work(self):
+        folder, note = bus.prepare_start(self.home, self.home)
+        self.assertEqual(folder, os.path.join(self.home, 'work'))
+        self.assertEqual(note, '')
+        self.assertNotIn(self.home, self.keys())
+        self.assertEqual(bus.prepare_start('/', self.home)[0], os.path.join(self.home, 'work'))
+        self.assertEqual(bus.trust_folder(self.home, self.home), 'refused')
+
+    def test_a_new_repo_is_trusted_by_its_git_root(self):
+        repo = self.mk('work', 'newrepo')
+        self.git(repo, 'init', '-q')
+        sub = self.mk('work', 'newrepo', 'src')
+        bus.prepare_start(sub, self.home)
+        k = self.keys()
+        self.assertTrue(k[repo] and k[sub])
+
+    def test_other_trust_roots_are_trusted_and_others_never(self):
+        for n in ('personal', 'extra'):
+            d = self.mk(n)
+            self.assertEqual(bus.prepare_start(d, self.home), (d, ''))
+            self.assertTrue(self.keys()[d], n)
+        out = self.mk('elsewhere', 'x')
+        self.assertEqual(bus.prepare_start(out, self.home), (out, ''))
+        self.assertEqual(bus.trust_folder(out, self.home), 'refused')
+        self.assertNotIn(out, self.keys())
+
+    def test_a_worktree_writes_both_keys(self):
+        main = self.mk('work', 'repo')
+        self.git(main, 'init', '-q')
+        self.git(main, 'commit', '-q', '--allow-empty', '-m', 'x')
+        wt = os.path.join(main, '.worktrees', 'feat')
+        self.git(main, 'worktree', 'add', '-q', '-b', 'feat', wt)
+        bus.prepare_start(wt, self.home)
+        k = self.keys()
+        self.assertTrue(k[wt] and k[main], k)
+
+    def test_a_worktree_of_a_repo_outside_the_roots_does_not_trust_that_repo(self):
+        main = self.mk('elsewhere', 'repo')
+        self.git(main, 'init', '-q')
+        self.git(main, 'commit', '-q', '--allow-empty', '-m', 'x')
+        wt = self.mk('work', 'repo-wt')
+        os.rmdir(wt)
+        self.git(main, 'worktree', 'add', '-q', '-b', 'feat', wt)
+        bus.prepare_start(wt, self.home)
+        self.assertEqual(set(self.keys()), {wt})
+
+    def test_a_missing_folder_starts_in_the_area_with_a_note(self):
+        gone = os.path.join(self.home, 'personal', 'old', 'x')
+        folder, note = bus.prepare_start(gone, self.home)
+        self.assertEqual(folder, os.path.join(self.home, 'personal'))
+        self.assertIn(gone, note)
+        self.assertTrue(self.keys()[os.path.join(self.home, 'personal')])
+        folder, note = bus.prepare_start(os.path.join(self.home, 'elsewhere', 'y'), self.home)
+        self.assertEqual(folder, os.path.join(self.home, 'work'))
+        self.assertTrue(note)
+
+    def test_the_default_roots_are_work_only(self):
+        self.assertEqual(self.saved, (('work',), ('work',)))
+
+
 class TrustImportsTest(unittest.TestCase):
     def test_imports_are_accepted_only_when_asked(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4801,6 +4899,26 @@ class ServerStartDirTest(unittest.TestCase):
         self.assertTrue(all(c.startswith('[ -d ') for c in self.cmds), self.cmds)
         self.assertFalse(any('mkdir' in c or ' trust ' in c for c in self.cmds), self.cmds)
         self.assertFalse(os.path.exists(self.cfg))
+
+    def test_an_existing_trusted_root_folder_is_kept_and_trusted(self):
+        """A folder in another trusted root gets the trust call on a server start too."""
+        saved, env = bus.TRUST_ROOTS, os.environ.get('AGENT_BUS_TRUST_ROOTS')
+        bus.TRUST_ROOTS = ('work', 'extra')
+        os.environ['AGENT_BUS_TRUST_ROOTS'] = 'work,extra'   # the trust command runs in a child process
+        try:
+            d = os.path.join(self.home, 'extra')
+            os.makedirs(d)
+            self.assertEqual(bus.server_start_dir(d), (shlex.quote(d), ''))
+            self.assertTrue(self.trusted(d))
+            self.assertEqual(self.cmds[-1], f'[ -d {shlex.quote(d)} ] && {{ "$HOME/.local/bin/agent-bus" trust '
+                                            f'{shlex.quote(d)} >/dev/null 2>&1; echo here; }}')
+            self.assertFalse(any('mkdir' in c for c in self.cmds), self.cmds)
+        finally:
+            bus.TRUST_ROOTS = saved
+            if env is None:
+                os.environ.pop('AGENT_BUS_TRUST_ROOTS', None)
+            else:
+                os.environ['AGENT_BUS_TRUST_ROOTS'] = env
 
     def test_a_missing_outside_folder_starts_in_work(self):
         gone = [os.path.join(self.home, 'gone'), os.path.join(self.home, 'work-evil', 'x'),
