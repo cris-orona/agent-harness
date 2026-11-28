@@ -6484,6 +6484,7 @@ class NoTranscriptWakeTest(BusBase):
                                         (A,)).fetchone()[0], 0)
         ev = self.c.execute("SELECT data FROM events WHERE session_id=? AND type='wake-no-transcript'", (A,)).fetchall()
         self.assertEqual([json.loads(r['data']) for r in ev], [{'cwd': self.VM, 'cancelled': 2}])
+        self.assertIsNone(self.c.execute("SELECT parked_at FROM sessions WHERE session_id=?", (A,)).fetchone()[0])
         lines = self.router_lines()  # the met Slack wait only; the open time wait carries no message
         self.assertEqual(len(lines), 1, lines)
         self.assertIn(f'session {A} has no transcript on this machine', lines[0])
@@ -6545,6 +6546,22 @@ class NoTranscriptWakeTest(BusBase):
         self.assertEqual(self.cards, [])
         self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE session_id=? AND type='wake-no-transcript'",
                                         (A,)).fetchone()[0], 1)
+        parked = lambda: self.c.execute("SELECT parked_at FROM sessions WHERE session_id=?", (A,)).fetchone()[0]
+        self.assertIsNone(parked())  # the stop leaves it closed, not «parked» with no wait
+        # a second answer later: the same way to the router, and the row is not left parked
+        did2, _ = bus.delivery_add(self.c, A, 'Polar (info): your request 0f1e2d3c4b5a', ref='polar:0f1e2d3c4b5a',
+                                   wait='polar:0f1e2d3c4b5a', source='polar')
+        row2 = lambda: dict(self.c.execute('SELECT * FROM deliveries WHERE id=?', (did2,)).fetchone())
+        for _ in range(3):
+            if row2()['done_at']:
+                break
+            bus.delivery_try(self.c, row2())
+        self.assertIsNotNone(row2()['done_at'])
+        lines = self.router_lines()
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn(f'agent-bus deliver {did2} (polar) for session {A}', lines[1])
+        self.assertIsNone(parked())
+        self.assertEqual((self.started(calls), self.cards), ([], []))
 
 
 class SessionStateTest(BusBase):
@@ -6859,6 +6876,8 @@ class AgentMachineTest(BusBase):
         self.assertEqual(self.open_waits(), 0)
         ev = self.c.execute("SELECT data FROM events WHERE session_id=? AND type='wake-agent-machine'", (A,)).fetchall()
         self.assertEqual([json.loads(r['data']) for r in ev], [{'cwd': self.VM, 'cancelled': 2, 'host': self.LABEL}])
+        # no wait is left to wake it: the row is not «parked» any more
+        self.assertIsNone(self.c.execute("SELECT parked_at FROM sessions WHERE session_id=?", (A,)).fetchone()[0])
         lines = self.router_lines()
         self.assertEqual(len(lines), 1, lines)
         self.assertIn('met wait person:alex is cancelled', lines[0])

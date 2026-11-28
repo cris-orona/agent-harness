@@ -4349,13 +4349,15 @@ def resume_stop(c, sid, s, etype, why, skip=None):
     on an agent machine). Returns the message. A delivery that met one of these waits goes to the router at its next
     try (its wait is cancelled). A met wait with no delivery (a Slack or mail message that match-slack met: its
     delivery closed as «its resume will have it») gets its own router line here, so the message is not lost.
-    `skip`: the id of a met wait whose text reaches the router another way (the delivery of that same message)."""
+    `skip`: the id of a met wait whose text reaches the router another way (the delivery of that same message).
+    The session is not parked after this (as `unpark`): no wait is left to wake it."""
     cwd = (s["cwd"] if s else "") or ""
     with c:
         met = c.execute("SELECT * FROM waits WHERE session_id=? AND met_at IS NOT NULL AND cancelled_at IS NULL "
                         "AND woken_at IS NULL AND delivery_id IS NULL ORDER BY id", (sid,)).fetchall()
         n = c.execute("UPDATE waits SET cancelled_at=? WHERE session_id=? AND cancelled_at IS NULL AND woken_at IS NULL",
                       (now(), sid)).rowcount
+        c.execute("UPDATE sessions SET parked_at=NULL WHERE session_id=? AND parked_at IS NOT NULL", (sid,))
         quiet = etype == "deliver-agent-machine" and not n  # one more message for it: the router line says enough
         if not quiet:
             event(c, sid, etype, {"cwd": cwd, "cancelled": n, **({"host": s["host"]} if s and not bus_machine(s["host"]) else {})})
