@@ -2228,7 +2228,11 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
     # The predecessor's recorded model (a [difícil] task) wins over the about line; the new session records it too.
     model, rec = successor_model(c, old, base_m)
     log_swap(model, old, new)
-    record_model(c, new, rec, ran=(open_model(model) if model else None))
+    # The `ran` marker means «Fable at its limit» to resume_flag. It is written only when the session starts on its
+    # own record's model. An env override to another model (or to no flag) writes no marker: a marker there would
+    # move the session to the record's model on the first resume after the override is gone. The Stop hook records
+    # the model it really runs.
+    record_model(c, new, rec, ran=(open_model(rec) if same_model(model, rec) else None))
     if s["host"] and s["host"] != "local":
         return handoff_spawn_remote(c, old, new, s, text, ready_timeout, poll, model=model)
     ns = c.execute("SELECT * FROM sessions WHERE session_id=?", (new,)).fetchone()

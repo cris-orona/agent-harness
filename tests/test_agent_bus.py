@@ -5975,6 +5975,47 @@ class FreshWakeTest(BusBase):
     def last_model(self, sid):
         return bus.model_event(self.c, sid)
 
+    def test_handoff_with_an_env_override_writes_no_ran_marker(self):
+        """A marker from an override would read as «Fable at its limit»: the first resume with the override gone
+        would move the sonnet session to fable. The Stop hook records the real model; the resume has no flag."""
+        self.parked(120)
+        self.cli('register', '--session', A, '--model', 'fable')
+        bus._FULL.clear(); bus._FULL['fable'] = False
+        with mock.patch.dict(os.environ, {'AGENT_TASK_MODEL': 'sonnet'}):
+            res = bus.wake(self.c, 2)
+        self.assertTrue(res[0].startswith('ok'), res)
+        run = self.runs()[0]
+        self.assertIn('--model sonnet ', run)
+        new = self.new_of(run)
+        self.assertEqual(self.last_model(new), {'model': 'fable'})
+        self.say(new, ('claude-sonnet-5-5', {}))
+        payload = {'hook_event_name': 'Stop', 'session_id': new, 'transcript_path': bus.transcript_file(new)}
+        bus.hook(json.dumps(payload), c=self.c)
+        self.assertEqual(bus.recorded_model(self.c, new), 'claude-sonnet-5-5')
+        self.assertEqual(bus.resume_flag(self.c, new), '')
+
+    def test_handoff_with_an_empty_env_override_writes_no_ran_marker(self):
+        self.parked(120)
+        self.cli('register', '--session', A, '--model', 'fable')
+        bus._FULL.clear(); bus._FULL['fable'] = True
+        with mock.patch.dict(os.environ, {'AGENT_TASK_MODEL': ''}):
+            res = bus.wake(self.c, 2)
+        self.assertTrue(res[0].startswith('ok'), res)
+        run = self.runs()[0]
+        self.assertNotIn('--model', run)
+        self.assertEqual(self.last_model(self.new_of(run)), {'model': 'fable'})
+
+    def test_handoff_with_an_env_override_to_the_same_model_marks_the_limit(self):
+        self.parked(120)
+        self.cli('register', '--session', A, '--model', 'fable')
+        bus._FULL.clear(); bus._FULL['fable'] = True
+        with mock.patch.dict(os.environ, {'AGENT_TASK_MODEL': 'fable'}):
+            res = bus.wake(self.c, 2)
+        self.assertTrue(res[0].startswith('ok'), res)
+        run = self.runs()[0]
+        self.assertIn('--model opus ', run)
+        self.assertEqual(self.last_model(self.new_of(run)), {'model': 'fable', 'ran': 'opus'})
+
     def test_handoff_at_the_fable_limit_keeps_fable_and_marks_ran(self):
         self.parked(120)
         self.cli('register', '--session', A, '--model', 'fable')
