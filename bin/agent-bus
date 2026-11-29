@@ -54,8 +54,10 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       resume would rewrite the whole conversation. Event fresh-pending before the start (the new id), fresh_wake
       when the move is written. No note, the old session runs, or an error before the start: the old --resume.
   Sessions the harness starts get --model opus (--model fable when the text has [difícil], [dificil] or [fable]).
-      Env AGENT_TASK_MODEL sets another model; AGENT_TASK_MODEL= (empty) passes no --model. The choice is recorded
-      (event model; `register --model M`), and a handoff or fresh wake reuses the predecessor's recorded model.
+      Env AGENT_TASK_MODEL sets another model; AGENT_TASK_MODEL= (empty) passes no --model. The launcher records
+      its choice (event model; `register --model M`). The Stop hook, park and handoff also record the model the
+      session really runs (last non-subagent assistant line of its transcript), so a hand start or a /model change
+      counts. A handoff, a fresh wake and a `claude --resume` use that record; the rule above is the last fallback.
   agent-bus match-slack < inbox-lines.jsonl | due | wake [--max 2] [--session ID]
   agent-bus stage SESSION [--wait-close S]   (laptop: park and SessionEnd start it; copies the transcript and records
       whether server may resume the session itself; server wakes a staged laptop session with the laptop away)
@@ -190,7 +192,7 @@ def model_flag(text=""):
 
 def recorded_model(c, sid):
     """The model recorded for a harness-started session (its last `model` event), or None."""
-    if not sid:
+    if not sid or c is None:
         return None
     row = c.execute("SELECT data FROM events WHERE session_id=? AND type='model' ORDER BY rowid DESC LIMIT 1",
                     (sid,)).fetchone()
@@ -201,13 +203,88 @@ def recorded_model(c, sid):
     return m.strip() if isinstance(m, str) and m.strip() else None
 
 
+MODEL_FAMILIES = ("fable", "opus", "sonnet", "haiku")
+
+
+def model_family(m):
+    """The family of a model alias or id: `fable` for `fable` and `claude-fable-5-2`. Else the lower-case text."""
+    low = (m or "").strip().lower()
+    return next((f for f in MODEL_FAMILIES if f in low), low)
+
+
+def same_model(a, b):
+    return bool(a) and bool(b) and model_family(a) == model_family(b)
+
+
+def observed_model(path, windows=(256 * 1024, 4 * 1024 * 1024)):
+    """The model a session really runs: `message.model` of the last assistant line of its transcript that is not a
+    sidechain (subagent) line and not `<synthetic>`. Reads only the end of the file. None when there is none."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            for win in windows:
+                fh.seek(max(0, size - win))
+                lines = fh.read().split(b"\n")
+                if size > win:
+                    lines = lines[1:]  # the first line of a window may be cut
+                for raw in reversed(lines):
+                    try:
+                        d = json.loads(raw)
+                    except ValueError:
+                        continue
+                    m = d.get("message") if isinstance(d, dict) else None
+                    if not isinstance(m, dict) or d.get("isSidechain") or m.get("role") != "assistant":
+                        continue
+                    name = m.get("model")
+                    if isinstance(name, str) and name.strip() and name != "<synthetic>":
+                        return name.strip()
+                if size <= win:
+                    break
+    except (OSError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def observe_model(c, sid, path=None, model=None):
+    """Record the model the session really runs (a `model` event), only when it is not the recorded one. The
+    launcher's record can be stale (a hand start, a /model change). Never raises: a failure records nothing."""
+    try:
+        m = model or observed_model(path or transcript_file(sid))
+        if m and sid and not same_model(recorded_model(c, sid), m):
+            with c:
+                event(c, sid, "model", {"model": m, "observed": True})
+        return m
+    except Exception as e:
+        log_line(f"observe model {str(sid)[:8]}: {type(e).__name__}: {e}")
+        return None
+
+
 def successor_model(c, old, text=""):
-    """(model to pass, model to record) for a session that continues `old` (handoff, fresh wake). The recorded
-    choice is the one of `old` when it has one (a [difícil] task stays on fable along the chain), else the rule on
-    `text`. Env AGENT_TASK_MODEL still wins for the flag (empty: none); it is never recorded."""
+    """(model to pass, model to record) for a session that continues `old` (handoff, fresh wake). The model `old`
+    really runs wins (its transcript, else its last record: a [difícil] task stays on fable along the chain). Only
+    a session with neither gets the rule on `text`. Env AGENT_TASK_MODEL still wins for the flag (empty: none); it
+    is never recorded."""
+    observe_model(c, old)
     rec = recorded_model(c, old) or task_model(text, use_env=False)
     env = os.environ.get("AGENT_TASK_MODEL")
     return (env.strip() if env is not None else rec), rec
+
+
+def resume_flag(c, sid):
+    """`--model <m> ` for a `claude --resume` of `sid`: the model the session really runs (its record), so the
+    resume does not fall back to the default of the host. "" when there is no record. Env AGENT_TASK_MODEL wins
+    (empty: none), as for a start. Fable at its limit gives opus, with a log line."""
+    env = os.environ.get("AGENT_TASK_MODEL")
+    m = env.strip() if env is not None else recorded_model(c, sid)
+    log_swap(m, sid, sid)
+    return flag_of(m)
+
+
+def log_swap(model, old, new):
+    """A continuation that opens on opus because the Fable weekly limit is used up: say so, with both ids."""
+    if model and open_model(model) != model:
+        log_line(f"continuation {str(old)[:8]} -> {str(new)[:8]}: recorded {model}, started on opus "
+                 f"(the Fable weekly limit is used up)")
 
 
 SCHEMA = """
@@ -852,6 +929,14 @@ def client_hook(argv):
             raw = json.dumps(p, ensure_ascii=False)
     except ValueError:
         return
+    if isinstance(p, dict) and p.get("hook_event_name") == "Stop" and p.get("transcript_path"):
+        try:  # the transcript is on this machine: read the model here and send it with the line
+            m = observed_model(p["transcript_path"])
+            if m:
+                p["observed_model"] = m
+                raw = json.dumps(p, ensure_ascii=False)
+        except Exception:
+            pass
     label = None if flag(argv, "--host") else machine_label()
     if label:  # an agent machine: its own host value and its git fields; no Herdr pane, no stage copy (not the laptop)
         argv = list(argv) + ["--host", label]
@@ -1430,6 +1515,12 @@ def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
             touch(c, sid, t)
             if host:
                 c.execute("UPDATE sessions SET host=? WHERE session_id=?", (host, sid))
+            if ev == "Stop":  # end of a turn: the model the session runs now (a /model change shows here)
+                m = p.get("observed_model")
+                if not m and "observed_model" not in p and (not host or runs_here(host)):
+                    m = observed_model(p.get("transcript_path") or "")
+                if m:
+                    observe_model(c, sid, model=m)
         elif ev == "PostToolUse":
             touch(c, sid, t)
             if host:
@@ -1929,6 +2020,7 @@ def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=Fals
         return 2, ("agent-bus: refused. Say where the initiative stands before you park: "
                    f"agent-bus initiative note {due[0]} --text \"<done, left, who has the next step>\" "
                    "--state waiting --waits \"<who or what>\"")
+    observe_model(c, sid)  # the model the session runs now; a wake or handoff of it reuses it
     t = now()
     with c:
         if not auto:  # an automatic park is not a turn of the session: last_seen stays
@@ -2010,6 +2102,7 @@ def handoff(c, sid, about, note, new_sid=None, allow_dirty=False, spawn=True):
     if not note.strip():
         return 2, "agent-bus: handoff needs a note (--note-file -). Write the state now, the next step and the open asks."
     new = new_sid or str(uuid.uuid4())
+    observe_model(c, sid)  # this runs inside the session: its transcript is here
     t = now()
     with c:
         touch(c, sid)
@@ -2062,6 +2155,7 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
     base_m = handoff_prompt(s["title"], old) + " " + (model_extra or "")  # not the wake reason: it may quote a message
     # The predecessor's recorded model (a [difícil] task) wins over the about line; the new session records it too.
     model, rec = successor_model(c, old, base_m)
+    log_swap(model, old, new)
     if rec and recorded_model(c, new) != rec:
         with c:
             event(c, new, "model", {"model": rec})
@@ -3470,7 +3564,7 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
     name = "task-w" + sid[:8]
     cwd = s["cwd"] if s["cwd"] and s["cwd"].startswith("/") else None
     inner = ('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin" POLAR_SESSION_ID=%s '
-             '"$HOME/.local/bin/claude" --resume %s') % (sid, sid)
+             '"$HOME/.local/bin/claude" --resume %s%s') % (sid, sid, (" " + resume_flag(c, sid).strip()).rstrip())
     rc, _ = ssh(f"{SERVER_TMUX} has-session -t '={name}' 2>/dev/null")
     existed = rc == 0
     if not existed:  # a folder that is not trusted would stop at the trust question: no text could be typed
@@ -5032,7 +5126,7 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
     text = with_date_tail(c, sid, folder_gone + text, WAKE_PROMPT_CAP)
     # The wake text is the initial prompt argument. Do not type it later: a trust question
     # would take the Enter key and exit Claude. Never answer that question here.
-    got = start_in_pane(pane, f"{prefix}claude --resume {sid} {shlex_quote(text)}", f"--resume {sid}",
+    got = start_in_pane(pane, f"{prefix}claude --resume {sid} {resume_flag(c, sid)}{shlex_quote(text)}", f"--resume {sid}",
                         ready_timeout, poll)
     told = None  # one card per wake: each wake starts a new Claude, so its question is a new one
     if got == "trust":

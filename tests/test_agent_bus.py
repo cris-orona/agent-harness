@@ -5111,6 +5111,7 @@ class FreshWakeTest(BusBase):
     def setUp(self):
         super().setUp()
         self.with_transcripts()
+        self.addCleanup(lambda full=dict(bus._FULL): (bus._FULL.clear(), bus._FULL.update(full)))
         self.saved = {k: getattr(bus, k) for k in self.PATCHED}
         self.saved_fresh = bus.FRESH_AFTER_S
         self.saved_env = {k: os.environ.pop(k, None) for k in self.ENV}
@@ -5833,6 +5834,141 @@ class FreshWakeTest(BusBase):
         run = self.runs()[0]
         self.assertIn('--model opus ', run)
         self.assertEqual(bus.recorded_model(self.c, self.new_of(run)), 'opus')
+
+    # ---- the model a session really runs (transcript), not only the launcher's record ----
+    def say(self, sid, *lines):
+        """Append transcript lines of `sid`: ('model', extra dict) is an assistant line."""
+        with open(bus.transcript_file(sid), 'a') as fh:
+            for m, extra in lines:
+                d = {'type': 'assistant', 'message': {'role': 'assistant', 'model': m}}
+                d.update(extra)
+                fh.write(json.dumps(d) + '\n')
+            fh.write(json.dumps({'type': 'user', 'message': {'role': 'user', 'content': 'hi'}}) + '\n')
+
+    def models(self, sid=A):
+        return [json.loads(r['data'])['model'] for r in
+                self.c.execute("SELECT data FROM events WHERE session_id=? AND type='model' ORDER BY rowid", (sid,))]
+
+    def test_observed_model_ignores_sidechain_and_synthetic_lines(self):
+        self.say(A, ('claude-fable-5-2', {}), ('claude-haiku-5', {'isSidechain': True}), ('<synthetic>', {}))
+        self.assertEqual(bus.observed_model(bus.transcript_file(A)), 'claude-fable-5-2')
+        self.assertIsNone(bus.observed_model(bus.transcript_file(B)) if os.path.exists(bus.transcript_file(B)) else None)
+        self.assertIsNone(bus.observed_model(os.path.join(self.tmp.name, 'missing.jsonl')))
+        open(bus.transcript_file(B), 'w').write('not json\n{"type": "user"}\n')
+        self.assertIsNone(bus.observed_model(bus.transcript_file(B)))
+
+    def test_observed_model_reads_the_tail_of_a_big_file(self):
+        self.say(A, ('claude-opus-5-5', {}))
+        with open(bus.transcript_file(A), 'a') as fh:  # far more than the first window, no assistant line
+            fh.write(json.dumps({'type': 'user', 'message': {'role': 'user', 'content': 'x' * 400000}}) + '\n')
+        self.assertEqual(bus.observed_model(bus.transcript_file(A)), 'claude-opus-5-5')
+        self.say(A, ('claude-fable-5-2', {}))
+        self.assertEqual(bus.observed_model(bus.transcript_file(A)), 'claude-fable-5-2')
+
+    def test_803df235_observed_model_wins_over_the_stale_launcher_record(self):
+        """2026-11-28: the bus said opus, the owner had switched to Fable with /model; the wake started on opus."""
+        self.parked(120)
+        self.cli('register', '--session', A, '--model', 'opus')
+        self.say(A, ('claude-fable-5-2', {}))
+        bus._FULL.clear(); bus._FULL['fable'] = False
+        res = bus.wake(self.c, 2)
+        self.assertTrue(res[0].startswith('ok'), res)
+        run = self.runs()[0]
+        self.assertIn('--model claude-fable-5-2 ', run)
+        self.assertEqual(bus.recorded_model(self.c, self.new_of(run)), 'claude-fable-5-2')
+
+    def test_hand_started_session_hands_off_on_its_transcript_model(self):
+        self.say(A, ('claude-fable-5-2', {}))
+        bus._FULL.clear(); bus._FULL['fable'] = False
+        self.assertEqual(bus.successor_model(self.c, A, 'x'), ('claude-fable-5-2', 'claude-fable-5-2'))
+        self.assertEqual(self.models(), ['claude-fable-5-2'])
+
+    def test_no_transcript_model_keeps_the_old_fallback(self):
+        self.assertEqual(bus.successor_model(self.c, A, 'x'), ('opus', 'opus'))
+        self.assertEqual(bus.successor_model(self.c, A, 'x [fable]'), ('fable', 'fable'))
+        self.assertEqual(self.models(), [])
+
+    def test_no_duplicate_model_event_when_the_model_did_not_change(self):
+        self.say(A, ('claude-fable-5-2', {}))
+        bus.observe_model(self.c, A)
+        bus.observe_model(self.c, A)
+        self.assertEqual(self.models(), ['claude-fable-5-2'])
+        self.say(A, ('claude-opus-5-5', {}))  # a /model change
+        bus.observe_model(self.c, A)
+        self.assertEqual(self.models(), ['claude-fable-5-2', 'claude-opus-5-5'])
+        self.cli('register', '--session', B, '--model', 'fable')  # the alias and the id are the same model
+        self.say(B, ('claude-fable-5-2', {}))
+        bus.observe_model(self.c, B)
+        self.assertEqual(self.models(B), ['fable'])
+
+    def test_alias_and_id_are_the_same_model_in_the_weekly_limit_swap(self):
+        self.assertTrue(bus.same_model('fable', 'claude-fable-5-2'))
+        self.assertFalse(bus.same_model('fable', 'claude-opus-5-5'))
+        self.assertFalse(bus.same_model('', 'fable'))
+        bus._FULL.clear(); bus._FULL['fable'] = True
+        self.assertEqual(bus.flag_of('claude-fable-5-2'), '--model opus ')
+        self.assertEqual(bus.flag_of('claude-opus-5-5'), '--model claude-opus-5-5 ')
+        bus._FULL['fable'] = False
+        self.assertEqual(bus.flag_of('claude-fable-5-2'), '--model claude-fable-5-2 ')
+
+    def test_swap_on_a_continuation_logs_both_session_ids(self):
+        bus._FULL.clear(); bus._FULL['fable'] = True
+        with mock.patch.object(bus, 'log_line') as ll:
+            bus.log_swap('claude-fable-5-2', A, NEW)
+        self.assertTrue(any(A[:8] in c.args[0] and NEW[:8] in c.args[0] and 'opus' in c.args[0] for c in ll.call_args_list))
+        with mock.patch.object(bus, 'log_line') as ll:
+            bus.log_swap('claude-opus-5-5', A, NEW)
+        ll.assert_not_called()
+
+    def test_stop_hook_records_the_model_once(self):
+        self.say(A, ('claude-fable-5-2', {}))
+        payload = {'hook_event_name': 'Stop', 'session_id': A, 'transcript_path': bus.transcript_file(A)}
+        bus.hook(json.dumps(payload), c=self.c)
+        bus.hook(json.dumps(payload), c=self.c)
+        self.assertEqual(self.models(), ['claude-fable-5-2'])
+        bus.hook(json.dumps(dict(payload, observed_model='claude-opus-5-5')), c=self.c)  # read on the laptop
+        self.assertEqual(self.models(), ['claude-fable-5-2', 'claude-opus-5-5'])
+        bus.hook(json.dumps(dict(payload, transcript_path='/nope/x.jsonl')), c=self.c)  # a bad path never fails
+        self.assertEqual(len(self.models()), 2)
+
+    def test_park_and_handoff_record_the_model(self):
+        self.say(A, ('claude-fable-5-2', {}))
+        self.repo()
+        self.calls = self.fake_herdr()
+        code, msg = bus.park(self.c, A, ['person:Gerry'], 'x', 'note')
+        self.assertEqual(code, 0, msg)
+        self.assertEqual(self.models(), ['claude-fable-5-2'])
+        self.say(B, ('claude-opus-5-5', {}))
+        code, msg = bus.handoff(self.c, B, 'x', 'note', new_sid='n' * 8, allow_dirty=True, spawn=False)
+        self.assertEqual(code, 0, msg)
+        self.assertEqual(self.models(B), ['claude-opus-5-5'])
+
+    def test_resume_passes_the_recorded_model(self):
+        self.parked(10)
+        self.cli('register', '--session', A, '--model', 'fable')
+        bus._FULL.clear(); bus._FULL['fable'] = False
+        bus.wake(self.c, 2)
+        run = self.runs()[0]
+        self.assertTrue(run.startswith(f'claude --resume {A} --model fable '), run)
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='fresh_wake'").fetchone()[0], 0)
+
+    def test_resume_at_the_fable_limit_gets_opus(self):
+        self.parked(10)
+        self.cli('register', '--session', A, '--model', 'claude-fable-5-2')
+        bus._FULL.clear(); bus._FULL['fable'] = True
+        bus.wake(self.c, 2)
+        self.assertTrue(self.runs()[0].startswith(f'claude --resume {A} --model opus '), self.runs()[0])
+
+    def test_remote_resume_passes_the_recorded_model(self):
+        self.remote(10)
+        self.cli('register', '--session', A, '--model', 'claude-fable-5-2')
+        bus._FULL.clear(); bus._FULL['fable'] = False
+        try:
+            bus.wake(self.c, 2)
+        finally:
+            bus.deliver_tmux = self.saved_dt
+        new_cmd = [c for c in self.cmds if 'new-session' in c][0]
+        self.assertIn(f'--resume {A} --model claude-fable-5-2', new_cmd)
 
     def test_register_model_records_once(self):
         self.cli('register', '--session', A, '--model', 'fable')
