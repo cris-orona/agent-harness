@@ -42,7 +42,8 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus park --session ID --auto [--pane P] --about TEXT   (the task runner: park a quiet session on its open Polar cards; no
                                    --wait, no note, no worktree check; exit 3 = not parked)
   agent-bus meet <kind> <key> --summary TEXT [--session ID] [--add]   (--add: also for a parked session with no such wait)
-  agent-bus session SESSION   (one session row as JSON)
+  agent-bus session SESSION   (one session row as JSON, with `model`: its recorded model)
+  agent-bus resume-flag SESSION   (prints the `--model M` a claude --resume of it gets; an empty line: none)
   agent-bus meet task <taskid> --summary TEXT --session ID --add   (Polar task for a parked session; then wake)
   agent-bus handoff --note-file - [--about "<line>"] [--allow-dirty]   (long session: continue as a NEW session from the note)
   agent-bus waits [--open] | unpark SESSION | note [SESSION]
@@ -58,6 +59,8 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       its choice (event model; `register --model M`). The Stop hook, park and handoff also record the model the
       session really runs (last non-subagent assistant line of its transcript), so a hand start or a /model change
       counts. A handoff, a fresh wake and a `claude --resume` use that record; the rule above is the last fallback.
+      At the Fable weekly limit the session starts on opus but its record stays the wanted model, with a `ran`
+      marker (`register --model M --ran R`), so the chain returns to fable after the reset. `resume-flag` prints it.
   agent-bus match-slack < inbox-lines.jsonl | due | wake [--max 2] [--session ID]
   agent-bus stage SESSION [--wait-close S]   (laptop: park and SessionEnd start it; copies the transcript and records
       whether server may resume the session itself; server wakes a staged laptop session with the laptop away)
@@ -190,17 +193,39 @@ def model_flag(text=""):
     return flag_of(task_model(text))
 
 
-def recorded_model(c, sid):
-    """The model recorded for a harness-started session (its last `model` event), or None."""
+def model_event(c, sid):
+    """The data of the last `model` event of `sid` (`model`, maybe `ran`), or {}. Never raises on bad JSON."""
     if not sid or c is None:
-        return None
+        return {}
     row = c.execute("SELECT data FROM events WHERE session_id=? AND type='model' ORDER BY rowid DESC LIMIT 1",
                     (sid,)).fetchone()
     try:
-        m = (json.loads(row["data"] or "{}") or {}).get("model") if row else None
+        d = json.loads(row["data"] or "{}") if row else {}
     except (ValueError, TypeError, AttributeError):
-        m = None
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def recorded_model(c, sid):
+    """The model recorded for a harness-started session (its last `model` event), or None."""
+    m = model_event(c, sid).get("model")
     return m.strip() if isinstance(m, str) and m.strip() else None
+
+
+def record_model(c, sid, model, ran=None):
+    """Record the model a launcher chose for `sid`. `ran` is what it really runs when that is another model (opus
+    at the Fable weekly limit): the record stays the wanted model. A new event only when the pair changed."""
+    model = (model or "").strip()
+    if not model or not sid:
+        return
+    data = {"model": model}
+    ran = (ran or "").strip()
+    if ran and not same_model(ran, model):
+        data["ran"] = ran
+    last = model_event(c, sid)
+    if not (same_model(last.get("model"), model) and last.get("ran") == data.get("ran")):
+        with c:
+            event(c, sid, "model", data)
 
 
 MODEL_FAMILIES = ("fable", "opus", "sonnet", "haiku")
@@ -250,7 +275,8 @@ def observe_model(c, sid, path=None, model=None):
     launcher's record can be stale (a hand start, a /model change). Never raises: a failure records nothing."""
     try:
         m = model or observed_model(path or transcript_file(sid))
-        if m and sid and not same_model(recorded_model(c, sid), m):
+        last = model_event(c, sid) if m and sid else {}
+        if m and sid and not same_model(last.get("model"), m) and not same_model(last.get("ran"), m):
             with c:
                 event(c, sid, "model", {"model": m, "observed": True})
         return m
@@ -274,8 +300,13 @@ def resume_flag(c, sid):
     """`--model <m> ` for a `claude --resume` of `sid`: the model the session really runs (its record), so the
     resume does not fall back to the default of the host. "" when there is no record. Env AGENT_TASK_MODEL wins
     (empty: none), as for a start. Fable at its limit gives opus, with a log line."""
+    observe_model(c, sid)  # first: the transcript wins over a stale record (never raises)
+    rec = recorded_model(c, sid)
     env = os.environ.get("AGENT_TASK_MODEL")
-    m = env.strip() if env is not None else recorded_model(c, sid)
+    m = env.strip() if env is not None else rec
+    run = open_model(m) if m else None
+    if rec:
+        record_model(c, sid, rec, ran=run)  # marker at the Fable limit; cleared when the swap is over
     log_swap(m, sid, sid)
     return flag_of(m)
 
@@ -2156,9 +2187,7 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
     # The predecessor's recorded model (a [difícil] task) wins over the about line; the new session records it too.
     model, rec = successor_model(c, old, base_m)
     log_swap(model, old, new)
-    if rec and recorded_model(c, new) != rec:
-        with c:
-            event(c, new, "model", {"model": rec})
+    record_model(c, new, rec, ran=(open_model(model) if model else None))
     if s["host"] and s["host"] != "local":
         return handoff_spawn_remote(c, old, new, s, text, ready_timeout, poll, model=model)
     ns = c.execute("SELECT * FROM sessions WHERE session_id=?", (new,)).fetchone()
@@ -6665,8 +6694,8 @@ def cli(argv):
                 if v:
                     c.execute(f"UPDATE sessions SET {col}=? WHERE session_id=?", (v, sid))
             m = (flag(args, "--model") or "").strip()  # the launcher's model choice: handoff and fresh wake reuse it
-            if m and recorded_model(c, sid) != m:
-                event(c, sid, "model", {"model": m})
+            if m:  # --ran: the model it really runs when that is another (opus at the Fable limit)
+                record_model(c, sid, m, ran=flag(args, "--ran"))
         print("ok")
     elif cmd == "claim":
         sid = need_session(args)
@@ -6791,9 +6820,14 @@ def cli(argv):
         d = dict(r) if r else {}
         if d:
             d["state"] = "parked" if d["parked_at"] else "closed" if d["ended_at"] else "live"
+            d["model"] = recorded_model(c, nsid)
         if d and nsid != pos[0]:
             d["handoff_of"] = pos[0]
         print(json.dumps(d))
+    elif cmd == "resume-flag":  # `--model M` for a claude --resume of SESSION (empty line: none): used by Polar
+        if pos:
+            pos[0] = resolve_session(c, pos[0])
+        print(resume_flag(c, pos[0]).strip() if pos else "")
     elif cmd == "dead-sweep":  # live rows that look dead: JSON lines; --dry-run closes nothing
         for sid, host, reason in dead_sweep(c, dry="--dry-run" in args):
             print(json.dumps({"session_id": sid, "host": host, "reason": reason}, ensure_ascii=False))

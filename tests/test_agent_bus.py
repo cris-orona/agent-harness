@@ -5970,6 +5970,67 @@ class FreshWakeTest(BusBase):
         new_cmd = [c for c in self.cmds if 'new-session' in c][0]
         self.assertIn(f'--resume {A} --model claude-fable-5-2', new_cmd)
 
+    # ---- the Fable-limit swap keeps the wanted record (`ran` marker) ----
+    def last_model(self, sid):
+        return bus.model_event(self.c, sid)
+
+    def test_handoff_at_the_fable_limit_keeps_fable_and_marks_ran(self):
+        self.parked(120)
+        self.cli('register', '--session', A, '--model', 'fable')
+        bus._FULL.clear(); bus._FULL['fable'] = True
+        res = bus.wake(self.c, 2)
+        self.assertTrue(res[0].startswith('ok'), res)
+        run = self.runs()[0]
+        self.assertIn('--model opus ', run)
+        new = self.new_of(run)
+        self.assertEqual(self.last_model(new), {'model': 'fable', 'ran': 'opus'})
+        self.say(new, ('claude-opus-5-5', {}))
+        payload = {'hook_event_name': 'Stop', 'session_id': new, 'transcript_path': bus.transcript_file(new)}
+        bus.hook(json.dumps(payload), c=self.c)
+        self.assertEqual(bus.recorded_model(self.c, new), 'fable')
+        self.say(new, ('claude-sonnet-5-5', {}))
+        bus.hook(json.dumps(payload), c=self.c)
+        self.assertEqual(bus.recorded_model(self.c, new), 'claude-sonnet-5-5')
+
+    def test_resume_flag_trusts_the_transcript_over_a_stale_record(self):
+        self.cli('register', '--session', A, '--model', 'opus')
+        self.say(A, ('claude-fable-5-2', {}))
+        bus._FULL.clear(); bus._FULL['fable'] = False
+        self.assertEqual(bus.resume_flag(self.c, A), '--model claude-fable-5-2 ')
+
+    def test_resume_flag_sets_and_clears_the_ran_marker(self):
+        self.cli('register', '--session', A, '--model', 'fable')
+        bus._FULL.clear(); bus._FULL['fable'] = True
+        self.assertEqual(bus.resume_flag(self.c, A), '--model opus ')
+        self.assertEqual(self.last_model(A), {'model': 'fable', 'ran': 'opus'})
+        bus._FULL['fable'] = False
+        self.assertEqual(bus.resume_flag(self.c, A), '--model fable ')
+        self.assertEqual(self.last_model(A), {'model': 'fable'})
+        self.assertEqual(bus.resume_flag(self.c, B), '')
+
+    def test_resume_flag_cli_prints_the_flag(self):
+        self.cli('register', '--session', A, '--model', 'fable')
+        bus._FULL.clear(); bus._FULL['fable'] = False
+        env = dict(os.environ, AGENT_TASK_MODEL='opus')
+        r = subprocess.run([sys.executable, str(PATH), 'resume-flag', A], capture_output=True, text=True, env=env, timeout=5)
+        self.assertEqual((r.returncode, r.stdout), (0, '--model opus\n'))
+        self.assertEqual(self.cli('resume-flag', B), '\n')
+
+    def test_session_json_has_the_recorded_model(self):
+        self.cli('register', '--session', A, '--model', 'fable')
+        self.cli('register', '--session', B)
+        self.assertEqual(json.loads(self.cli('session', A))['model'], 'fable')
+        self.assertIsNone(json.loads(self.cli('session', B))['model'])
+
+    def test_register_ran_writes_the_marker_once(self):
+        self.cli('register', '--session', A, '--model', 'fable', '--ran', 'opus')
+        self.cli('register', '--session', A, '--model', 'fable', '--ran', 'opus')
+        self.assertEqual(self.last_model(A), {'model': 'fable', 'ran': 'opus'})
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='model'").fetchone()[0], 1)
+        self.cli('register', '--session', B, '--model', 'fable')
+        self.cli('register', '--session', B, '--model', 'fable')
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE session_id=? AND type='model'", (B,)).fetchone()[0], 1)
+
     def test_register_model_records_once(self):
         self.cli('register', '--session', A, '--model', 'fable')
         self.cli('register', '--session', A, '--model', 'fable')
