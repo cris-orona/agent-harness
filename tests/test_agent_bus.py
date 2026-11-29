@@ -5943,13 +5943,13 @@ class FreshWakeTest(BusBase):
         self.assertEqual(code, 0, msg)
         self.assertEqual(self.models(B), ['claude-opus-5-5'])
 
-    def test_resume_passes_the_recorded_model(self):
+    def test_a_plain_resume_has_no_model_flag(self):
         self.parked(10)
         self.cli('register', '--session', A, '--model', 'fable')
         bus._FULL.clear(); bus._FULL['fable'] = False
         bus.wake(self.c, 2)
         run = self.runs()[0]
-        self.assertTrue(run.startswith(f'claude --resume {A} --model fable '), run)
+        self.assertNotIn('--model', run)
         self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='fresh_wake'").fetchone()[0], 0)
 
     def test_resume_at_the_fable_limit_gets_opus(self):
@@ -5959,7 +5959,7 @@ class FreshWakeTest(BusBase):
         bus.wake(self.c, 2)
         self.assertTrue(self.runs()[0].startswith(f'claude --resume {A} --model opus '), self.runs()[0])
 
-    def test_remote_resume_passes_the_recorded_model(self):
+    def test_remote_plain_resume_has_no_model_flag(self):
         self.remote(10)
         self.cli('register', '--session', A, '--model', 'claude-fable-5-2')
         bus._FULL.clear(); bus._FULL['fable'] = False
@@ -5968,7 +5968,8 @@ class FreshWakeTest(BusBase):
         finally:
             bus.deliver_tmux = self.saved_dt
         new_cmd = [c for c in self.cmds if 'new-session' in c][0]
-        self.assertIn(f'--resume {A} --model claude-fable-5-2', new_cmd)
+        self.assertIn(f'--resume {A}', new_cmd)
+        self.assertNotIn('--model', new_cmd)
 
     # ---- the Fable-limit swap keeps the wanted record (`ran` marker) ----
     def last_model(self, sid):
@@ -5992,29 +5993,60 @@ class FreshWakeTest(BusBase):
         bus.hook(json.dumps(payload), c=self.c)
         self.assertEqual(bus.recorded_model(self.c, new), 'claude-sonnet-5-5')
 
-    def test_resume_flag_trusts_the_transcript_over_a_stale_record(self):
+    def test_resume_flag_stale_record_at_the_fable_limit_gives_opus_and_marks_fable(self):
         self.cli('register', '--session', A, '--model', 'opus')
         self.say(A, ('claude-fable-5-2', {}))
-        bus._FULL.clear(); bus._FULL['fable'] = False
-        self.assertEqual(bus.resume_flag(self.c, A), '--model claude-fable-5-2 ')
-
-    def test_resume_flag_sets_and_clears_the_ran_marker(self):
-        self.cli('register', '--session', A, '--model', 'fable')
         bus._FULL.clear(); bus._FULL['fable'] = True
+        self.assertEqual(bus.resume_flag(self.c, A), '--model opus ')
+        self.assertEqual(bus.recorded_model(self.c, A), 'claude-fable-5-2')
+        self.assertEqual(self.last_model(A).get('ran'), 'opus')
+
+    def test_resume_flag_plain_at_the_limit_and_after(self):
+        self.cli('register', '--session', A, '--model', 'fable')
+        bus._FULL.clear(); bus._FULL['fable'] = False
+        self.assertEqual(bus.resume_flag(self.c, A), '')
+        bus._FULL['fable'] = True
         self.assertEqual(bus.resume_flag(self.c, A), '--model opus ')
         self.assertEqual(self.last_model(A), {'model': 'fable', 'ran': 'opus'})
         bus._FULL['fable'] = False
         self.assertEqual(bus.resume_flag(self.c, A), '--model fable ')
         self.assertEqual(self.last_model(A), {'model': 'fable'})
+        self.assertEqual(bus.resume_flag(self.c, A), '')
         self.assertEqual(bus.resume_flag(self.c, B), '')
 
-    def test_resume_flag_cli_prints_the_flag(self):
+    def test_resume_flag_env_wins_and_writes_nothing(self):
         self.cli('register', '--session', A, '--model', 'fable')
+        bus._FULL.clear(); bus._FULL['fable'] = False
+        before = self.c.execute("SELECT count(*) FROM events WHERE type='model'").fetchone()[0]
+        with mock.patch.dict(os.environ, {'AGENT_TASK_MODEL': 'sonnet'}):
+            self.assertEqual(bus.resume_flag(self.c, A), '--model sonnet ')
+        with mock.patch.dict(os.environ, {'AGENT_TASK_MODEL': ''}):
+            self.assertEqual(bus.resume_flag(self.c, A), '')
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='model'").fetchone()[0], before)
+
+    def test_resume_flag_cli_prints_the_flag(self):
+        self.cli('register', '--session', A, '--model', 'fable', '--ran', 'opus')
         bus._FULL.clear(); bus._FULL['fable'] = False
         env = dict(os.environ, AGENT_TASK_MODEL='opus')
         r = subprocess.run([sys.executable, str(PATH), 'resume-flag', A], capture_output=True, text=True, env=env, timeout=5)
         self.assertEqual((r.returncode, r.stdout), (0, '--model opus\n'))
         self.assertEqual(self.cli('resume-flag', B), '\n')
+
+    def test_observe_model_skips_a_session_of_another_host(self):
+        self.cli('register', '--session', A, '--model', 'fable', '--host', 'elsewhere')
+        self.say(A, ('claude-sonnet-5-5', {}))  # an old staged copy on this machine
+        bus._FULL.clear(); bus._FULL['fable'] = False
+        self.assertEqual(bus.successor_model(self.c, A, 'x'), ('fable', 'fable'))
+        self.assertEqual(bus.resume_flag(self.c, A), '')
+        self.assertEqual(self.models(), ['fable'])
+
+    def test_observed_model_never_raises_on_a_hostile_line(self):
+        path = os.path.join(self.tmp.name, 'deep.jsonl')
+        with open(path, 'w') as fh:
+            fh.write('{"message": {"role": "assistant", "model": "claude-opus-5-5"}}\n')
+            fh.write('[' * 200000 + ']' * 200000 + '\n')
+        self.assertIn(bus.observed_model(path), (None, 'claude-opus-5-5'))
+        self.assertIsNone(bus.observed_model(None))
 
     def test_session_json_has_the_recorded_model(self):
         self.cli('register', '--session', A, '--model', 'fable')

@@ -58,9 +58,10 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       Env AGENT_TASK_MODEL sets another model; AGENT_TASK_MODEL= (empty) passes no --model. The launcher records
       its choice (event model; `register --model M`). The Stop hook, park and handoff also record the model the
       session really runs (last non-subagent assistant line of its transcript), so a hand start or a /model change
-      counts. A handoff, a fresh wake and a `claude --resume` use that record; the rule above is the last fallback.
-      At the Fable weekly limit the session starts on opus but its record stays the wanted model, with a `ran`
-      marker (`register --model M --ran R`), so the chain returns to fable after the reset. `resume-flag` prints it.
+      counts. A handoff and a fresh wake use that record; the rule above is the last fallback.
+      A `claude --resume` keeps its saved model by itself. The bus adds `--model` only for Fable at its weekly limit
+      (opus), to return to the wanted model after that, and for AGENT_TASK_MODEL. At the limit the record stays the
+      wanted model, with a `ran` marker (`register --model M --ran R`). `resume-flag` prints the flag of a resume.
   agent-bus match-slack < inbox-lines.jsonl | due | wake [--max 2] [--session ID]
   agent-bus stage SESSION [--wait-close S]   (laptop: park and SessionEnd start it; copies the transcript and records
       whether server may resume the session itself; server wakes a staged laptop session with the laptop away)
@@ -244,7 +245,7 @@ def same_model(a, b):
 def observed_model(path, windows=(256 * 1024, 4 * 1024 * 1024)):
     """The model a session really runs: `message.model` of the last assistant line of its transcript that is not a
     sidechain (subagent) line and not `<synthetic>`. Reads only the end of the file. None when there is none."""
-    try:
+    try:  # never raises: a hostile line (deep nesting) or a bad path gives None
         size = os.path.getsize(path)
         with open(path, "rb") as fh:
             for win in windows:
@@ -265,15 +266,21 @@ def observed_model(path, windows=(256 * 1024, 4 * 1024 * 1024)):
                         return name.strip()
                 if size <= win:
                     break
-    except (OSError, TypeError, AttributeError):
+    except (Exception, RecursionError):
         pass
     return None
 
 
 def observe_model(c, sid, path=None, model=None):
     """Record the model the session really runs (a `model` event), only when it is not the recorded one. The
-    launcher's record can be stale (a hand start, a /model change). Never raises: a failure records nothing."""
+    launcher's record can be stale (a hand start, a /model change). Never raises: a failure records nothing.
+    With no model and no path it finds the transcript by a local glob: only when the session runs on this host
+    (a staged copy of a session of another host can be old)."""
     try:
+        if model is None and path is None:
+            row = c.execute("SELECT host FROM sessions WHERE session_id=?", (sid,)).fetchone()
+            if not row or not runs_here(row["host"]):
+                return None
         m = model or observed_model(path or transcript_file(sid))
         last = model_event(c, sid) if m and sid else {}
         if m and sid and not same_model(last.get("model"), m) and not same_model(last.get("ran"), m):
@@ -297,18 +304,28 @@ def successor_model(c, old, text=""):
 
 
 def resume_flag(c, sid):
-    """`--model <m> ` for a `claude --resume` of `sid`: the model the session really runs (its record), so the
-    resume does not fall back to the default of the host. "" when there is no record. Env AGENT_TASK_MODEL wins
-    (empty: none), as for a start. Fable at its limit gives opus, with a log line."""
-    observe_model(c, sid)  # first: the transcript wins over a stale record (never raises)
-    rec = recorded_model(c, sid)
+    """`--model <m> ` for a `claude --resume` of `sid`, or "". A native resume keeps the model the session was
+    saved on, so there is no flag, except: env AGENT_TASK_MODEL (wins, as for a start; never recorded; empty =
+    none), Fable at its weekly limit (`--model opus`, the record stays fable with a `ran` marker), and the first
+    resume after that limit (the wanted model again; the marker is cleared)."""
     env = os.environ.get("AGENT_TASK_MODEL")
-    m = env.strip() if env is not None else rec
-    run = open_model(m) if m else None
-    if rec:
-        record_model(c, sid, rec, ran=run)  # marker at the Fable limit; cleared when the swap is over
-    log_swap(m, sid, sid)
-    return flag_of(m)
+    if env is not None:
+        m = env.strip()
+        log_swap(m, sid, sid)
+        return flag_of(m)
+    observe_model(c, sid)  # the transcript wins over a stale record (never raises)
+    ev = model_event(c, sid)
+    rec = recorded_model(c, sid)
+    if not rec:
+        return ""
+    run = open_model(rec)
+    swapped = not same_model(run, rec)  # Fable at its weekly limit: this resume starts on opus
+    was = bool(ev.get("ran"))  # the session last started on another model than its record
+    record_model(c, sid, rec, ran=run)  # sets the marker at the limit, clears it after
+    if swapped:
+        log_swap(rec, sid, sid)
+        return flag_of(rec)
+    return flag_of(rec) if was else ""
 
 
 def log_swap(model, old, new):
@@ -2051,7 +2068,8 @@ def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=Fals
         return 2, ("agent-bus: refused. Say where the initiative stands before you park: "
                    f"agent-bus initiative note {due[0]} --text \"<done, left, who has the next step>\" "
                    "--state waiting --waits \"<who or what>\"")
-    observe_model(c, sid)  # the model the session runs now; a wake or handoff of it reuses it
+    if not auto:  # inside the session: its transcript is here, whatever the host value of its row says
+        observe_model(c, sid, path=transcript_file(sid))  # the model it runs now; a wake or handoff reuses it
     t = now()
     with c:
         if not auto:  # an automatic park is not a turn of the session: last_seen stays
@@ -2133,7 +2151,7 @@ def handoff(c, sid, about, note, new_sid=None, allow_dirty=False, spawn=True):
     if not note.strip():
         return 2, "agent-bus: handoff needs a note (--note-file -). Write the state now, the next step and the open asks."
     new = new_sid or str(uuid.uuid4())
-    observe_model(c, sid)  # this runs inside the session: its transcript is here
+    observe_model(c, sid, path=transcript_file(sid))  # runs inside the session: its transcript is here
     t = now()
     with c:
         touch(c, sid)
