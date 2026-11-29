@@ -6032,6 +6032,64 @@ class FreshWakeTest(BusBase):
         self.assertEqual((r.returncode, r.stdout), (0, '--model opus\n'))
         self.assertEqual(self.cli('resume-flag', B), '\n')
 
+    def test_start_flag_rule_and_record(self):
+        bus._FULL.clear(); bus._FULL['fable'] = False
+        self.assertEqual(bus.start_flag(self.c, 'SF1', 'plain'), '--model opus ')
+        self.assertEqual(self.last_model('SF1'), {'model': 'opus'})
+        for i, text in enumerate(('hard [difícil]', 'hard [dificil]', 'hard [FABLE]')):
+            sid = f'SF2{i}'
+            self.assertEqual(bus.start_flag(self.c, sid, text), '--model fable ')
+            self.assertEqual(self.last_model(sid), {'model': 'fable'})
+
+    def test_start_flag_at_the_fable_limit_starts_on_opus_and_records_fable(self):
+        bus._FULL.clear(); bus._FULL['fable'] = True
+        self.assertEqual(bus.start_flag(self.c, 'SF3', '[fable] x'), '--model opus ')
+        self.assertEqual(self.last_model('SF3'), {'model': 'fable', 'ran': 'opus'})
+
+    def test_start_flag_env_wins_and_writes_nothing(self):
+        """An override must leave no record: a `ran` marker would read as «Fable at its limit», and the first resume
+        after the override is gone would move the session to the rule's model."""
+        bus._FULL.clear(); bus._FULL['fable'] = False
+        with mock.patch.dict(os.environ, {'AGENT_TASK_MODEL': 'sonnet'}):
+            self.assertEqual(bus.start_flag(self.c, 'SF4', 'hard [fable]'), '--model sonnet ')
+        self.assertIsNone(bus.recorded_model(self.c, 'SF4'))
+        self.assertEqual(bus.resume_flag(self.c, 'SF4'), '')  # env gone: the native resume keeps sonnet
+        with mock.patch.dict(os.environ, {'AGENT_TASK_MODEL': ''}):
+            self.assertEqual(bus.start_flag(self.c, 'SF5', 'plain'), '')
+        self.assertIsNone(bus.recorded_model(self.c, 'SF5'))
+        bus._FULL['fable'] = True  # the override names fable at its limit: opus, still no record
+        with mock.patch.dict(os.environ, {'AGENT_TASK_MODEL': 'fable'}):
+            self.assertEqual(bus.start_flag(self.c, 'SF8', 'plain'), '--model opus ')
+        self.assertIsNone(bus.recorded_model(self.c, 'SF8'))
+
+    def test_start_flag_without_session_records_nothing(self):
+        bus._FULL.clear(); bus._FULL['fable'] = False
+        q = "SELECT count(*) FROM events WHERE type='model'"
+        before = self.c.execute(q).fetchone()[0]
+        self.assertEqual(bus.start_flag(self.c, '', '[fable] x'), '--model fable ')
+        self.assertEqual(self.c.execute(q).fetchone()[0], before)
+
+    def test_start_flag_survives_a_record_error(self):
+        bus._FULL.clear(); bus._FULL['fable'] = False
+        with mock.patch.object(bus, 'record_model', side_effect=RuntimeError('db')):
+            self.assertEqual(bus.start_flag(self.c, 'SF6', '[fable] x'), '--model fable ')
+
+    def test_start_flag_cli(self):
+        env = {k: v for k, v in os.environ.items() if k != 'AGENT_TASK_MODEL'}
+
+        def run(*a, **e):
+            return subprocess.run([sys.executable, str(PATH), 'start-flag', *a], capture_output=True, text=True,
+                                  env=dict(env, **e), timeout=5)
+        text = 'una tarea [fable]\ncon "comillas" y = signo'
+        r = run('--session', 'SF7', '--text=' + text)
+        self.assertEqual((r.returncode, r.stdout), (0, '--model fable\n'), r.stderr)
+        self.assertEqual(bus.recorded_model(self.c, 'SF7'), 'fable')
+        self.assertIsNone(self.c.execute("SELECT 1 FROM sessions WHERE session_id='SF7'").fetchone())
+        r = run('--text=-plain')
+        self.assertEqual((r.returncode, r.stdout), (0, '--model opus\n'), r.stderr)
+        r = run('--text=x', AGENT_TASK_MODEL='')
+        self.assertEqual((r.returncode, r.stdout), (0, '\n'), r.stderr)
+
     def test_observe_model_skips_a_session_of_another_host(self):
         self.cli('register', '--session', A, '--model', 'fable', '--host', 'elsewhere')
         self.say(A, ('claude-sonnet-5-5', {}))  # an old staged copy on this machine

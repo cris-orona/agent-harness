@@ -44,6 +44,8 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus meet <kind> <key> --summary TEXT [--session ID] [--add]   (--add: also for a parked session with no such wait)
   agent-bus session SESSION   (one session row as JSON, with `model`: its recorded model)
   agent-bus resume-flag SESSION   (prints the `--model M` a claude --resume of it gets; an empty line: none)
+  agent-bus start-flag [--session ID] --text=<task text>   (prints the `--model M` a NEW session of this task gets
+      and records the choice for ID; an empty line: none; other launchers ask it)
   agent-bus meet task <taskid> --summary TEXT --session ID --add   (Polar task for a parked session; then wake)
   agent-bus handoff --note-file - [--about "<line>"] [--allow-dirty]   (long session: continue as a NEW session from the note)
   agent-bus waits [--open] | unpark SESSION | note [SESSION]
@@ -55,10 +57,11 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       resume would rewrite the whole conversation. Event fresh-pending before the start (the new id), fresh_wake
       when the move is written. No note, the old session runs, or an error before the start: the old --resume.
   Sessions the harness starts get --model opus (--model fable when the text has [difícil], [dificil] or [fable]).
-      Env AGENT_TASK_MODEL sets another model; AGENT_TASK_MODEL= (empty) passes no --model. The launcher records
-      its choice (event model; `register --model M`). The Stop hook, park and handoff also record the model the
-      session really runs (last non-subagent assistant line of its transcript), so a hand start or a /model change
-      counts. A handoff and a fresh wake use that record; the rule above is the last fallback.
+      Env AGENT_TASK_MODEL sets another model; AGENT_TASK_MODEL= (empty) passes no --model. The rule is only
+      here: other launchers ask `start-flag`, which also records the choice (event model). The Stop hook,
+      park and handoff also record the model the session really runs (last non-subagent assistant line of its
+      transcript), so a hand start or a /model change counts. A handoff and a fresh wake use that record; the
+      rule above is the last fallback.
       A `claude --resume` keeps its saved model by itself. The bus adds `--model` only for Fable at its weekly limit
       (opus), to return to the wanted model after that, and for AGENT_TASK_MODEL. At the limit the record stays the
       wanted model, with a `ran` marker (`register --model M --ran R`). `resume-flag` prints the flag of a resume.
@@ -144,7 +147,8 @@ FRESH_AFTER_S = int(os.environ.get("AGENT_BUS_FRESH_AFTER_S", "3600") or 0)
 
 def task_model(text="", use_env=True):
     """The model of a session the harness starts. Env AGENT_TASK_MODEL wins (empty: no --model flag). Else fable
-    for a hard task (marker [difícil], [dificil] or [fable] in `text`), else opus. Same code in the task runner.
+    for a hard task (marker [difícil], [dificil] or [fable] in `text`), else opus. The only copy of
+    the rule: other tools ask `start-flag`.
     use_env False: only the rule (the choice that is recorded for the session, see record_model)."""
     env = os.environ.get("AGENT_TASK_MODEL") if use_env else None
     if env is not None:
@@ -326,6 +330,25 @@ def resume_flag(c, sid):
         log_swap(rec, sid, sid)
         return flag_of(rec)
     return flag_of(rec) if was else ""
+
+
+def start_flag(c, sid, text=""):
+    """`--model <m> ` for a NEW session that starts the task `text`, or "". The one place with the start rule for the
+    launchers (a task runner). Env AGENT_TASK_MODEL wins (empty: no flag) and nothing is
+    recorded then: a `ran` marker means «Fable at its limit» to resume_flag, so an override must not write one; the
+    Stop hook records the model the session really runs. Else task_model on `text`, and Fable at its weekly limit
+    starts on opus (open_model). With `sid` that choice is recorded: the rule's model, with a `ran` marker at the
+    limit. The record is best effort: an error there does not change the flag."""
+    env = os.environ.get("AGENT_TASK_MODEL")
+    if env is not None:
+        return flag_of(env.strip())
+    rec = task_model(text, use_env=False)
+    if sid:
+        try:
+            record_model(c, sid, rec, ran=open_model(rec))
+        except Exception as e:  # noqa: BLE001 - a launcher must get its flag
+            log_line(f"start-flag: the model of {sid} is not recorded ({e})")
+    return flag_of(rec)
 
 
 def log_swap(model, old, new):
@@ -6842,6 +6865,8 @@ def cli(argv):
         if d and nsid != pos[0]:
             d["handoff_of"] = pos[0]
         print(json.dumps(d))
+    elif cmd == "start-flag":  # `--model M` for a new session of the task --text (empty line: none): task launchers
+        print(start_flag(c, (flag(args, "--session") or "").strip(), flag(args, "--text") or "").strip())
     elif cmd == "resume-flag":  # `--model M` for a claude --resume of SESSION (empty line: none): used by Polar
         if pos:
             pos[0] = resolve_session(c, pos[0])
