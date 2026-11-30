@@ -143,6 +143,7 @@ ENDED_DAYS = 1
 # A session parked longer than this (seconds) returns as a NEW session from its park note (see fresh_wake): a resume
 # after more than 1 hour writes the whole context to the cache again. Owner decision 2026-11-20. 0 = always resume.
 FRESH_AFTER_S = int(os.environ.get("AGENT_BUS_FRESH_AFTER_S", "3600") or 0)
+CLEAR_WINDOW_S = 300  # a /clear's SessionEnd and the new SessionStart come seconds apart
 
 
 def task_model(text="", use_env=True):
@@ -1510,6 +1511,37 @@ def machine_fields(p):
     return {"branch": git(cwd, "branch", "--show-current"), "repo": os.path.basename(top) if top else ""}
 
 
+def move_cleared(c, sid, p, host, place, t):
+    """A /clear (or compact) gives the same Claude process a new session id. The old id's open waits and pending
+    deliveries (and open followups) belong to the process, not to the old conversation: move them to the new id in the same tmux or pane,
+    and close the old row with no park. Without this, a met wait or a deliver to the old id resumes the old
+    conversation as a second copy next to the live one."""
+    if p.get("source") not in ("clear", "compact") or not place:
+        return None
+    col = "tmux" if host else "pane"
+    try:
+        base = datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        base = datetime.utcnow()
+    since = (base - timedelta(seconds=CLEAR_WINDOW_S)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    old = c.execute(f"""SELECT session_id FROM sessions WHERE {col}=? AND session_id!=? AND COALESCE(host,'local')=?
+                        AND (ended_at IS NULL OR ended_at>=?) AND last_seen>=? ORDER BY last_seen DESC LIMIT 1""",
+                    (place, sid, host or "local", since, since)).fetchone()
+    if not old:
+        return None
+    o = old["session_id"]
+    w = c.execute("UPDATE waits SET session_id=?, waking_at=NULL WHERE session_id=? AND woken_at IS NULL "
+                  "AND cancelled_at IS NULL", (sid, o)).rowcount
+    d = c.execute("UPDATE deliveries SET session_id=? WHERE session_id=? AND done_at IS NULL", (sid, o)).rowcount
+    f = c.execute("UPDATE followups SET session_id=? WHERE session_id=? AND delivered_at IS NULL AND cancelled_at IS NULL",
+                  (sid, o)).rowcount
+    c.execute("UPDATE sessions SET ended_at=COALESCE(ended_at, ?), parked_at=NULL WHERE session_id=?", (t, o))
+    event(c, o, "cleared-into", {"to": sid, "place": place, "waits": w, "deliveries": d, "followups": f,
+                                 "source": p.get("source")})
+    event(c, sid, "cleared-from", {"from": o, "place": place, "waits": w, "deliveries": d, "followups": f})
+    return o
+
+
 def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
     """Handle one Claude hook payload. host set and not this machine = replayed from server: cwd and
     transcript_path are server paths, so nothing is read from this disk. pre: laptop_fields() of a laptop
@@ -1549,6 +1581,7 @@ def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
                              pane=CASE WHEN excluded.pane!='' THEN excluded.pane ELSE pane END,
                              tmux=CASE WHEN excluded.tmux!='' THEN excluded.tmux ELSE tmux END""",
                           (sid, pane or "", cwd, branch, repo, "", t, t, host, tmux or ""))
+                move_cleared(c, sid, p, host, tmux, t)
                 ensure_name(c, sid)
                 if branch and branch not in ("main", "staging", "master"):
                     claim(c, "branch", f"{repo}:{branch}", sid, "primary")
@@ -1567,6 +1600,7 @@ def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
                              pane=CASE WHEN excluded.pane!='' THEN excluded.pane ELSE pane END,
                              tmux=CASE WHEN excluded.tmux!='' THEN excluded.tmux ELSE tmux END""",
                           (sid, pane or "", cwd, branch, repo, "", t, t, host, tmux or ""))
+                move_cleared(c, sid, p, host, tmux, t)
                 ensure_name(c, sid)
                 if branch and branch not in ("main", "staging", "master"):
                     claim(c, "branch", f"{repo}:{branch}", sid, "primary")
@@ -1580,6 +1614,7 @@ def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
                          repo=excluded.repo, title=CASE WHEN excluded.title!='' THEN excluded.title ELSE title END,
                          last_seen=excluded.last_seen, ended_at=NULL""",
                       (sid, pane, cwd, branch, repo, title, t, t))
+            move_cleared(c, sid, p, None, pane, t)
             if branch and branch not in ("main", "staging", "master"):
                 claim(c, "branch", f"{repo}:{branch}", sid, "primary")
         elif ev in ("UserPromptSubmit", "Stop"):
