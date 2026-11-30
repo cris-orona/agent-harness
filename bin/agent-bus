@@ -3729,6 +3729,22 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
 
 
 MOVE_ORG = GH_ORG + "/"   # product repos may move to server; personal repos stay on the laptop
+# A private repo kept only on the server: its origin is `<server>:git/<name>.git` on the laptop and `~/git/<name>.git`
+# on the server. It moves like a product repo; its slug is "server:git/<name>.git" and the server clones it from
+# that local path.
+SERVER_REPO_RE = r"^(?:ssh://(?:[\w.-]+@)?" + re.escape(SERVER_LABEL) + r"/~/|(?:[\w.-]+@)?" + re.escape(SERVER_LABEL) \
+                 + r":(?:~/)?|%s/)(git/[\w.-]+\.git)/?$"
+
+
+def move_slug(url):
+    """The slug of an origin URL that may move to server, or None."""
+    m = re.search(r"[:/](" + re.escape(MOVE_ORG) + r"[\w.-]+?)(?:\.git)?$", url or "")
+    if m:
+        return m.group(1)
+    m = re.fullmatch(SERVER_REPO_RE % re.escape(os.path.expanduser("~")), url or "")
+    return "server:" + m.group(1) if m else None
+
+
 MOVE_NOTE = (f"You now run on {SERVER_LABEL} (moved from the laptop to free its memory). Same folder and branch. "
              "node_modules may be missing: run the repo install before builds or tests. The laptop's Chrome "
              "answers here only while the laptop is awake and this machine's Claude account is the account of the "
@@ -3746,7 +3762,7 @@ def git_out(cwd, *a, timeout=20):
 
 def move_plan(cwd):
     """Can a closed laptop session in `cwd` continue on server? Returns (plan dict, None) or (None, reason).
-    Plan: cwd, top (git toplevel), main (main clone path), slug (Org/repo), branch, sha."""
+    Plan: cwd, top (git toplevel), main (main clone path), slug (Org/repo or server:git/<name>.git), branch, sha."""
     home = os.path.expanduser("~")
     work = os.path.join(home, "work")
     if not cwd or os.path.realpath(cwd) in (os.path.realpath(home), os.path.realpath(work)):
@@ -3757,8 +3773,8 @@ def move_plan(cwd):
     if rc != 0 or not top:
         return None, "not a git repo"
     rc, url = git_out(top, "remote", "get-url", "origin")
-    m = re.search(r"[:/](" + re.escape(MOVE_ORG) + r"[\w.-]+?)(?:\.git)?$", url or "")
-    if not m:
+    slug = move_slug(url)
+    if not slug:
         return None, "not a product repo"
     rc, status = git_out(top, "status", "--porcelain")
     if rc != 0 or status:
@@ -3768,9 +3784,12 @@ def move_plan(cwd):
         return None, "commits not pushed"
     _, common = git_out(top, "rev-parse", "--path-format=absolute", "--git-common-dir")
     main = os.path.dirname(common) if common.endswith("/.git") else top
+    if slug.startswith("server:") and os.path.realpath(top) == os.path.realpath(main):
+        # the server has one shared checkout of such a repo (other sessions use it): only a worktree moves
+        return None, "works in the main checkout of a server repo (use a worktree)"
     _, branch = git_out(top, "rev-parse", "--abbrev-ref", "HEAD")
     _, sha = git_out(top, "rev-parse", "HEAD")
-    return {"cwd": cwd, "top": top, "main": main, "slug": m.group(1), "branch": "" if branch == "HEAD" else branch,
+    return {"cwd": cwd, "top": top, "main": main, "slug": slug, "branch": "" if branch == "HEAD" else branch,
             "sha": sha}, None
 
 
@@ -3778,8 +3797,11 @@ PREPARE_SH = r"""set -e
 main=%(main)s; top=%(top)s; slug=%(slug)s; br=%(branch)s; sha=%(sha)s
 name=$(basename "$main")
 if [ ! -d "$main/.git" ] && [ ! -f "$main/.git" ]; then
-  url=$(git -C "$HOME/release-desk/$name" remote get-url origin 2>/dev/null || echo "git@github.com:$slug.git")
-  ref=""; [ -d "$HOME/release-desk/$name/.git" ] && ref="--reference-if-able $HOME/release-desk/$name --dissociate"
+  case "$slug" in
+    server:*) url="$HOME/${slug#server:}"; ref="" ;;
+    *) url=$(git -C "$HOME/release-desk/$name" remote get-url origin 2>/dev/null || echo "git@github.com:$slug.git")
+       ref=""; [ -d "$HOME/release-desk/$name/.git" ] && ref="--reference-if-able $HOME/release-desk/$name --dissociate" ;;
+  esac
   mkdir -p "$(dirname "$main")"; git clone -q $ref "$url" "$main"
 fi
 git -C "$main" fetch -q origin

@@ -1165,6 +1165,45 @@ class MoveToServerTest(BusBase):
         self.g('remote', 'set-url', 'origin', 'git@github.com:someone/agent-harness.git', cwd=self.repo)
         self.assertEqual(bus.move_plan(self.repo), (None, 'not a product repo'))
 
+    def test_server_private_repo_moves(self):
+        # A private repo kept only on the server has a server origin and moves like a product repo.
+        home = os.path.expanduser('~')
+        h = bus.SERVER_LABEL
+        for url in (h + ':git/tool.git', 'user@' + h + ':git/tool.git', h + ':~/git/tool.git',
+                    'ssh://' + h + '/~/git/tool.git', h + ':git/tool.git/', home + '/git/tool.git'):
+            self.assertEqual(bus.move_slug(url), 'server:git/tool.git', url)
+        for url in ('git@github.com:someone/tool.git', 'other-host:git/tool.git', h + ':git/../etc.git',
+                    '/tmp/git/tool.git', ''):
+            self.assertIsNone(bus.move_slug(url), url)
+        self.assertEqual(bus.move_slug('git@github.com:your-org/demo.git'), 'your-org/demo')
+        self.g('remote', 'set-url', 'origin', h + ':git/tool.git', cwd=self.repo)
+        self.g('update-ref', 'refs/remotes/origin/main', 'HEAD', cwd=self.repo)
+        # The main checkout is shared on the server: it stays; a worktree of it moves.
+        self.assertEqual(bus.move_plan(self.repo), (None, 'works in the main checkout of a server repo (use a worktree)'))
+        wt = os.path.join(self.root, 'demo-wt')
+        self.g('worktree', 'add', '-q', '-b', 'feat', wt, cwd=self.repo)
+        self.g('update-ref', 'refs/remotes/origin/feat', 'HEAD', cwd=self.repo)
+        plan, why = bus.move_plan(wt)
+        self.assertIsNone(why)
+        self.assertEqual(plan['slug'], 'server:git/tool.git')
+        self.assertEqual((plan['top'], plan['main'], plan['branch']), (os.path.realpath(wt), os.path.realpath(self.repo), 'feat'))
+
+    def test_prepare_clones_a_server_private_repo(self):
+        # The server half: PREPARE_SH clones a "server:" slug from $HOME/<path>, not from GitHub.
+        fake_home = os.path.join(self.root, 'srv')
+        bare = os.path.join(fake_home, 'git', 'tool.git')
+        os.makedirs(os.path.dirname(bare))
+        self.g('clone', '-q', '--bare', self.origin, bare)
+        sha = subprocess.run(['git', '-C', self.repo, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+        main = os.path.join(fake_home, 'tool')
+        q = {k: bus.shlex_quote(v) for k, v in (('main', main), ('top', main), ('slug', 'server:git/tool.git'),
+                                                  ('branch', 'main'), ('sha', sha))}
+        env = {**os.environ, 'HOME': fake_home, 'GIT_CONFIG_NOSYSTEM': '1'}
+        p = subprocess.run(['bash', '-c', bus.PREPARE_SH % q], capture_output=True, text=True, env=env, timeout=60)
+        self.assertIn('READY', p.stdout, p.stderr)
+        url = subprocess.run(['git', '-C', main, 'remote', 'get-url', 'origin'], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(url, bare)
+
     def test_home_resumes_in_work(self):
         plan, why = bus.move_plan(os.path.expanduser('~'))
         self.assertEqual(plan['cwd'], os.path.expanduser('~/work'))
