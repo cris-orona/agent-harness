@@ -154,5 +154,219 @@ class PolarNotifyWireTest(unittest.TestCase):
         self.assertEqual([c[0] for c in self.calls], ['polar-notify:rescue_fails'])
 
 
-if __name__ == "__main__":
+from test_agent_bus import BusBase, bus  # noqa: E402
+
+S1 = '1' * 8 + '-0000-0000-0000-' + '0' * 12
+S2 = '2' * 8 + '-0000-0000-0000-' + '0' * 12
+
+
+class RefusedRestartTest(BusBase):
+    """agent-bus refused_restart_sweep: restart a session that Anthropic refused, after the account switch. Every
+    outside call is a fake: no tmux key, no ssh, no resume, no alarm."""
+
+    def setUp(self):
+        super().setUp()
+        self.acct = os.path.join(self.tmp.name, 'state.json')
+        self.typed, self.delivered, self.alarms, self.tmux_up = [], [], [], set()
+        patches = [
+            mock.patch.dict(os.environ, {'AGENT_BUS_ACCOUNT_STATE': self.acct, 'AGENT_BUS_RESUME_BUDGET': '0'}),
+            mock.patch.object(bus, 'deliver_tmux', lambda name, text, stash=False: self.typed.append((name, text)) or 0),
+            mock.patch.object(bus, 'ssh', self.fake_ssh),
+            mock.patch.object(bus, 'deliver', lambda c, sid, text, **k: self.delivered.append((sid, text, k))
+                              or f"met task:deliver-1 of {sid[:8]}; ok: {sid} -> {bus.SERVER_LABEL} task-w{sid[:8]}"),
+            mock.patch.object(bus, 'harness_alarm', lambda *a: self.alarms.append(a) or True),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fake_ssh(self, cmd, timeout=40):
+        for name in self.tmux_up:
+            if f"'={name}'" in cmd:
+                return 0, ''
+        return 1, ''
+
+    def account(self, switch_ago=300, current='pear', blocked_for=0):
+        st = {'lastSwitch': int(bus.time.time() - switch_ago), 'current': current,
+              'blocked': {current: int(bus.time.time() + blocked_for)} if blocked_for else {'apple': 9999999999}}
+        Path(self.acct).write_text(json.dumps(st))
+
+    def session(self, sid, start_ago=600, tmux=None, cwd='/srv/work/repo'):
+        t = bus.ago_s(start_ago)
+        with self.c:
+            self.c.execute("INSERT INTO sessions(session_id, cwd, started_at, last_seen, host, tmux) VALUES(?,?,?,?,?,?)",
+                           (sid, cwd, t, t, bus.SERVER_LABEL, tmux or f'task-w{sid[:8]}'))
+            self.c.execute("INSERT INTO events VALUES(?,?,?,?)", (t, sid, 'start', '{}'))
+
+    def refuse(self, sid, ago=60):
+        with self.c:
+            self.c.execute("INSERT INTO events VALUES(?,?,?,?)",
+                           (bus.ago_s(ago), sid, 'refused', '{"error": "oauth_org_not_allowed"}'))
+
+    def sweep(self):
+        return bus.refused_restart_sweep(self.c)
+
+    def end(self, sid):
+        with self.c:
+            self.c.execute("UPDATE sessions SET ended_at=? WHERE session_id=?", (bus.now(), sid))
+
+    def test_two_steps_exit_then_resume(self):
+        self.account(switch_ago=300)
+        self.session(S1, start_ago=600)
+        self.refuse(S1, ago=60)
+        self.assertEqual(self.sweep(), [])
+        self.assertEqual(self.typed, [(f'task-w{S1[:8]}', '/exit')])
+        self.assertEqual(self.delivered, [])
+        self.assertEqual(self.sweep(), [])  # not ended yet: wait, no second /exit
+        self.assertEqual(len(self.typed), 1)
+        self.end(S1)
+        self.tmux_up.add(f'task-w{S1[:8]}')  # the tmux is still closing: wait
+        self.assertEqual(self.sweep(), [])
+        self.assertEqual(self.delivered, [])
+        self.tmux_up.clear()
+        out = self.sweep()
+        self.assertEqual(len(self.delivered), 1)
+        sid, text, k = self.delivered[0]
+        self.assertEqual(sid, S1)
+        self.assertIn('rechazó la cuenta', text)
+        self.assertTrue(k['ref'].startswith('refused-restart:'))
+        self.assertIn('Reinicié', out[0])
+        self.assertEqual(len(self.alarms), 1)
+        self.assertIn(f'task-w{S1[:8]}', self.alarms[0][2])
+        self.assertEqual(self.sweep(), [])  # done: nothing again
+        self.assertEqual((len(self.typed), len(self.delivered), len(self.alarms)), (1, 1, 1))
+
+    def test_session_that_worked_after_the_refusal_is_left_alone(self):
+        self.account(switch_ago=300)
+        self.session(S1, start_ago=600)
+        self.refuse(S1, ago=60)
+        with self.c:
+            bus.touch(self.c, S1, bus.ago_s(10))  # a tool call or a turn end after the refusal
+        self.assertEqual(self.sweep(), [])
+        self.assertEqual(self.typed, [])
+
+    def test_refusal_without_switch_after_start_is_not_enough(self):
+        self.account(switch_ago=900)  # the switch is older than the process
+        self.session(S1, start_ago=600)
+        self.refuse(S1, ago=60)
+        self.sweep()
+        self.assertEqual(self.typed, [])
+
+    def test_switch_without_refusal_is_not_enough(self):
+        self.account(switch_ago=300)
+        self.session(S1, start_ago=600)
+        self.sweep()
+        self.assertEqual(self.typed, [])
+        self.refuse(S1, ago=700)  # a refusal before this process started is old
+        self.sweep()
+        self.assertEqual(self.typed, [])
+
+    def test_blocked_or_unknown_live_account_is_not_enough(self):
+        self.account(switch_ago=300, blocked_for=3600)
+        self.session(S1, start_ago=600)
+        self.refuse(S1, ago=60)
+        self.sweep()
+        self.assertEqual(self.typed, [])
+        Path(self.acct).write_text(json.dumps({'lastSwitch': int(bus.time.time() - 300)}))  # no current
+        self.sweep()
+        Path(self.acct).write_text('not json')
+        self.sweep()
+        self.assertEqual(self.typed, [])
+
+    def test_started_after_switch_and_refused_again_is_not_a_candidate(self):
+        self.account(switch_ago=900)
+        self.session(S1, start_ago=600)  # resumed on the new account: that account is the bad one
+        self.refuse(S1, ago=30)
+        self.sweep()
+        self.assertEqual(self.typed, [])
+
+    def test_ended_or_parked_row_is_not_a_candidate(self):
+        self.account(switch_ago=300)
+        self.session(S1, start_ago=600)
+        self.refuse(S1, ago=60)
+        self.end(S1)
+        self.sweep()
+        self.assertEqual(self.typed, [])
+
+    def test_resume_budget_holds(self):
+        self.account(switch_ago=300)
+        self.session(S1, start_ago=600)
+        self.session(S2, start_ago=600)
+        self.refuse(S1, ago=60)
+        self.refuse(S2, ago=50)
+        with mock.patch.dict(os.environ, {'AGENT_BUS_RESUME_BUDGET': '1'}):
+            self.sweep()
+            self.assertEqual(len(self.typed), 1)  # the exit sent takes the one slot
+            with self.c:
+                self.c.execute("INSERT INTO events VALUES(?,?,?,?)", (bus.now(), 'other', 'wake', '{}'))
+            self.end(S1)
+            self.sweep()
+            self.assertEqual(self.delivered, [])  # budget used: S1 waits for the next pull
+            self.assertEqual(len(self.typed), 1)
+        self.sweep()
+        self.assertEqual(len(self.delivered), 1)
+
+    def test_loop_guard(self):
+        self.account(switch_ago=300)
+        self.session(S1, start_ago=600)
+        with self.c:
+            for ago in (1200, 900):
+                self.c.execute("INSERT INTO events VALUES(?,?,?,?)", (bus.ago_s(ago), S1, 'refused-exit',
+                                                                      json.dumps({'refused_at': bus.ago_s(ago + 5)})))
+        self.refuse(S1, ago=60)
+        out = self.sweep()
+        self.assertEqual(self.typed, [])
+        self.assertIn('ya se reinició 2 veces', out[0])
+        self.assertEqual(len(self.alarms), 1)
+        self.assertEqual(self.sweep(), [])  # told once
+        self.assertEqual(len(self.alarms), 1)
+
+    def test_release_desk_skipped(self):
+        self.account(switch_ago=300)
+        self.session(S1, start_ago=600, tmux='release-desk', cwd='/srv/release-desk')
+        self.refuse(S1, ago=60)
+        out = self.sweep()
+        self.assertEqual(self.typed, [])
+        self.assertIn('No reinicié', out[0])
+        self.assertIn('release desk', out[0])
+        self.sweep()
+        self.assertEqual(len(self.alarms), 1)
+
+    def test_no_close_after_exit_is_reported_not_forced(self):
+        self.account(switch_ago=300)
+        self.session(S1, start_ago=600)
+        self.refuse(S1, ago=600 - 10)
+        with self.c:
+            self.c.execute("INSERT INTO events VALUES(?,?,?,?)", (bus.ago_s(400), S1, 'refused-exit',
+                                                                  json.dumps({'refused_at': bus.ago_s(590)})))
+        out = self.sweep()
+        self.assertIn('no se cerró', out[0])
+        self.assertEqual((self.typed, self.delivered), ([], []))
+
+    def test_laptop_row_is_not_touched(self):
+        self.account(switch_ago=300)
+        self.session(S1, start_ago=600)
+        with self.c:
+            self.c.execute("UPDATE sessions SET host='local' WHERE session_id=?", (S1,))
+        self.refuse(S1, ago=60)
+        self.assertEqual(self.sweep(), [])
+        self.assertEqual(self.typed, [])
+
+    def test_hook_records_refusal_and_start(self):
+        bus.hook(json.dumps({'session_id': S1, 'hook_event_name': 'SessionStart', 'cwd': self.tmp.name,
+                             'source': 'resume'}), host=bus.SERVER_LABEL, tmux='task-w11111111', c=self.c)
+        bus.hook(json.dumps({'session_id': S1, 'hook_event_name': 'SessionStart', 'cwd': self.tmp.name,
+                             'source': 'compact'}), host=bus.SERVER_LABEL, tmux='task-w11111111', c=self.c)
+        self.hook({'session_id': S1, 'hook_event_name': 'StopFailure', 'error': 'oauth_org_not_allowed'})
+        self.hook({'session_id': S1, 'hook_event_name': 'StopFailure', 'error': 'rate_limit'})
+        types = [r[0] for r in self.c.execute("SELECT type FROM events WHERE session_id=? ORDER BY rowid", (S1,))]
+        self.assertEqual(types.count('start'), 1)  # a compact is the same process
+        self.assertEqual(types.count('refused'), 1)
+        data = json.loads(self.c.execute("SELECT data FROM events WHERE type='refused'").fetchone()[0])
+        self.assertEqual(data['error'], 'oauth_org_not_allowed')
+        for raw in ('not json', '[]', '{}', '{"hook_event_name": "StopFailure"}'):
+            self.hook(None, raw=raw)  # asserts exit 0
+
+
+if __name__ == '__main__':
     unittest.main()

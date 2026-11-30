@@ -1568,7 +1568,16 @@ def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
                                                   (sid,)).fetchone()):
             return
     with c:
+        if ev == "StopFailure":  # a refused login: refused_restart_sweep restarts the process after a switch
+            if p.get("error") in REFUSED_ERRORS:
+                c.execute("INSERT INTO events VALUES(?,?,?,?)",
+                          (t, sid, "refused", json.dumps({"error": p.get("error"), "tmux": tmux or ""})))
+            return
         if ev == "SessionStart":
+            if host == SERVER_LABEL and p.get("source", "startup") in ("startup", "resume"):
+                # a new claude process (not a /clear or compact): refused_restart_sweep compares it with the switch
+                c.execute("INSERT INTO events VALUES(?,?,?,?)",
+                          (t, sid, "start", json.dumps({"source": p.get("source", "startup")})))
             if host and runs_here(host):  # server session seen on server: its cwd is here
                 cwd = p.get("cwd") or os.getcwd()
                 branch = git(cwd, "branch", "--show-current")
@@ -4445,6 +4454,170 @@ def model_limit_sweep(c):
     return done
 
 
+# A refused login (StopFailure error oauth_org_not_allowed, account_on_hold or billing_error): every prompt typed
+# into the same process is refused again, because the process keeps the login it started with. Only a new process
+# (`/exit`, then `claude --resume`) takes the account that claude-account switched to.
+# refused_restart_sweep does it, in two pulls: /exit first, then the resume of `deliver`.
+REFUSED_ERRORS = ("oauth_org_not_allowed", "account_on_hold", "billing_error")
+REFUSED_MAX_AGE = 86400     # s: an older refusal is not acted on
+REFUSED_EXIT_WAIT = 300     # s: a row that did not end this long after /exit is reported, not forced
+REFUSED_LOOP_MAX = 2        # restarts of one session in REFUSED_LOOP_WINDOW, then stop and report
+REFUSED_LOOP_WINDOW = 3600  # s
+REFUSED_RESUMES_PER_PULL = 1  # a resume can take a minute: pull must not wait long
+REFUSED_WAKE_TEXT = ("Anthropic rechazó la cuenta con la que corría esta sesión, y el router ya cambió de cuenta. "
+                     "El bus cerró la sesión y la abrió de nuevo con la cuenta nueva. Sigue con la tarea donde la dejaste.")
+
+
+def account_state():
+    """claude-account's state file (read only): lastSwitch, lastAutoSwitch, current, blocked. {} when unreadable."""
+    path = (os.environ.get("AGENT_BUS_ACCOUNT_STATE")
+            or os.path.expanduser("~/.claude-account/state.json"))
+    try:
+        with open(path) as fh:
+            st = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return st if isinstance(st, dict) else {}
+
+
+def account_switch():
+    """(time of the last account switch, ISO or None; True when the live account is known and not blocked).
+    claude-account writes lastSwitch at every switch (switch_to) and lastAutoSwitch after an automatic one."""
+    st = account_state()
+    nums = [v for v in (st.get("lastSwitch"), st.get("lastAutoSwitch"))
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0]
+    at = datetime.fromtimestamp(max(nums), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if nums else None
+    cur, blocked = st.get("current"), st.get("blocked")
+    until = blocked.get(cur, 0) if isinstance(blocked, dict) and isinstance(cur, str) and cur else None
+    free = isinstance(until, (int, float)) and not isinstance(until, bool) and until <= time.time()
+    return at, free
+
+
+def last_start(c, sid, s):
+    """When the claude process of `sid` started: its newest «start» event (SessionStart startup or resume), else
+    started_at."""
+    r = c.execute("SELECT MAX(at) AS at FROM events WHERE session_id=? AND type='start'", (sid,)).fetchone()
+    return max([x for x in ((r["at"] if r else None), s["started_at"]) if x] or [""])
+
+
+def refused_marks(c, sid):
+    """{refused_at: {type: at}} of the sweep's own events for `sid` (refused-exit, refused-restart, refused-skip)."""
+    out = {}
+    for r in c.execute("SELECT at, type, data FROM events WHERE session_id=? AND type IN "
+                       "('refused-exit', 'refused-restart', 'refused-skip') AND at>=?",
+                       (sid, ago_s(2 * REFUSED_MAX_AGE))):
+        try:
+            key = (json.loads(r["data"] or "{}") or {}).get("refused_at")
+        except (ValueError, AttributeError):
+            continue
+        if key:
+            out.setdefault(key, {})[r["type"]] = r["at"]
+    return out
+
+
+def is_release_desk(s):
+    return row_text(s, "tmux") == "release-desk" or bool(re.search(r"/release-desk(/|$)", row_text(s, "cwd")))
+
+
+def refused_restart_sweep(c):
+    """server: restart the live sessions that Anthropic refused, after the router switched the account. A
+    session is a candidate only when ALL hold: a «refused» event (StopFailure hook) newer than its process start;
+    an account switch after that start (the process still holds the old login); the live account is not blocked.
+    A process that started after the switch and is refused again is not one: the live account is the bad one.
+    Pull 1 types /exit (refused-exit). A later pull sees the row ended and its tmux gone, and resumes it the way
+    `agent-bus deliver` does (refused-restart). No end in REFUSED_EXIT_WAIT: reported, nothing forced. The
+    release desk, and a session restarted REFUSED_LOOP_MAX times in REFUSED_LOOP_WINDOW, are reported, not
+    restarted. resume_budget() holds: over it, a session waits for the next pull. One alarm line when something
+    ended (restarted or not). Returns the report lines."""
+    latest = {}
+    for r in c.execute("""SELECT s.*, e.at AS refused_at FROM events e JOIN sessions s ON s.session_id=e.session_id
+                          WHERE e.type='refused' AND e.at>=? AND COALESCE(s.host, 'local')=? ORDER BY e.at""",
+                       (ago_s(REFUSED_MAX_AGE), SERVER_LABEL)):
+        latest[r["session_id"]] = r  # the newest refusal of each session
+    if not latest:
+        return []
+    budget = resume_budget()
+    done, notdone, fresh, pending = [], [], [], 0
+
+    def label(sid, s):
+        n = session_name(c, sid, create=False)
+        place = row_text(s, "tmux") or sid[:8]
+        return f"{n} ({place})" if n else place
+
+    def mark(sid, typ, t_r, **data):
+        with c:
+            event(c, sid, typ, {"refused_at": t_r, **data})
+
+    resumed = 0
+    for sid, s in latest.items():  # pull 2: the exits sent before
+        t_r = s["refused_at"]
+        m = refused_marks(c, sid).get(t_r, {})
+        if "refused-restart" in m or "refused-skip" in m:
+            continue
+        if "refused-exit" not in m:
+            fresh.append((sid, s, t_r))
+            continue
+        exit_at = m["refused-exit"]
+        closed = s["ended_at"] and s["ended_at"] >= exit_at
+        if closed and ssh(f"{SERVER_TMUX} has-session -t '=task-w{sid[:8]}' 2>/dev/null")[0] != 0:
+            if resumed >= REFUSED_RESUMES_PER_PULL or (budget and recent_resumes(c) >= budget):
+                pending += 1  # the next pull resumes it
+                continue
+            out = deliver(c, sid, REFUSED_WAKE_TEXT, ref=f"refused-restart:{t_r}", source="agent-bus")
+            resumed += 1
+            mark(sid, "refused-restart", t_r, outcome=out[:300])
+            done.append(label(sid, s) + ("" if "ok: " in out else " (reanudación en cola)"))
+        elif older_than(exit_at, REFUSED_EXIT_WAIT):
+            mark(sid, "refused-skip", t_r, why="no-close")
+            notdone.append(f"{label(sid, s)}: no se cerró {REFUSED_EXIT_WAIT // 60} min después de /exit")
+        else:
+            pending += 1  # still closing
+    switch_at, free = account_switch() if fresh else (None, False)
+    for sid, s, t_r in fresh:  # pull 1: the new refusals
+        if s["ended_at"] or s["parked_at"]:
+            continue  # not live: a park or a later resume gets a new process with the live account anyway
+        if (s["last_seen"] or "") > t_r:
+            continue  # it worked after the refusal (a tool, a turn end, a bus command): never /exit a session that works
+        start = last_start(c, sid, s)
+        if not (t_r > start and switch_at and switch_at > start and free):
+            continue  # no switch since this process started, or the live account is blocked: the router acts first
+        if is_release_desk(s):
+            mark(sid, "refused-skip", t_r, why="release-desk")
+            notdone.append(f"{label(sid, s)}: release desk")
+            continue
+        n = c.execute("SELECT COUNT(*) AS n FROM events WHERE session_id=? AND type='refused-exit' AND at>=?",
+                      (sid, ago_s(REFUSED_LOOP_WINDOW))).fetchone()["n"]
+        if n >= REFUSED_LOOP_MAX:
+            mark(sid, "refused-skip", t_r, why="loop")
+            notdone.append(f"{label(sid, s)}: ya se reinició {n} veces en {REFUSED_LOOP_WINDOW // 60} min")
+            continue
+        if budget and recent_resumes(c) + pending >= budget:
+            log_change(f"refused-budget:{sid}", f"{sid[:8]} refused: waits for the resume budget")
+            continue
+        place = row_text(s, "tmux")
+        if not place:
+            mark(sid, "refused-skip", t_r, why="no-tmux")
+            notdone.append(f"{label(sid, s)}: el bus no tiene su tmux")
+            continue
+        rc = deliver_tmux(place, "/exit")
+        if rc in (0, 4, 7):  # typed (4, 7: maybe): the next pull looks for the end
+            mark(sid, "refused-exit", t_r, place=place, rc=rc)
+            pending += 1
+            log_line(f"{sid[:8]} refused ({place}): /exit after the account switch")
+        else:
+            log_change(f"refused-exit:{sid}", f"{sid[:8]} refused ({place}): /exit not typed (herdr-deliver {rc})")
+    lines = []
+    if done:
+        lines.append("Reinicié con la cuenta nueva: " + ", ".join(done) + ".")
+    if notdone:
+        lines.append("No reinicié: " + "; ".join(notdone) + ".")
+    if lines:
+        line = " ".join(lines)
+        log_line("refused restart: " + line)
+        harness_alarm(f"agent-bus:refused-restart:{now()}", "Sesiones rechazadas por Anthropic", line)
+    return lines
+
+
 def tell_model_limit(c, sid, about, place, host=SERVER_LABEL):
     """One Polar card for a session at «You've reached your … limit» (card_once gives the result). No key."""
     where = attach_line(place) if host == SERVER_LABEL else "- Dónde: en la pestaña de esa sesión."
@@ -6279,6 +6452,12 @@ def pull(c, max_n=5, budget=60.0):
                 out.append(f"{name}: model limit menu; switched to Opus")
         except Exception as e:
             log_line(f"model limit sweep: {e}")
+        try:
+            out.extend(refused_restart_sweep(c))
+        except BusOffline:
+            raise
+        except Exception as e:
+            log_line(f"refused restart sweep: {e}")
         try:
             stuck_answers(c)
             stuck_sweep(c)
