@@ -5211,7 +5211,8 @@ class FreshWakeTest(BusBase):
                 os.environ[k] = v
         super().tearDown()
 
-    def parked(self, minutes, note='next: apply tariff', host=None):
+    def parked(self, minutes, note='next: apply tariff', host=None, fixed=False):
+        """`fixed`: a message time that does not follow the wall clock (two runs must give one text)."""
         self.repo()
         self.calls = self.fake_herdr()
         with self.c:
@@ -5223,7 +5224,7 @@ class FreshWakeTest(BusBase):
                            (minutes_ago(minutes), host, A))
             if not note:
                 self.c.execute("UPDATE events SET data=json_set(data, '$.note', '') WHERE type='park'")
-        bus.match_slack(self.c, [self.msg(text='approved')])
+        bus.match_slack(self.c, [self.msg(text='approved', **({'ts': '4102444800.0'} if fixed else {}))])
 
     def runs(self):
         return [c[3] for c in self.calls if c[:2] == ('pane', 'run')]
@@ -5268,8 +5269,8 @@ class FreshWakeTest(BusBase):
         if cap is not None:
             self.addCleanup(setattr, bus, 'WAKE_PROMPT_CAP', bus.WAKE_PROMPT_CAP)
             bus.WAKE_PROMPT_CAP = cap
-        self.parked(minutes)
-        if pin:  # one fixed key: two builds are compared, and the text names the key
+        self.parked(minutes, fixed=pin)
+        if pin:  # one fixed key and message time: two builds are compared, and the text names both
             with self.c:
                 self.c.execute("UPDATE waits SET key='2030-01-01T00:00:00Z' WHERE kind='time'")
         key = self.c.execute("SELECT key FROM waits WHERE kind='time'").fetchone()[0]
