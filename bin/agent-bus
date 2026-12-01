@@ -38,7 +38,8 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus name <session_id> [--set <Name>]   (the session's first name; assigned once, kept through handoffs; --set renames)
   agent-bus lineage <session_id>   (JSON list: the id, then every successor by handoff_from, oldest first)
   agent-bus initiative set <slug> --title T [--pmo <PMO task id>] [--state S] [--next T] [--waits T]
-                                   [--progress <done>/<total> [--doing <n>]]   (alone: sets the count, no claim, no note)
+                                   [--progress <done>/<total> [--doing <n>]]   (alone: sets the count, no claim, no note;
+                                   --progress and --doing work only on set and note)
   agent-bus park --wait person:Alex --wait time:+2h --about "reply on tariff" --note-file note.md
   agent-bus park also adds a polar:<id> wait for each Polar card of the session that waits for the owner (pending, shown)
   agent-bus park that waits only for times, the first more than a day away, sends the owner a «¿espera o avanza ya?» card (wait task:longwait:<id>)
@@ -1999,17 +2000,23 @@ def polar_owner_ids(sid):
 # ---- initiatives ------------------------------------------------------------
 # An initiative is one top-level goal of the owner (a row of his PMO Roadmap). Sessions join one, and write a note
 # when they stop: what is done, what is left, who has the next step. Home shows the open ones.
+def die2(msg):
+    """One line on stderr and exit 2 (a bad input: nothing was changed)."""
+    print(msg, file=sys.stderr)
+    sys.exit(2)
+
+
 def parse_progress(progress, doing=None):
     """`--progress <done>/<total>` and `--doing <n>` to (done, total, doing), or (None, error line)."""
     form = "agent-bus: --progress is <done>/<total> (whole numbers, done <= total), for example 5/16; --doing <n> needs it and is 0 to total-done."
     if progress is None:
         return None, form if doing is not None else None
-    m = re.fullmatch(r"(\d+)/(\d+)", progress.strip())
+    m = re.fullmatch(r"(\d{1,9})/(\d{1,9})", progress, re.ASCII)
     if not m or int(m.group(1)) > int(m.group(2)):
         return None, form
     done, total = int(m.group(1)), int(m.group(2))
     if doing is not None:
-        if not re.fullmatch(r"\d+", doing.strip()) or int(doing) > total - done:
+        if not re.fullmatch(r"\d{1,9}", doing, re.ASCII) or int(doing) > total - done:
             return None, form
         doing = int(doing)
     return (done, total, doing), None
@@ -2023,18 +2030,28 @@ def progress_cell(d):
     return cell + (f" ({d['progress_doing']})" if d.get("progress_doing") is not None else "")
 
 
-def progress_stale(c, slug):
-    """"never" or the UTC stamp of the last count when the count is missing or more than 24 h old; else None."""
-    r = c.execute("SELECT progress_total, progress_at FROM initiatives WHERE slug=?", (slug,)).fetchone()
-    if not r or r["progress_total"] is None or not r["progress_at"]:
-        return "never"
+def progress_reminder(c, slug):
+    """The reminder text for a note that gave no count, or None: no count, or a count older than 24 h, on an open
+    initiative that has a PMO task. A bus with the old schema (no progress columns) gives no reminder."""
     try:
-        at = datetime.strptime(r["progress_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-    except ValueError:
-        return "never"
-    if datetime.now(timezone.utc) - at > timedelta(hours=24):
-        return at.strftime("%Y-%m-%d %H:%M UTC")
-    return None
+        r = c.execute("SELECT pmo, state, progress_total, progress_at FROM initiatives WHERE slug=?", (slug,)).fetchone()
+    except sqlite3.Error:  # the server runs an older agent-bus: the note is saved, the reminder is only a help
+        return None
+    if not r or not (r["pmo"] or "").strip() or r["state"] in ("done", "paused"):
+        return None
+    why = f"progress: no count for {slug} yet"
+    if r["progress_total"] is not None and r["progress_at"]:
+        try:
+            at = datetime.strptime(r["progress_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except ValueError:
+            at = None
+        if at:
+            age = datetime.now(timezone.utc) - at
+            if age <= timedelta(hours=24):
+                return None
+            why = f"progress: the count for {slug} is {max(1, age.days)} days old"
+    return (why + "\ncount the subtasks of its PMO task (pmo_get_task: subtaskDoneCount / subtaskCount; --doing = the "
+            f"ones in progress) and run: agent-bus initiative set {slug} --progress <done>/<total> --doing <n>")
 
 
 def initiative_set(c, slug, sid=None, title=None, pmo=None, state=None, next_step=None, waits_on=None, text=None,
@@ -7168,6 +7185,8 @@ def cli(argv):
         sys.exit(0 if r["owner"] else 3)
     elif cmd == "initiative":
         sub, slug = (pos + ["", ""])[:2]
+        if sub not in ("set", "note") and ("--progress" in args or "--doing" in args):
+            die2(f"agent-bus: --progress and --doing work only on `initiative set` and `initiative note`, not on `{sub}`.")
         if sub == "show":
             r = c.execute("SELECT * FROM initiatives WHERE slug=?", (slug,)).fetchone()
             if not r:
@@ -7180,20 +7199,26 @@ def cli(argv):
             text = flag(args, "--text")
             if sub == "note" and text is None:
                 sys.exit("agent-bus: initiative note needs --text \"<done, left, who has the next step>\".")
+            for f in ("--progress", "--doing"):  # a flag twice, or last with no value: refuse before any write
+                if args.count(f) > 1 or (f in args and args.index(f) == len(args) - 1):
+                    die2(f"agent-bus: {f} needs one value, given once. Use --progress <done>/<total> [--doing <n>].")
             prog, perr = parse_progress(flag(args, "--progress"), flag(args, "--doing"))
             if perr:
-                print(perr, file=sys.stderr)
-                sys.exit(2)
+                die2(perr)
+            if prog:
+                try:
+                    c.execute("SELECT progress_total FROM initiatives LIMIT 1").fetchall()
+                except sqlite3.Error:  # an old server also raises sqlite3.OperationalError here (_sqlite_error)
+                    die2("agent-bus: this bus has no progress columns yet (update the server first)")
             sid = need_session(args) if sub != "set" else (flag(args, "--session") or my_session(None))
             code, msg = initiative_set(c, slug, sid, flag(args, "--title"), flag(args, "--pmo"), flag(args, "--state"),
                                        flag(args, "--next"), flag(args, "--waits"), text if sub == "note" else None,
                                        join=sub == "join", progress=prog)
             print(msg, file=sys.stderr if code else sys.stdout)
             if sub == "note" and code == 0 and not prog:
-                since = progress_stale(c, slug)
-                if since:
-                    print(f"progress: not counted since {since}. Count the PMO subtasks of the initiative task and add "
-                          "--progress <done>/<total> [--doing <in progress>] to the note.")
+                reminder = progress_reminder(c, slug)
+                if reminder:
+                    print(reminder)
             sys.exit(code)
         elif sub == "deliver":
             tf = flag(args, "--text-file")

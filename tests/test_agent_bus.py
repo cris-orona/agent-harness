@@ -8192,8 +8192,8 @@ class TimeWaitFollowupTest(BusBase):
                     self.c.execute('UPDATE sessions SET parked_at=NULL')
 
 
-class InitiativeProgressTest(BusBase):
-    """The progress count of an initiative (`--progress <done>/<total> [--doing <n>]`)."""
+class ProgressBase(BusBase):
+    """Helpers for the progress tests."""
     COLS = ('progress_done', 'progress_doing', 'progress_total', 'progress_at', 'progress_by')
 
     def setUp(self):
@@ -8213,6 +8213,10 @@ class InitiativeProgressTest(BusBase):
             args += ['--text', 'Hecho.']
         return self.run_cli(*args)
 
+
+
+class InitiativeProgressTest(ProgressBase):
+    """The progress count of an initiative (`--progress <done>/<total> [--doing <n>]`)."""
     def test_set_progress(self):
         r = self.prog('--progress', '5/16')
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -8261,13 +8265,14 @@ class InitiativeProgressTest(BusBase):
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM claims WHERE kind='initiative'").fetchone()[0], 1)
 
     def test_reminder(self):
+        with self.c:
+            self.c.execute("UPDATE initiatives SET pmo='t1'")
         r = self.prog(sub='note')
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('progress: not counted since never.', r.stdout)
-        self.assertIn('--progress <done>/<total> [--doing <in progress>]', r.stdout)
+        self.assertIn('progress: no count for demo-prog yet', r.stdout)
         with self.c:
             self.c.execute("UPDATE initiatives SET progress_done=1, progress_total=2, progress_at='2026-01-02T03:04:05Z'")
-        self.assertIn('not counted since 2026-01-02 03:04 UTC.', self.prog(sub='note').stdout)
+        self.assertIn('progress: the count for demo-prog is', self.prog(sub='note').stdout)
         self.prog('--progress', '1/2')  # fresh now
         self.assertNotIn('progress:', self.prog(sub='note').stdout)
 
@@ -8301,3 +8306,110 @@ class InitiativeProgressTest(BusBase):
         for k in self.COLS:
             self.assertIn(k, d)
             self.assertIsNone(d[k])
+
+
+class InitiativeProgressHardeningTest(ProgressBase):
+    """Review fixes: input limits, flags, old schema, the reminder text."""
+
+    def pmo(self, state=None):
+        with self.c:
+            self.c.execute("UPDATE initiatives SET pmo='t1'" + (f", state='{state}'" if state else ''))
+
+    def unchanged(self, *argv):
+        before = (self.row(), self.c.execute('SELECT COUNT(*) FROM initiative_notes').fetchone()[0])
+        r = self.run_cli('initiative', *argv)
+        self.assertEqual(r.returncode, 2, argv)
+        self.assertEqual(len(r.stderr.strip().splitlines()), 1, r.stderr)
+        self.assertNotIn('Traceback', r.stderr)
+        self.assertEqual((self.row(), self.c.execute('SELECT COUNT(*) FROM initiative_notes').fetchone()[0]), before)
+
+    def test_bad_digits_and_spaces(self):
+        for extra in (('--progress', '99999999999999999999/99999999999999999999'), ('--progress', '５/１６'),
+                      ('--progress', ' 5/16'), ('--progress', '5/16 '), ('--progress', '1/16', '--doing', '３'),
+                      ('--progress', '1/16', '--doing', ' 2')):
+            self.unchanged('set', 'demo-prog', '--session', A, *extra)
+
+    def test_doing_zero(self):
+        self.assertEqual(self.prog('--progress', '2/4', '--doing', '0').returncode, 0)
+        self.assertEqual(self.row()['progress_doing'], 0)
+        self.assertIn('2/4 (0)', self.run_cli('initiatives').stdout)
+
+    def test_flag_without_value_or_twice(self):
+        for flag_ in ('--progress', '--doing'):
+            self.unchanged('note', 'demo-prog', '--session', A, '--text', 'hi', flag_)
+        self.unchanged('note', 'demo-prog', '--session', A, '--text', 'hi', '--progress', '1/4', '--progress', '2/4')
+        self.unchanged('set', 'demo-prog', '--session', A, '--progress', '1/4', '--doing', '1', '--doing', '2')
+        self.unchanged('note', 'demo-prog', '--session', A, '--text', 'hi', '--progress', '1/4', '--doing')
+
+    def test_only_on_set_and_note(self):
+        for sub in ('join', 'show', 'deliver'):
+            self.unchanged(sub, 'demo-prog', '--session', A, '--progress', '1/4')
+            self.unchanged(sub, 'demo-prog', '--session', A, '--doing', '1')
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM claims WHERE kind='initiative'").fetchone()[0], 0)
+
+    def test_reminder_text(self):
+        self.pmo()
+        out = self.prog(sub='note').stdout.splitlines()
+        self.assertEqual(out[0], 'ok')
+        self.assertEqual(out[1], 'progress: no count for demo-prog yet')
+        self.assertEqual(out[2], 'count the subtasks of its PMO task (pmo_get_task: subtaskDoneCount / subtaskCount; '
+                                 '--doing = the ones in progress) and run: agent-bus initiative set demo-prog '
+                                 '--progress <done>/<total> --doing <n>')
+        self.assertEqual(len(out), 3)
+
+    def test_no_reminder_without_pmo_or_when_closed(self):
+        self.assertNotIn('progress:', self.prog(sub='note').stdout)  # no pmo value
+        for st in ('paused', 'done'):
+            self.pmo(st)
+            self.assertNotIn('progress:', self.prog(sub='note').stdout, st)
+        self.pmo('waiting')
+        self.assertIn('progress: no count', self.prog(sub='note').stdout)
+
+    def test_24_hour_boundary(self):
+        self.pmo()
+        for hours, expect in ((23, False), (25, True)):
+            at = (bus.datetime.now(bus.timezone.utc) - bus.timedelta(hours=hours)).strftime('%Y-%m-%dT%H:%M:%SZ')
+            with self.c:
+                self.c.execute('UPDATE initiatives SET progress_done=1, progress_total=2, progress_at=?', (at,))
+            out = self.prog(sub='note').stdout
+            self.assertEqual('is 1 days old' in out, expect, hours)
+            if expect:
+                self.assertIn('progress: the count for demo-prog is 1 days old', out)
+
+    def test_second_connect_keeps_the_count(self):
+        self.prog('--progress', '5/16', '--doing', '2')
+        before = self.row()
+        bus.connect().close()
+        self.assertEqual(self.row(), before)
+
+    def old_schema_run(self, *argv):
+        """Run the CLI on a bus whose initiatives table has no progress columns (an old server)."""
+        p = os.path.join(self.tmp.name, 'oldserver.db')
+        if not os.path.exists(p):
+            real = os.environ['AGENT_BUS_DB']
+            os.environ['AGENT_BUS_DB'] = p
+            c = bus.connect()
+            with c:
+                for col in self.COLS:
+                    c.execute(f'ALTER TABLE initiatives DROP COLUMN {col}')
+                c.execute("INSERT INTO initiatives(slug, title, pmo, state) VALUES('demo-prog','Demo','t1','active')")
+                bus.touch(c, A)
+            c.close()
+            os.environ['AGENT_BUS_DB'] = real
+        code = ("import sys, sqlite3, importlib.machinery as m, importlib.util as u\n"
+                "l = m.SourceFileLoader('ab', sys.argv[1]); s = u.spec_from_loader('ab', l); b = u.module_from_spec(s)\n"
+                "l.exec_module(b)\n"
+                "def conn():\n    c = sqlite3.connect(sys.argv[2]); c.row_factory = sqlite3.Row; return c\n"
+                "b.connect = conn\nb.cli(sys.argv[3:])\n")
+        return p, subprocess.run([sys.executable, '-c', code, str(PATH), p, 'initiative', *argv],
+                                 capture_output=True, text=True, timeout=10)
+
+    def test_old_schema_flag_and_reminder(self):
+        p, r = self.old_schema_run('set', 'demo-prog', '--session', A, '--progress', '1/2')
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(r.stderr.strip(), 'agent-bus: this bus has no progress columns yet (update the server first)')
+        p, r = self.old_schema_run('note', 'demo-prog', '--session', A, '--text', 'hi')
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, 'ok'), r.stderr)
+        self.assertNotIn('Traceback', r.stderr)
+        n = sqlite3.connect(p).execute('SELECT COUNT(*) FROM initiative_notes').fetchone()[0]
+        self.assertEqual(n, 1)  # the note is saved, and the flag run above saved nothing
