@@ -7422,7 +7422,7 @@ class DeadSweepTest(BusBase):
         self.assertIsNone(self.ended())
 
     def test_a_bad_time_keeps_the_row(self):
-        self.row(A)
+        self.row(A, seen=bus.now())
         self.succ('garbage')
         self.assertEqual(bus.dead_sweep(self.c), [])
         self.succ(self.OLD)
@@ -7455,8 +7455,8 @@ class DeadSweepTest(BusBase):
             ('tmux present', dict(tmux='task-wa'), lambda: setattr(self, 'tmux', {'task-wa'})),
             ('process has id', dict(tmux='task-wa'), lambda: setattr(self, 'sps', 'claude --resume ' + A)),
             ('recent', dict(tmux='task-wa', seen=bus.now()), lambda: None),
-            ('no tmux', dict(tmux=None), lambda: None),
-            ('empty tmux', dict(tmux=''), lambda: None),
+            ('no tmux, recent', dict(tmux=None, seen=bus.now()), lambda: None),
+            ('empty tmux, recent', dict(tmux='', seen=bus.now()), lambda: None),
             ('tmux call failed', dict(tmux='task-wa'), lambda: setattr(self, 'tmux', None)),
             ('ps failed', dict(tmux='task-wa'), lambda: setattr(self, 'sps', None)),
             ('parked', dict(tmux='task-wa', parked='2026-01-01T00:00:00Z'), lambda: None),
@@ -7477,6 +7477,79 @@ class DeadSweepTest(BusBase):
         self.assertEqual([x[0] for x in bus.dead_sweep(self.c)], [A])
         self.assertTrue(self.ended())
 
+    # d: no pane and no tmux, silent for a day
+    def test_d_no_place_silent_for_a_day_closes_on_both_roles(self):
+        for role, host in (('client', 'local'), ('server', 'server')):
+            self.set_role(role)
+            self.panes, self.agents, self.ps, self.sps, self.tmux = {'w1:p9'}, {B}, 'zsh', 'proc', {'other'}
+            self.row(A, host=host, pane='', tmux=None)
+            got = bus.dead_sweep(self.c)
+            self.assertEqual([x[0] for x in got], [A], role)
+            self.assertIn('silent for a day', got[0][2])
+            self.assertTrue(self.ended())
+            with self.c:
+                self.c.execute("UPDATE sessions SET ended_at=NULL")
+
+    def test_d_keep_cases(self):
+        self.set_role('client')
+        cases = [
+            ('recent', dict(seen=bus.now()), lambda: None),
+            ('twelve hours', dict(seen=(__import__('datetime').datetime.now(__import__('datetime').timezone.utc) - __import__('datetime').timedelta(hours=12)).strftime('%Y-%m-%dT%H:%M:%SZ')), lambda: None),
+            ('process has id', dict(), lambda: setattr(self, 'ps', 'claude --resume ' + A)),
+            ('agent has id', dict(), lambda: setattr(self, 'agents', {A})),
+            ('ps failed', dict(), lambda: setattr(self, 'ps', None)),
+            ('agent call failed', dict(), lambda: setattr(self, 'agents', None)),
+            ('parked', dict(parked='2026-01-01T00:00:00Z'), lambda: None),
+            ('ended', dict(ended='2026-01-01T00:00:00Z'), lambda: None),
+            ('other host', dict(host='server'), lambda: None),
+            ('has a pane that lives', dict(pane='w1:p1'), lambda: setattr(self, 'panes', {'w1:p1'})),
+        ]
+        for name, kw, prep in cases:
+            self.panes, self.agents, self.ps = {'w1:p9'}, {B}, 'zsh'
+            self.row(A, **kw)
+            prep()
+            self.assertEqual(bus.dead_sweep(self.c), [], name)
+
+    def test_d_row_with_an_open_wait_or_a_pending_delivery_is_left_to_it(self):
+        self.set_role('client')
+        self.row(A, pane='', tmux=None)
+        with self.c:
+            self.c.execute("INSERT INTO waits(session_id, kind, key, created_at) VALUES(?,?,?,?)", (A, 'time', 'x', self.OLD))
+        self.assertEqual(bus.dead_sweep(self.c), [])
+        with self.c:
+            self.c.execute("UPDATE waits SET cancelled_at=?", (self.OLD,))
+            self.c.execute("INSERT INTO deliveries(session_id, text, created_at) VALUES(?,?,?)", (A, 't', self.OLD))
+        self.assertEqual(bus.dead_sweep(self.c), [])
+        with self.c:
+            self.c.execute("UPDATE deliveries SET done_at=?", (self.OLD,))
+        self.assertEqual([x[0] for x in bus.dead_sweep(self.c)], [A])
+
+    def test_d_the_canary_stand_in_is_not_listed(self):
+        """harness-canary registers the stand-in with the server host and tmux «canary»: rule d needs no tmux, rule b
+        keeps a row whose tmux lives. No id is written in the code."""
+        canary = 'ca4a2e00-0000-4000-8000-0000000000c1'
+        with self.c:
+            self.c.execute("INSERT INTO sessions (session_id, host, tmux, cwd, started_at, last_seen) VALUES (?,?,?,?,?,?)",
+                           (canary, 'server', 'canary', '/x', self.OLD, self.OLD))
+        self.row(A, host='nowhere')  # keep A out
+        self.set_role('server')
+        self.tmux = {'canary'}
+        self.assertEqual(bus.dead_sweep(self.c), [])
+        self.assertIsNone(self.c.execute("SELECT ended_at FROM sessions WHERE session_id=?", (canary,)).fetchone()[0])
+
+    def test_d_plain_terminal_session_idle_for_a_day_is_closed_and_reopens_at_its_next_hook(self):
+        """`claude` by hand in a plain terminal: no pane, no tmux, no id in the command line. Rule d closes its row
+        after a day. Its next hook reopens it (touch: ended_at=NULL), keeping its id and cwd."""
+        self.set_role('client')
+        self.panes, self.agents, self.ps = {'w1:p9'}, {B}, 'claude'  # the command line has no session id
+        self.row(A, pane='', tmux=None)
+        self.assertEqual([x[0] for x in bus.dead_sweep(self.c)], [A])
+        self.assertTrue(self.ended())
+        with self.c:
+            bus.touch(self.c, A)
+        self.assertIsNone(self.ended())
+        self.assertEqual(bus.dead_sweep(self.c), [])  # live and fresh again
+
     def test_c_laptop_keep_cases(self):
         self.set_role('client')
         cases = [
@@ -7484,7 +7557,7 @@ class DeadSweepTest(BusBase):
             ('agent has id', dict(pane='w1:p1'), lambda: setattr(self, 'agents', {A})),
             ('process has id', dict(pane='w1:p1'), lambda: setattr(self, 'ps', 'claude --resume ' + A)),
             ('recent', dict(pane='w1:p1', seen=bus.now()), lambda: None),
-            ('no pane', dict(pane=None), lambda: None),
+            ('no pane, recent', dict(pane=None, seen=bus.now()), lambda: None),
             ('no panes listed', dict(pane='w1:p1'), lambda: setattr(self, 'panes', None)),
             ('agent call failed', dict(pane='w1:p1'), lambda: setattr(self, 'agents', None)),
             ('ps failed', dict(pane='w1:p1'), lambda: setattr(self, 'ps', None)),

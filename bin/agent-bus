@@ -5765,6 +5765,7 @@ def reap_taken_over(c, panes=None, agents=None):
 DEAD_QUIET_S = 1800     # s: a row must be silent this long before the dead sweep closes it
 DEAD_SUCCESSOR_S = 600  # s: a handoff successor must be this old before its predecessor is closed
 DEAD_MAX_PER_RUN = 5
+DEAD_NO_PLACE_S = 86400  # s: a row with no pane and no tmux must be silent this long (a day) before the sweep closes it
 
 
 def dead_ps():
@@ -5811,6 +5812,32 @@ def dead_old(ts, seconds):
     return older_than(ts, seconds)
 
 
+def dead_has_work(c, sid):
+    """True when an open wait or an undelivered message waits for `sid`: a closed row would be resumed for it as a
+    second copy next to a terminal that may still run it. Rule d leaves such a row to its wait."""
+    return bool(c.execute("SELECT 1 FROM waits WHERE session_id=? AND cancelled_at IS NULL AND woken_at IS NULL "
+                          "UNION ALL SELECT 1 FROM deliveries WHERE session_id=? AND done_at IS NULL LIMIT 1",
+                          (sid, sid)).fetchone())
+
+
+def dead_no_place(c, rows, seen, host, get_ps, get_agents=None):
+    """Rule d: [(sid, host, reason)] of live rows of this host with no pane and no tmux (the place rules b and c need
+    one) that were silent for DEAD_NO_PLACE_S and whose id no process or Herdr agent shows. Any failed outside call
+    drops the rule. A row seen after the cut-off stays. The canary stand-in has a tmux (harness-canary registers it
+    with --tmux), so rule d never reads it; rule b keeps it while that tmux lives."""
+    mine = [r for r in rows if (r["host"] or "local") == host and not r["pane"] and not r["tmux"]
+            and r["session_id"] not in seen
+            and dead_old(r["last_seen"], DEAD_NO_PLACE_S) and not dead_has_work(c, r["session_id"])]
+    if not mine:
+        return []
+    text = get_ps()
+    agents = get_agents() if get_agents else set()
+    if text is None or agents is None:
+        return []
+    return [(r["session_id"], host, "no pane, no tmux, no process, silent for a day") for r in mine
+            if r["session_id"] not in text and r["session_id"] not in agents]
+
+
 def dead_candidates(c):
     """[(sid, host, reason)] of live rows that look dead. Each machine looks at its own host's rows. Any failed
     outside call drops that rule for this run (no close from a doubt)."""
@@ -5835,6 +5862,7 @@ def dead_candidates(c):
                     if (r["tmux"] not in names and r["session_id"] not in text
                             and not any(r["session_id"][:8] in n for n in names)):
                         out.append((r["session_id"], SERVER_LABEL, f"tmux {r['tmux']} is gone, no process"))
+        out += dead_no_place(c, rows, seen, SERVER_LABEL, dead_server_ps)
     elif role == "client" or role == "local":
         mine = [r for r in rows if (r["host"] or "local") == "local" and r["pane"] and r["session_id"] not in seen
                 and dead_old(r["last_seen"], DEAD_QUIET_S)]
@@ -5846,6 +5874,7 @@ def dead_candidates(c):
                 for r in mine:
                     if r["pane"] not in panes and r["session_id"] not in agents and r["session_id"] not in text:
                         out.append((r["session_id"], "local", f"pane {r['pane']} is gone, no agent, no process"))
+        out += dead_no_place(c, rows, seen, "local", dead_ps, dead_laptop_agents)
     return out
 
 
