@@ -205,7 +205,8 @@ instead of sending a real card. Alarm settings point at nothing, so no test send
 
 - Some owner-facing card texts and the Polar status words in `polar-notify` are in Spanish. Translate them.
 - The hooks installer is not included. Register `agent-bus hook` for Claude Code hook events yourself.
-  For the same-file notice, also register it for `PostToolUse` with the matcher `Edit|Write|NotebookEdit|MultiEdit`.
+  For the same-file notice, also register it for `PostToolUse` with the matcher `Edit|Write|NotebookEdit|MultiEdit`
+  and `"async": true`, so an edit waits for nothing.
 - It assumes macOS or Linux, and a single owner.
 
 ## License

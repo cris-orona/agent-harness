@@ -1517,9 +1517,13 @@ def laptop_fields(p):
         out.update(cwd=cwd, branch=git(cwd, "branch", "--show-current"), repo=os.path.basename(top) if top else "",
                    title=herdr_title(pane))
     elif isinstance(p, dict) and p.get("hook_event_name") == "PostToolUse":
-        edit = overlap_resolve(p)  # the file exists only here: resolve it now, the server cannot
-        if edit:
-            out["edit"] = edit
+        try:
+            edit = overlap_resolve(p)  # the file exists only here: resolve it now, the server cannot
+            if edit:
+                json.dumps(edit, ensure_ascii=False).encode()  # a path that cannot be written would lose the whole line
+                out["edit"] = edit
+        except Exception:
+            pass  # no edit record; the rest of the hook line (the touch) must still go out
     return out
 
 
@@ -1539,7 +1543,18 @@ def machine_fields(p):
 OVERLAP_WINDOW_H = 48
 OVERLAP_GIT_S = 1.0  # all git calls of one edit hook share this time
 OVERLAP_MAX_PATHS = 20
+OVERLAP_TELL_GAP_S = 1800  # one session gets at most one overlap message in this time
+OVERLAP_TOUCH_KEEP_DAYS = 7
+OVERLAP_ROWS_SHOWN = 3  # rows in one batched message
+OVERLAP_TEXT_MAX = 1500
 EDIT_TOOLS = ("Edit", "Write", "NotebookEdit", "MultiEdit")
+_CTRL = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def clean(text, cap):
+    """One line of plain text: every control character (C0, DEL, C1, ESC, newlines, U+2028, U+2029) is a space,
+    runs of spaces shrink to one, and the result is at most `cap` characters. Text from a client line is not trusted."""
+    return " ".join(_CTRL.sub(" ", "" if text is None else str(text)).split())[:cap]
 
 
 def overlap_resolve(p):
@@ -1628,7 +1643,14 @@ def add_path(paths_json, path):
 
 def overlap_record(c, sid, repo, path, t):
     """An edit of `sid` on repo/path: count it, and open or extend the overlap row with each other session that
-    touched the same file in the last OVERLAP_WINDOW_H hours. A settled row stays settled (only gets the path)."""
+    touched the same file in the last OVERLAP_WINDOW_H hours. A settled row stays settled (only gets the path).
+    The input comes from a client line: a path over 400 characters or with a control character is dropped, the repo
+    name is clipped to 100. No new row for a session that ended (nobody can agree with it)."""
+    if not isinstance(repo, str) or not isinstance(path, str) or not path or len(path) > 400 or clean(path, 10**6) != path:
+        return
+    repo = clean(repo, 100)
+    if not repo:
+        return
     c.execute("INSERT INTO touches(session_id, repo, path, first_at, last_at, n) VALUES(?,?,?,?,?,1) "
               "ON CONFLICT(session_id, repo, path) DO UPDATE SET last_at=excluded.last_at, n=n+1",
               (sid, repo, path, t, t))
@@ -1640,6 +1662,9 @@ def overlap_record(c, sid, repo, path, t):
             continue
         row = overlap_pair(c, other, sid, repo)
         if not row:
+            o = c.execute("SELECT ended_at FROM sessions WHERE session_id=?", (other,)).fetchone()
+            if o and o["ended_at"]:
+                continue
             for _ in range(5):
                 oid = uuid.uuid4().hex[:8]
                 if c.execute("INSERT OR IGNORE INTO overlaps(id, a, b, repo, paths, opened_at, last_at) "
@@ -1667,57 +1692,122 @@ def session_about(c, sid):
     card = c.execute("SELECT title FROM session_cards WHERE session_id=?", (sid,)).fetchone()
     line = about or (s["title"] if s else "") or (card["title"] if card else "") or \
         " ".join(x for x in ((s["repo"], s["branch"]) if s else ()) if x) or "no topic"
-    return flat(line.replace("«", "").replace("»", ""), 80)
+    return clean(line.replace("«", "").replace("»", ""), 80)
 
 
 def session_state(s):
     return "parked" if s and s["parked_at"] else "closed" if s and s["ended_at"] else "live"
 
 
-def overlap_text(c, r, side):
-    """The message for one side of overlap row `r` (a dict)."""
-    me, other = (r["a"], r["b"]) if side == "a" else (r["b"], r["a"])
+def overlap_side(c, other):
+    """(state, host) of the other session, as clean text for a message."""
     s = c.execute("SELECT host, parked_at, ended_at FROM sessions WHERE session_id=?", (other,)).fetchone()
-    state = session_state(s)
     host = "laptop" if not s or (s["host"] or "local") == "local" else s["host"]
+    return clean(session_state(s), 20), clean(host, 30)
+
+
+def overlap_paths(r):
     try:
         paths = json.loads(r["paths"] or "[]")
     except ValueError:
         paths = []
-    shown = ", ".join(paths[:5]) + (f" (+{len(paths) - 5} more)" if len(paths) > 5 else "")
-    if state == "closed":
-        how = "That session ended. Check its branch or pull request before you edit the file, then settle."
-    else:
-        how = (f"Before your next edit there, read its note (agent-bus note {other}) and agree who changes what. "
-               f"One message is enough: agent-bus deliver {other} --if-live --text-file -")
-    return (f"Same file as another session. You and session {other[:8]} («{session_about(c, other)}», {state}, {host}) "
-            f"both edited {r['repo']}: {shown} in the last {OVERLAP_WINDOW_H} hours.\n{how}\n"
-            f"Then record the agreement in one plain Spanish line: "
-            f"agent-bus overlap settle {r['id']} --text \"<who does what>\"")
+    return [clean(x, 120) for x in paths if isinstance(x, str)]
+
+
+def overlap_text(c, items):
+    """The message for one session. items: [(row dict, id of the other session)], oldest first. One row: the full
+    text. Several rows: a short list. At most OVERLAP_TEXT_MAX characters, one clean line for each item."""
+    if len(items) == 1:
+        r, other = items[0]
+        state, host = overlap_side(c, other)
+        paths = overlap_paths(r)
+        shown = ", ".join(paths[:5]) + (f" (+{len(paths) - 5} more)" if len(paths) > 5 else "")
+        text = (f"Same file as another session. You and session {other[:8]} («{session_about(c, other)}», {state}, {host}) "
+                f"both edited {clean(r['repo'], 100)}: {shown} in the last {OVERLAP_WINDOW_H} hours.\n"
+                f"Before your next edit there, read its note (agent-bus note {other}) and agree who changes what. "
+                f"One message is enough: agent-bus deliver {other} --if-live --text-file -\n"
+                f"Then record the agreement in one plain Spanish line: "
+                f"agent-bus overlap settle {r['id']} --text \"<who does what>\"")
+        return text[:OVERLAP_TEXT_MAX]
+    lines = ["Same files as other sessions."]
+    for r, other in items[:OVERLAP_ROWS_SHOWN]:
+        state, host = overlap_side(c, other)
+        paths = overlap_paths(r)
+        line = (f"{other[:8]} («{session_about(c, other)}», {state}, {host}): {clean(r['repo'], 100)}: "
+                f"{', '.join(paths[:3])} (overlap {r['id']})")
+        lines.append(line[:380])
+    if len(items) > OVERLAP_ROWS_SHOWN:
+        lines.append(f"and {len(items) - OVERLAP_ROWS_SHOWN} more: agent-bus overlaps")
+    lines.append("Before your next edit there, read each note (agent-bus note <session id>) and agree who changes what "
+                 "(agent-bus deliver <session id> --if-live --text-file -).")
+    lines.append("Then, for each row: agent-bus overlap settle <overlap id> --text \"<who does what>\"")
+    return "\n".join(lines)[:OVERLAP_TEXT_MAX]
+
+
+def overlap_ref_ids(ref):
+    """The overlap row ids in the ref of a queued overlap message (`overlap:<id>,<id>@<time>`)."""
+    return [x for x in ref[len("overlap:"):].split("@")[0].split(",") if x]
+
+
+def overlap_reconcile(c):
+    """A queued overlap message that ended without a delivery (the side parked, or its box stayed busy until the bus
+    gave up) clears told_at of its rows for that side, so the side is told when it is live again. The ref of that
+    delivery row changes (`overlap:` -> `redo:`) so it is read once."""
+    for d in c.execute("SELECT id, session_id, ref FROM deliveries WHERE ref LIKE 'overlap:%' AND done_at IS NOT NULL "
+                       "AND COALESCE(outcome,'') NOT LIKE 'delivered to %' "
+                       "AND COALESCE(outcome,'') NOT LIKE 'left in the input box%'").fetchall():
+        with c:
+            for oid in overlap_ref_ids(d["ref"]):
+                c.execute("UPDATE overlaps SET a_told_at=NULL WHERE id=? AND a=? AND settled_at IS NULL", (oid, d["session_id"]))
+                c.execute("UPDATE overlaps SET b_told_at=NULL WHERE id=? AND b=? AND settled_at IS NULL", (oid, d["session_id"]))
+            c.execute("UPDATE deliveries SET ref='redo:'||ref WHERE id=?", (d["id"],))
 
 
 def overlap_tell(c, max_n=6):
-    """Tell each live side of each open overlap once (same path as `deliver --if-live`). A parked side waits until it
-    is live; a side that ended gets nothing. Rows with no edit in OVERLAP_WINDOW_H hours are old news. Returns the
-    number of messages sent (at most max_n in one run)."""
-    n = 0
-    rows = [dict(r) for r in c.execute(
-        "SELECT * FROM overlaps WHERE settled_at IS NULL AND last_at>=? AND (a_told_at IS NULL OR b_told_at IS NULL) "
-        "ORDER BY opened_at", (ago_s(OVERLAP_WINDOW_H * 3600),))]
-    for r in rows:
-        for side in ("a", "b"):
+    """Queue ONE message for each live session that has open overlap rows not told yet (the existing `pull` job types
+    it: nothing here types). A session that ended, or whose other side ended, gets nothing. A parked side waits until
+    it is live. One session gets at most one message in OVERLAP_TELL_GAP_S; rows that wait go in its next message.
+    A queued message that ends without a delivery is told again (overlap_reconcile). Rows with no edit in
+    OVERLAP_WINDOW_H hours are old news. `touches` older than OVERLAP_TOUCH_KEEP_DAYS go. Returns the number of
+    messages queued (at most max_n in one run)."""
+    with c:
+        c.execute("DELETE FROM touches WHERE last_at<?", (ago_s(OVERLAP_TOUCH_KEEP_DAYS * 86400),))
+    overlap_reconcile(c)
+    by = {}
+    for r in c.execute("SELECT * FROM overlaps WHERE settled_at IS NULL AND last_at>=? AND "
+                       "(a_told_at IS NULL OR b_told_at IS NULL) ORDER BY opened_at",
+                       (ago_s(OVERLAP_WINDOW_H * 3600),)).fetchall():
+        r = dict(r)
+        for side, oside in (("a", "b"), ("b", "a")):
             if r[side + "_told_at"]:
                 continue
-            sid = r[side]
-            s = c.execute("SELECT parked_at, ended_at FROM sessions WHERE session_id=?", (sid,)).fetchone()
-            if session_state(s) != "live" or not s:
-                continue
-            if n >= max_n:
-                return n
-            deliver(c, sid, overlap_text(c, r, side), ref=f"overlap:{r['id']}:{side}", source="agent-bus", live_only=True)
-            with c:
+            by.setdefault(r[side], []).append((r, r[oside]))
+    n = 0
+    for sid, items in by.items():
+        s = c.execute("SELECT parked_at, ended_at FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        if not s or session_state(s) != "live":
+            continue
+        ok = []
+        for r, other in items:
+            o = c.execute("SELECT ended_at FROM sessions WHERE session_id=?", (other,)).fetchone()
+            if o and o["ended_at"]:
+                continue  # nobody to agree with: no message, told_at stays empty
+            ok.append((r, other))
+        if not ok:
+            continue
+        told = [x[0] for x in c.execute("SELECT a_told_at FROM overlaps WHERE a=? UNION ALL SELECT b_told_at FROM "
+                                        "overlaps WHERE b=?", (sid, sid)).fetchall() if x[0]]
+        if told and not older_than(max(told), OVERLAP_TELL_GAP_S):
+            continue
+        if n >= max_n:
+            break
+        ref = "overlap:" + ",".join(r["id"] for r, _ in ok) + f"@{int(time.time())}"
+        delivery_add(c, sid, overlap_text(c, ok), ref=ref, source="agent-bus", live_only=True)
+        with c:
+            for r, _ in ok:
+                side = "a" if r["a"] == sid else "b"
                 c.execute(f"UPDATE overlaps SET {side}_told_at=? WHERE id=? AND {side}_told_at IS NULL", (now(), r["id"]))
-            n += 1
+        n += 1
     return n
 
 
@@ -1774,6 +1864,10 @@ def overlap_view(c, r):
         s = c.execute("SELECT host, parked_at, ended_at FROM sessions WHERE session_id=?", (d[k],)).fetchone()
         d[k + "_about"] = session_about(c, d[k])
         d[k + "_state"] = session_state(s)
+    d["paths"] = [clean(x, 120) for x in d["paths"] if isinstance(x, str)]
+    d["repo"] = clean(d.get("repo"), 100)
+    for k in ("a_state", "b_state"):
+        d[k] = clean(d[k], 20)
     d["status"] = "settled" if d.get("settled_at") else "open"
     return d
 
@@ -1803,7 +1897,7 @@ def overlap_cli(c, cmd, args, pos):
             print(json.dumps(rows, ensure_ascii=False))
             return
         for d in rows:
-            end = f"settled: {d['settle_text']}" if d["settled_at"] else "open"
+            end = f"settled: {clean(d['settle_text'], 300)}" if d["settled_at"] else "open"
             print(f"{d['id']}  {d['repo']}  {len(d['paths'])} paths  {d['a'][:8]} («{d['a_about']}») + "
                   f"{d['b'][:8]} («{d['b_about']}»)  {end}")
         return
@@ -1812,10 +1906,10 @@ def overlap_cli(c, cmd, args, pos):
         d = overlap_view(c, overlap_find(c, pos[1]))
         for k in ("id", "repo", "status", "opened_at", "last_at", "a", "a_about", "a_state", "a_told_at", "b", "b_about",
                   "b_state", "b_told_at", "settled_at", "settled_by", "settle_text"):
-            print(f"{k}: {d.get(k) or ''}")
+            print(f"{k}: {clean(d.get(k) or '', 300)}")
         print("paths:\n" + "\n".join("  " + x for x in d["paths"]))
     elif sub == "settle" and len(pos) > 1:
-        text = " ".join((flag(args, "--text") or "").split())
+        text = clean(flag(args, "--text") or "", 300)
         if not text:
             sys.stderr.write("agent-bus: overlap settle needs --text \"<who does what>\" (one plain line).\n")
             sys.exit(2)
@@ -1885,6 +1979,13 @@ def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
                 ev != "SessionStart" or c.execute("SELECT 1 FROM events WHERE session_id=? AND type='taken-over'",
                                                   (sid,)).fetchone()):
             return
+    edit = None  # the file of an edit: resolved before the transaction (git takes up to 1 s; a write lock must not wait for it)
+    if ev == "PostToolUse" and p.get("tool_name") in EDIT_TOOLS and \
+            c.execute("SELECT 1 FROM sessions WHERE session_id=?", (sid,)).fetchone():
+        try:
+            edit = pre.get("edit") if isinstance(pre, dict) else (overlap_resolve(p) if not host or runs_here(host) else None)
+        except Exception as e:
+            log_line(f"overlap resolve: {e}")
     with c:
         if ev == "StopFailure":  # a refused login: refused_restart_sweep restarts the process after a switch
             if p.get("error") in REFUSED_ERRORS:
@@ -1963,9 +2064,6 @@ def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
                 cmd = str((p.get("tool_input") or {}).get("command", ""))
                 on_bash(c, sid, cmd, p.get("tool_response"))
             elif p.get("tool_name") in EDIT_TOOLS and known:  # a session the bus does not know records nothing
-                # The file is on the machine of the hook: a laptop line brings repo and path in `pre`.
-                edit = pre.get("edit") if isinstance(pre, dict) else (
-                    overlap_resolve(p) if not host or runs_here(host) else None)
                 if isinstance(edit, dict) and isinstance(edit.get("repo"), str) and isinstance(edit.get("path"), str):
                     try:
                         overlap_record(c, sid, edit["repo"], edit["path"], t)

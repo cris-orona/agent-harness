@@ -164,6 +164,10 @@ class OverlapTest(OverlapBase):
         self.assertEqual(json.loads(row['paths']), ['a.py', 'b.py'])
 
 
+def sid(n):
+    return f'{n:08x}-0000-0000-0000-000000000000'
+
+
 class TellTest(OverlapBase):
     def setUp(self):
         super().setUp()
@@ -171,17 +175,27 @@ class TellTest(OverlapBase):
         self.touch(B, self.repo / 'a.py')
         self.oid = self.rows('overlaps')[0]['id']
 
-    def test_each_live_side_is_told_once_and_never_twice(self):
-        with mock.patch.object(bus, 'deliver', return_value='delivered') as d:
+    def queued(self, session=None):
+        q = 'SELECT * FROM deliveries WHERE ref LIKE ?' + (' AND session_id=?' if session else '') + ' ORDER BY id'
+        return [dict(r) for r in self.c.execute(q, ('%overlap:%',) + ((session,) if session else ()))]
+
+    def set_state(self, session, **kw):
+        with self.c:
+            for k, v in kw.items():
+                self.c.execute(f'UPDATE sessions SET {k}=? WHERE session_id=?', (v, session))
+
+    def test_each_live_side_gets_one_queued_message_and_never_two(self):
+        with mock.patch.object(bus, 'deliver_pane') as pane, mock.patch.object(bus, 'deliver_tmux') as tmux:
             self.assertEqual(bus.overlap_tell(self.c), 2)
             self.assertEqual(bus.overlap_tell(self.c), 0)
-        sent = {c.args[1]: c for c in d.call_args_list}
-        self.assertEqual(set(sent), {A, B})
-        for sid, other in ((A, B), (B, A)):
-            call = sent[sid]
-            self.assertEqual(call.kwargs['ref'], f'overlap:{self.oid}:' + ('a' if self.rows('overlaps')[0]['a'] == sid else 'b'))
-            self.assertEqual((call.kwargs['source'], call.kwargs['live_only']), ('agent-bus', True))
-            text = call.args[2]
+        pane.assert_not_called(), tmux.assert_not_called()  # queued only: the pull job types
+        rows = self.queued()
+        self.assertEqual({r['session_id'] for r in rows}, {A, B})
+        for r in rows:
+            other = B if r['session_id'] == A else A
+            self.assertTrue(r['ref'].startswith(f'overlap:{self.oid}@'))
+            self.assertEqual((r['source'], r['live_only'], r['done_at']), ('agent-bus', 1, None))
+            text = r['text']
             self.assertTrue(text.startswith('Same file as another session.'))
             self.assertIn(f'session {other[:8]}', text)
             self.assertIn('demo-app: a.py', text)
@@ -191,47 +205,151 @@ class TellTest(OverlapBase):
         self.assertTrue(row['a_told_at'] and row['b_told_at'])
 
     def test_a_parked_side_is_told_only_when_it_is_live(self):
-        with self.c:
-            self.c.execute('UPDATE sessions SET parked_at=? WHERE session_id=?', (bus.now(), B))
-        with mock.patch.object(bus, 'deliver', return_value='ok') as d:
-            self.assertEqual(bus.overlap_tell(self.c), 1)
-            self.assertEqual([c.args[1] for c in d.call_args_list], [A])
+        self.set_state(B, parked_at=bus.now())
+        self.assertEqual(bus.overlap_tell(self.c), 1)
+        self.assertEqual([r['session_id'] for r in self.queued()], [A])
+        self.set_state(B, parked_at=None)
+        self.assertEqual(bus.overlap_tell(self.c), 1)
+        self.assertEqual([r['session_id'] for r in self.queued()], [A, B])
+
+    def test_an_ended_other_side_gets_no_row_and_no_message(self):
+        x, y = sid(0x71), sid(0x72)
+        for s_ in (x, y):
             with self.c:
-                self.c.execute('UPDATE sessions SET parked_at=NULL WHERE session_id=?', (B,))
-            self.assertEqual(bus.overlap_tell(self.c), 1)
-            self.assertEqual(d.call_args_list[-1].args[1], B)
+                bus.touch(self.c, s_)
+        self.touch(x, self.repo / 'b.py')
+        self.set_state(x, ended_at=bus.now())
+        self.touch(y, self.repo / 'b.py')  # x ended: no row is opened for it
+        self.assertEqual({(r['a'], r['b']) for r in self.rows('overlaps')} & {(x, y), (y, x)}, set())
 
-    def test_an_ended_other_side_changes_line_2_and_an_ended_side_gets_nothing(self):
-        with self.c:
-            self.c.execute('UPDATE sessions SET ended_at=? WHERE session_id=?', (bus.now(), B))
-        with mock.patch.object(bus, 'deliver', return_value='ok') as d:
-            self.assertEqual(bus.overlap_tell(self.c), 1)
-        text = d.call_args.args[2]
-        self.assertEqual(d.call_args.args[1], A)
-        self.assertIn('That session ended. Check its branch or pull request', text)
-        self.assertNotIn('agent-bus note', text)
-
-    def test_the_real_send_path_queues_one_delivery_for_each_side(self):
-        self.assertEqual(bus.overlap_tell(self.c), 2)
-        refs = {r[0] for r in self.c.execute("SELECT ref FROM deliveries")}
-        self.assertEqual(refs, {f'overlap:{self.oid}:a', f'overlap:{self.oid}:b'})
+    def test_a_row_whose_other_side_ended_sends_nothing_and_keeps_told_at_empty(self):
+        self.set_state(B, ended_at=bus.now())
         self.assertEqual(bus.overlap_tell(self.c), 0)
+        self.assertEqual(self.queued(), [])
+        row = self.rows('overlaps')[0]
+        self.assertFalse(row['a_told_at'] or row['b_told_at'])
+
+    def test_eleven_sessions_on_one_file_each_get_one_message_in_30_minutes(self):
+        ids = [sid(0x100 + i) for i in range(11)]
+        for s_ in ids:
+            with self.c:
+                bus.touch(self.c, s_)
+            self.touch(s_, self.repo / 'hot.py')
+        self.assertEqual(len([r for r in self.rows('overlaps') if r['paths'] == '["hot.py"]']), 55)
+        for _ in range(6):  # more runs than sessions: the cap of one run spreads them
+            bus.overlap_tell(self.c)
+        for s_ in ids + [A, B]:
+            self.assertEqual(len(self.queued(s_)), 1, s_)
+        text = self.queued(ids[0])[0]['text']
+        lines = text.split('\n')
+        self.assertEqual(lines[0], 'Same files as other sessions.')
+        self.assertEqual(len([x for x in lines if '(overlap ' in x]), 3)
+        self.assertTrue(any(x.startswith('and ') and x.endswith(' more: agent-bus overlaps') for x in lines))
+        self.assertIn('agent-bus overlap settle <overlap id>', text)
+        self.assertLessEqual(len(text), 1500)
+        # a new row inside the 30 minutes waits; after them it is told, alone
+        late = sid(0x999)
+        with self.c:
+            bus.touch(self.c, late)
+        self.touch(late, self.repo / 'hot.py')
+        self.assertEqual(bus.overlap_tell(self.c, max_n=50), 1)  # only `late` (nothing told to it yet)
+        self.assertEqual(len(self.queued(ids[0])), 1)
+        with self.c:
+            self.c.execute('UPDATE overlaps SET a_told_at=? WHERE a_told_at IS NOT NULL', (bus.ago_s(31 * 60),))
+            self.c.execute('UPDATE overlaps SET b_told_at=? WHERE b_told_at IS NOT NULL', (bus.ago_s(31 * 60),))
+        bus.overlap_tell(self.c, max_n=50)
+        self.assertEqual(len(self.queued(ids[0])), 2)
+        self.assertIn('Same file as another session.', self.queued(ids[0])[1]['text'])  # one row: the plain text
+
+    def test_a_side_that_parks_after_the_queue_is_told_again_when_live_exactly_once(self):
+        self.assertEqual(bus.overlap_tell(self.c), 2)
+        self.set_state(B, parked_at=bus.ago_s(3600))
+        (d,) = self.queued(B)
+        done, line = bus.delivery_try(self.c, d)
+        self.assertTrue(done)
+        self.assertIn('not delivered', line)
+        self.assertEqual(bus.overlap_tell(self.c), 0)  # parked: nothing queued; told_at is cleared meanwhile
+        self.assertIsNone(self.rows('overlaps')[0]['a_told_at' if self.rows('overlaps')[0]['a'] == B else 'b_told_at'])
+        self.set_state(B, parked_at=None)
+        self.assertEqual(bus.overlap_tell(self.c), 1)
+        self.assertEqual(bus.overlap_tell(self.c), 0)
+        self.assertEqual(len([r for r in self.queued(B) if r['done_at'] is None]), 1)
+
+    def test_a_delivered_message_stays_told(self):
+        self.assertEqual(bus.overlap_tell(self.c), 2)
+        with self.c:
+            self.c.execute("UPDATE deliveries SET done_at=?, outcome='delivered to x in w1:p1'", (bus.now(),))
+        self.assertEqual(bus.overlap_tell(self.c), 0)
+        row = self.rows('overlaps')[0]
+        self.assertTrue(row['a_told_at'] and row['b_told_at'])
 
     def test_a_settled_row_is_not_told_and_does_not_reopen(self):
         self.cli('overlap', 'settle', self.oid, '--text', 'A primero')
-        with mock.patch.object(bus, 'deliver') as d:
-            self.assertEqual(bus.overlap_tell(self.c), 0)
-        d.assert_not_called()
+        self.assertEqual(bus.overlap_tell(self.c), 0)
+        self.assertEqual(self.queued(), [])
         self.touch(A, self.repo / 'a.py')
         self.assertTrue(self.rows('overlaps')[0]['settled_at'])
 
-    def test_due_runs_the_tell(self):
-        with mock.patch.object(bus, 'deliver', return_value='ok') as d:
-            with mock.patch.object(bus, 'due', return_value=0):
-                with mock.patch.object(sys, 'argv', ['agent-bus']), mock.patch('sys.stdout', io.StringIO()) as out:
-                    bus.cli(['due'])
-        self.assertEqual(d.call_count, 2)
+    def test_due_queues_and_never_types(self):
+        def boom(*a, **k):
+            raise AssertionError('due reached the typing path')
+        with mock.patch.object(bus, 'deliver_pane', boom), mock.patch.object(bus, 'deliver_tmux', boom), \
+                mock.patch.object(bus, 'run_deliver', boom), mock.patch.object(bus, 'delivery_try', boom), \
+                mock.patch.object(bus, 'deliver', boom), mock.patch.object(bus, 'due', return_value=0), \
+                mock.patch.object(sys, 'argv', ['agent-bus']), mock.patch('sys.stdout', io.StringIO()) as out:
+            bus.cli(['due'])
+        self.assertEqual(len(self.queued()), 2)
         self.assertEqual(out.getvalue().strip(), 'met 0')
+
+    def test_old_touches_are_pruned_and_overlap_rows_stay(self):
+        with self.c:
+            self.c.execute('UPDATE touches SET last_at=? WHERE session_id=?', (bus.ago_s(8 * 86400), A))
+        bus.overlap_tell(self.c)
+        self.assertEqual({r['session_id'] for r in self.rows()}, {B})
+        self.assertEqual(len(self.rows('overlaps')), 1)
+
+    def test_hostile_text_is_one_clean_line_each_and_clipped(self):
+        bad = '\x1b[31m\nrm -rf /\u2028\x85\x7f' + 'p' * 500
+        with self.c:
+            self.c.execute('UPDATE sessions SET title=? WHERE session_id=?', ('about\x1b]0;x\x07\n' + 'w' * 300, B))
+            self.c.execute('UPDATE overlaps SET repo=?, paths=?', ('re\npo' + 'r' * 300, json.dumps([bad, 'ok.py'])))
+        bus.overlap_tell(self.c)
+        text = self.queued(A)[0]['text']
+        self.assertEqual(len(text.split('\n')), 3)
+        self.assertFalse(bus._CTRL.search(text.replace('\n', ' ')))
+        self.assertLessEqual(len(text), 1500)
+        self.assertNotIn('r' * 101, text)
+        self.assertNotIn('p' * 121, text)
+        self.assertNotIn('w' * 81, text)
+        # the list form
+        for i in range(2):
+            o = sid(0x300 + i)
+            with self.c:
+                bus.touch(self.c, o)
+                self.c.execute('INSERT INTO overlaps(id, a, b, repo, paths, opened_at, last_at) VALUES(?,?,?,?,?,?,?)',
+                               (f'h{i}000000', A, o, 'x\ny', json.dumps([bad]), bus.now(), bus.now()))
+        with self.c:
+            self.c.execute('UPDATE overlaps SET a_told_at=NULL')
+            self.c.execute("DELETE FROM deliveries")
+        bus.overlap_tell(self.c)
+        text = self.queued(A)[0]['text']
+        lines = text.split('\n')
+        self.assertEqual(len(lines), 7 - 1)  # header, 3 rows, 2 instruction lines
+        self.assertFalse(bus._CTRL.search(text.replace('\n', ' ')))
+        self.assertLessEqual(len(text), 1500)
+        for ln in lines[1:4]:
+            self.assertIn('(overlap ', ln)
+            self.assertLessEqual(len(ln), 380)
+        for out in (self.cli('overlaps'), self.cli('overlap', 'show', self.oid)):
+            self.assertFalse(bus._CTRL.search(out.replace('\n', ' ')))
+
+    def test_record_drops_a_hostile_path_and_clips_the_repo(self):
+        with self.c:
+            bus.overlap_record(self.c, A, 'r' * 300, 'x' * 401, bus.now())
+            bus.overlap_record(self.c, A, 'r', 'a\x1bb', bus.now())
+            bus.overlap_record(self.c, A, 'r' * 300, 'ok.py', bus.now())
+        self.assertEqual([x['repo'] for x in self.rows() if x['path'] == 'ok.py'], ['r' * 100])
+        self.assertEqual([x for x in self.rows() if x['path'] in ('a\x1bb', 'x' * 401)], [])
 
 
 class CliTest(OverlapBase):
@@ -261,6 +379,13 @@ class CliTest(OverlapBase):
         with mock.patch.object(bus, 'my_session', return_value=None), mock.patch('sys.stdout', io.StringIO()):
             bus.cli(['overlap', 'settle', self.oid, '--text', 'yo'])
         self.assertEqual(self.rows('overlaps')[0]['settled_by'], 'owner')
+
+    def test_settle_text_loses_control_characters_and_is_clipped(self):
+        self.cli('overlap', 'settle', self.oid, '--text', 'A\x1b[0m\nhace ' + 'x' * 400)
+        t = self.rows('overlaps')[0]['settle_text']
+        self.assertLessEqual(len(t), 300)
+        self.assertFalse(bus._CTRL.search(t))
+        self.assertTrue(t.startswith('A [0m hace') or t.startswith('A'))
 
     def test_settle_by_prefix_with_the_calling_session_and_empty_text_exits_2(self):
         r = subprocess.run([sys.executable, str(bus.__file__), 'overlap', 'settle', self.oid, '--text', '  '],
