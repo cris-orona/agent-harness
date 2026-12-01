@@ -26,7 +26,9 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus initiatives [--json] [--all]   (the owner's top-level goals; --all: also the done ones)
   agent-bus initiative join <slug> | show <slug>
   agent-bus initiative note <slug> --text "<done, left, who has the next step>" [--state active|waiting|paused|done]
-                                   [--next "<next step>"] [--waits "<who or what>"]   (also joins; park needs a fresh one)
+                                   [--next "<next step>"] [--waits "<who or what>"] [--progress <done>/<total> [--doing <n>]]
+                                   (also joins; park needs a fresh one; --progress = the PMO subtask count, 0/0 = none;
+                                   without it a note older than 24 h since the last count prints a reminder line)
   agent-bus initiative deliver <slug> --text-file <file|-> [--source <app>]   (JSON {route live|parked|none, session,
                                    delivery}; exit 3 when none, 2 on a bad slug)
   agent-bus followup add --when SPEC [--text T] [--card ID] [--title T] [--by owner|session] [--dry-run] | list [--json]
@@ -36,6 +38,7 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus name <session_id> [--set <Name>]   (the session's first name; assigned once, kept through handoffs; --set renames)
   agent-bus lineage <session_id>   (JSON list: the id, then every successor by handoff_from, oldest first)
   agent-bus initiative set <slug> --title T [--pmo <PMO task id>] [--state S] [--next T] [--waits T]
+                                   [--progress <done>/<total> [--doing <n>]]   (alone: sets the count, no claim, no note)
   agent-bus park --wait person:Alex --wait time:+2h --about "reply on tariff" --note-file note.md
   agent-bus park also adds a polar:<id> wait for each Polar card of the session that waits for the owner (pending, shown)
   agent-bus park that waits only for times, the first more than a day away, sends the owner a «¿espera o avanza ya?» card (wait task:longwait:<id>)
@@ -379,7 +382,8 @@ CREATE INDEX IF NOT EXISTS deliveries_open ON deliveries(done_at, host);
 CREATE TABLE IF NOT EXISTS session_names(session_id TEXT PRIMARY KEY, name TEXT NOT NULL, at TEXT);
 CREATE TABLE IF NOT EXISTS machines(name TEXT PRIMARY KEY, seen TEXT, data TEXT);
 CREATE TABLE IF NOT EXISTS initiatives(slug TEXT PRIMARY KEY, title TEXT, pmo TEXT, state TEXT, next_step TEXT,
-  waits_on TEXT, created_at TEXT, updated_at TEXT, updated_by TEXT);
+  waits_on TEXT, created_at TEXT, updated_at TEXT, updated_by TEXT, progress_done INTEGER, progress_doing INTEGER,
+  progress_total INTEGER, progress_at TEXT, progress_by TEXT);
 CREATE TABLE IF NOT EXISTS initiative_notes(id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT, at TEXT, session_id TEXT,
   text TEXT);
 CREATE TABLE IF NOT EXISTS followups(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, kind TEXT, key TEXT,
@@ -499,7 +503,10 @@ def connect():
                        ("sessions", "handoff_from TEXT"), ("waits", "waking_at TEXT"), ("waits", "delivery_id INTEGER"),
                        ("deliveries", "place TEXT"), ("deliveries", "live_only INTEGER DEFAULT 0"),
                        ("deliveries", "channel TEXT"), ("deliveries", "kind TEXT"),
-                       ("sessions", "stage TEXT")):
+                       ("sessions", "stage TEXT"),
+                       ("initiatives", "progress_done INTEGER"), ("initiatives", "progress_doing INTEGER"),
+                       ("initiatives", "progress_total INTEGER"), ("initiatives", "progress_at TEXT"),
+                       ("initiatives", "progress_by TEXT")):
         try:
             c.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
         except sqlite3.Error:
@@ -1992,9 +1999,48 @@ def polar_owner_ids(sid):
 # ---- initiatives ------------------------------------------------------------
 # An initiative is one top-level goal of the owner (a row of his PMO Roadmap). Sessions join one, and write a note
 # when they stop: what is done, what is left, who has the next step. Home shows the open ones.
+def parse_progress(progress, doing=None):
+    """`--progress <done>/<total>` and `--doing <n>` to (done, total, doing), or (None, error line)."""
+    form = "agent-bus: --progress is <done>/<total> (whole numbers, done <= total), for example 5/16; --doing <n> needs it and is 0 to total-done."
+    if progress is None:
+        return None, form if doing is not None else None
+    m = re.fullmatch(r"(\d+)/(\d+)", progress.strip())
+    if not m or int(m.group(1)) > int(m.group(2)):
+        return None, form
+    done, total = int(m.group(1)), int(m.group(2))
+    if doing is not None:
+        if not re.fullmatch(r"\d+", doing.strip()) or int(doing) > total - done:
+            return None, form
+        doing = int(doing)
+    return (done, total, doing), None
+
+
+def progress_cell(d):
+    """The `progress` column: 5/16, 5/16 (6) with the in-progress count, or - when never counted."""
+    if d.get("progress_total") is None or d.get("progress_done") is None:
+        return "-"
+    cell = f"{d['progress_done']}/{d['progress_total']}"
+    return cell + (f" ({d['progress_doing']})" if d.get("progress_doing") is not None else "")
+
+
+def progress_stale(c, slug):
+    """"never" or the UTC stamp of the last count when the count is missing or more than 24 h old; else None."""
+    r = c.execute("SELECT progress_total, progress_at FROM initiatives WHERE slug=?", (slug,)).fetchone()
+    if not r or r["progress_total"] is None or not r["progress_at"]:
+        return "never"
+    try:
+        at = datetime.strptime(r["progress_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return "never"
+    if datetime.now(timezone.utc) - at > timedelta(hours=24):
+        return at.strftime("%Y-%m-%d %H:%M UTC")
+    return None
+
+
 def initiative_set(c, slug, sid=None, title=None, pmo=None, state=None, next_step=None, waits_on=None, text=None,
-                   join=False):
-    """Create or update an initiative; `text` adds a note; `join` binds the session. Returns (exit code, message)."""
+                   join=False, progress=None):
+    """Create or update an initiative; `text` adds a note; `join` binds the session; `progress` is (done, total,
+    doing) from parse_progress. Returns (exit code, message)."""
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,40}", slug or ""):
         return 2, "agent-bus: an initiative slug is lowercase letters, digits and hyphens (2-41 characters)."
     if state and state not in INIT_STATES:
@@ -2020,6 +2066,9 @@ def initiative_set(c, slug, sid=None, title=None, pmo=None, state=None, next_ste
             if v is not None:
                 c.execute(f"UPDATE initiatives SET {col}=? WHERE slug=?", (v.strip(), slug))
         c.execute("UPDATE initiatives SET updated_at=?, updated_by=? WHERE slug=?", (t, sid or "", slug))
+        if progress:
+            c.execute("UPDATE initiatives SET progress_done=?, progress_total=?, progress_doing=?, progress_at=?, "
+                      "progress_by=? WHERE slug=?", (progress[0], progress[1], progress[2], t, sid or "", slug))
         if text is not None:
             c.execute("INSERT INTO initiative_notes(slug, at, session_id, text) VALUES(?,?,?,?)", (slug, t, sid or "", text.strip()))
         if sid and (join or text is not None):
@@ -7022,7 +7071,7 @@ def positional(args):
             skip = False
         elif a in ("--role", "--session", "--wait", "--about", "--note-file", "--max", "--host", "--pane", "--cwd", "--title",
                    "--tmux", "--new-session", "--text-file", "--text", "--ref", "--from", "--budget", "--summary", "--place",
-                   "--days", "--pmo", "--state", "--next", "--waits", "--source", "--channel", "--kind", "--who", "--outcome",
+                   "--days", "--pmo", "--state", "--next", "--waits", "--progress", "--doing", "--source", "--channel", "--kind", "--who", "--outcome",
                    "--sender", "--thread", "--ts", "--name"):
             skip = True
         elif not a.startswith("--"):
@@ -7131,11 +7180,20 @@ def cli(argv):
             text = flag(args, "--text")
             if sub == "note" and text is None:
                 sys.exit("agent-bus: initiative note needs --text \"<done, left, who has the next step>\".")
+            prog, perr = parse_progress(flag(args, "--progress"), flag(args, "--doing"))
+            if perr:
+                print(perr, file=sys.stderr)
+                sys.exit(2)
             sid = need_session(args) if sub != "set" else (flag(args, "--session") or my_session(None))
             code, msg = initiative_set(c, slug, sid, flag(args, "--title"), flag(args, "--pmo"), flag(args, "--state"),
                                        flag(args, "--next"), flag(args, "--waits"), text if sub == "note" else None,
-                                       join=sub == "join")
+                                       join=sub == "join", progress=prog)
             print(msg, file=sys.stderr if code else sys.stdout)
+            if sub == "note" and code == 0 and not prog:
+                since = progress_stale(c, slug)
+                if since:
+                    print(f"progress: not counted since {since}. Count the PMO subtasks of the initiative task and add "
+                          "--progress <done>/<total> [--doing <in progress>] to the note.")
             sys.exit(code)
         elif sub == "deliver":
             tf = flag(args, "--text-file")
@@ -7169,7 +7227,8 @@ def cli(argv):
         else:
             for d in rows:
                 d["sessions"] = f"{len(d['live'])} live, {len(d['parked'])} parked"
-            print(table(rows, ["slug", "state", "title", "next_step", "waits_on", "sessions", "updated_at"]))
+                d["progress"] = progress_cell(d)
+            print(table(rows, ["slug", "state", "progress", "title", "next_step", "waits_on", "sessions", "updated_at"]))
     elif cmd == "sessions":
         if "--json" in args:  # the router's session list on both machines (no Herdr): one JSON line per session
             since = ago(float(flag(args, "--days") or LIVE_DAYS))

@@ -8190,3 +8190,114 @@ class TimeWaitFollowupTest(BusBase):
                 with self.c:
                     self.c.execute('DELETE FROM waits')
                     self.c.execute('UPDATE sessions SET parked_at=NULL')
+
+
+class InitiativeProgressTest(BusBase):
+    """The progress count of an initiative (`--progress <done>/<total> [--doing <n>]`)."""
+    COLS = ('progress_done', 'progress_doing', 'progress_total', 'progress_at', 'progress_by')
+
+    def setUp(self):
+        super().setUp()
+        bus.initiative_set(self.c, 'demo-prog', None, title='Demo')
+
+    def run_cli(self, *a):
+        r = subprocess.run([sys.executable, str(PATH), *a], capture_output=True, text=True, env=dict(os.environ), timeout=5)
+        return r
+
+    def row(self):
+        return dict(self.c.execute('SELECT * FROM initiatives WHERE slug=?', ('demo-prog',)).fetchone())
+
+    def prog(self, *extra, sub='set'):
+        args = ['initiative', sub, 'demo-prog', '--session', A, *extra]
+        if sub == 'note':
+            args += ['--text', 'Hecho.']
+        return self.run_cli(*args)
+
+    def test_set_progress(self):
+        r = self.prog('--progress', '5/16')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = self.row()
+        self.assertEqual((d['progress_done'], d['progress_total'], d['progress_doing']), (5, 16, None))
+        self.assertEqual(d['progress_by'], A)
+        self.assertRegex(d['progress_at'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
+
+    def test_doing_and_new_count_clears_it(self):
+        self.prog('--progress', '5/16', '--doing', '6')
+        self.assertEqual(self.row()['progress_doing'], 6)
+        self.prog('--progress', '6/16')
+        d = self.row()
+        self.assertEqual((d['progress_done'], d['progress_doing']), (6, None))
+
+    def test_invalid_forms_exit_2_and_change_nothing(self):
+        self.prog('--progress', '2/4', '--doing', '1')
+        before = self.row()
+        for extra in (('--progress', '5'), ('--progress', '5/'), ('--progress', 'a/b'), ('--progress', '-1/3'),
+                      ('--progress', '5/4'), ('--progress', '1/4', '--doing', '4'), ('--progress', '1/4', '--doing', '-1'),
+                      ('--progress', '1/4', '--doing', 'x'), ('--doing', '1')):
+            r = self.prog(*extra)
+            self.assertEqual(r.returncode, 2, extra)
+            self.assertIn('--progress is <done>/<total>', r.stderr)
+            self.assertEqual(self.row(), before, extra)
+        r = self.prog('--progress', '5/4', sub='note')
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.c.execute('SELECT COUNT(*) FROM initiative_notes').fetchone()[0], 0)
+
+    def test_zero_of_zero(self):
+        self.assertEqual(self.prog('--progress', '0/0').returncode, 0)
+        d = self.row()
+        self.assertEqual((d['progress_done'], d['progress_total']), (0, 0))
+        out = self.run_cli('initiatives').stdout
+        self.assertIn('0/0', out)
+
+    def test_set_does_not_claim(self):
+        self.prog('--progress', '1/2')
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM claims WHERE kind='initiative'").fetchone()[0], 0)
+
+    def test_note_with_progress(self):
+        r = self.prog('--progress', '3/8', '--doing', '2', sub='note')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn('progress:', r.stdout)
+        self.assertEqual(self.row()['progress_doing'], 2)
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM claims WHERE kind='initiative'").fetchone()[0], 1)
+
+    def test_reminder(self):
+        r = self.prog(sub='note')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('progress: not counted since never.', r.stdout)
+        self.assertIn('--progress <done>/<total> [--doing <in progress>]', r.stdout)
+        with self.c:
+            self.c.execute("UPDATE initiatives SET progress_done=1, progress_total=2, progress_at='2026-01-02T03:04:05Z'")
+        self.assertIn('not counted since 2026-01-02 03:04 UTC.', self.prog(sub='note').stdout)
+        self.prog('--progress', '1/2')  # fresh now
+        self.assertNotIn('progress:', self.prog(sub='note').stdout)
+
+    def test_list_text_and_json(self):
+        bus.initiative_set(self.c, 'demo-two', None, title='Two')
+        self.prog('--progress', '5/16', '--doing', '6')
+        out = self.run_cli('initiatives').stdout.splitlines()
+        self.assertEqual(out[0].split()[:3], ['slug', 'state', 'progress'])
+        self.assertIn('5/16 (6)', out[1])
+        self.assertRegex(out[2], r'demo-two\s+active\s+-\s')
+        rows = json.loads(self.run_cli('initiatives', '--json').stdout)
+        for k in self.COLS:
+            self.assertIn(k, rows[0])
+        self.assertEqual(rows[0]['progress_total'], 16)
+        self.assertIn('progress_by', json.loads(self.run_cli('initiative', 'show', 'demo-prog').stdout))
+
+    def test_migration_adds_columns(self):
+        p = os.path.join(self.tmp.name, 'old.db')
+        o = sqlite3.connect(p)
+        o.execute('CREATE TABLE initiatives(slug TEXT PRIMARY KEY, title TEXT, pmo TEXT, state TEXT, next_step TEXT, '
+                  'waits_on TEXT, created_at TEXT, updated_at TEXT, updated_by TEXT)')
+        o.execute("INSERT INTO initiatives(slug, title, state) VALUES('old','Old','active')")
+        o.commit()
+        o.close()
+        os.environ['AGENT_BUS_DB'] = p
+        c = bus.connect()
+        try:
+            d = dict(c.execute("SELECT * FROM initiatives WHERE slug='old'").fetchone())
+        finally:
+            c.close()
+        for k in self.COLS:
+            self.assertIn(k, d)
+            self.assertIsNone(d[k])
