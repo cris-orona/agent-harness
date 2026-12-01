@@ -4501,6 +4501,13 @@ class PolarNoticeTest(BusBase):
         self.assertTrue(cmds[0].endswith(' ' + bus.POLAR_SILENT))  # a bus notice is not a session report
         self.assertNotIn(bus.POLAR_SILENT, cmds[1])
 
+    def test_laptop_notice_is_silent(self):
+        cmds = []
+        run = lambda argv, **kw: cmds.append(argv) or subprocess.CompletedProcess(argv, 0, '', '')
+        with mock.patch.object(bus.subprocess, 'run', run):
+            self.assertTrue(bus.laptop_polar_notice('t', 'b', A))
+        self.assertEqual(cmds[0][-1], bus.POLAR_SILENT)
+
     def test_notice_failure(self):
         with mock.patch.object(bus.subprocess, 'run', side_effect=OSError):
             self.assertFalse(bus.polar_notice('t', 'b', A))

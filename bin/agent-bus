@@ -6511,10 +6511,12 @@ def parked_empty_sweep(c, dry=False):
 
 
 def laptop_polar_notice(title, body, sid):
-    """Laptop: one Polar report card with the laptop `polar` CLI. True when sent."""
+    """Laptop: one Polar report card with the laptop `polar` CLI. True when sent. Information only, so `--silent`
+    (Polar may refuse a non-silent session report without a "what I checked" section)."""
     polar = polar_bin()
     try:
-        p = subprocess.run([polar, "report", "--title", title, "--text-file", "-", "--requester", sid], input=body,
+        p = subprocess.run([polar, "report", "--title", title, "--text-file", "-", "--requester", sid, POLAR_SILENT],
+                           input=body,
                            capture_output=True, text=True, timeout=40)
         fail_streak("laptop-polar-notice", p.returncode == 0, 2, "Polar does not take the laptop notices", (p.stderr or "")[-200:])
         return p.returncode == 0
