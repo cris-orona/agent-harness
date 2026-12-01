@@ -6179,7 +6179,8 @@ def tell_laptop_wait(c, sid, w):
             "laptop.")
     ok = polar_notice("Espera la laptop: " + label, body, sid)
     with c:
-        event(c, sid, "laptop-wait", {"wait": w["id"], "sent": ok, "why": why})
+        event(c, sid, "laptop-wait", {"wait": w["id"], "sent": ok, "why": why,
+                                      **({} if ok else {"error": polar_notice.last_error})})
     log_line(f"laptop wait {sid[:8]}: " + ("told in Polar" if ok else "Polar card failed"))
     return ok
 
@@ -6538,17 +6539,45 @@ def take_over(c, sid, s, d):
 POLAR_SILENT = "--silent"  # Polar report flag: stored and shown in Mando, no Slack DM (information only)
 
 
-def polar_notice(title, body, sid, silent=False):
-    """server: one Polar report card. `silent`: information only, no Slack DM. True when sent."""
+def notice_error(stderr):
+    """First ~300 chars of a refused `polar report` stderr, one line, anything token-like removed."""
+    t = " ".join((stderr or "").split())
+    t = re.sub(r"\b(?:xox[a-z]-|sk-|ghp_|gho_|github_pat_|eyJ)[\w.\-]*", "[token]", t)
+    t = re.sub(r"\b[A-Za-z0-9_\-]{32,}\b", "[token]", t)
+    return t[:300]
+
+
+def polar_notice_failed(p, err):
+    """Alarm for a failed `polar report`. A validation refusal (exit 1 and a message, no traceback) is a true title and
+    does not count in the streak: Polar is up and says no. Timeouts, connection errors and crashes keep the streak."""
+    if p is not None and p.returncode == 1 and err and "Traceback" not in (p.stderr or ""):
+        first = err.split(". ")[0][:100]
+        harness_alarm("agent-bus:polar-notice-refused", "Polar refused a bus notice: " + first, err)
+        return
+    fail_streak("polar-notice", False, 2, "Polar does not take the bus notices", err)
+
+
+def polar_notice(title, body, sid, silent=True):
+    """server: one Polar report card. A bus notice is information, not a session report: it goes `--silent`
+    (stored and shown in the approval app, no Slack DM). True when sent."""
     cmd = (POLAR_CMD + " report --title " + shlex_quote(title) + " --text-file - --requester "
            + shlex_quote(sid) + (" " + POLAR_SILENT if silent else ""))
     try:
         p = subprocess.run(["/bin/sh", "-c", cmd], input=body, capture_output=True, text=True, timeout=40)
-        fail_streak("polar-notice", p.returncode == 0, 2, "Polar does not take the bus notices", (p.stderr or "")[-200:])
-        return p.returncode == 0
-    except Exception as e:
-        fail_streak("polar-notice", False, 2, "Polar does not take the bus notices", str(e))
+        if p.returncode == 0:
+            fail_streak("polar-notice", True, 2)
+            return True
+        err = notice_error(p.stderr)
+        polar_notice_failed(p, err)
+        polar_notice.last_error = err
         return False
+    except Exception as e:
+        fail_streak("polar-notice", False, 2, "Polar does not take the bus notices", str(e)[:300])
+        polar_notice.last_error = str(e)[:300]
+        return False
+
+
+polar_notice.last_error = ""
 
 
 def tell_taken_over(c, sid):
@@ -6556,7 +6585,7 @@ def tell_taken_over(c, sid):
     label = clip_text((s["title"] if s else None) or "sesión sin título", 60)
     ok = polar_notice(txt("took_over_title") + label, txt("took_over_body"), sid, silent=True)  # information only
     with c:
-        event(c, sid, "taken-over-told", {"sent": ok})
+        event(c, sid, "taken-over-told", {"sent": ok, **({} if ok else {"error": polar_notice.last_error})})
     return ok
 
 

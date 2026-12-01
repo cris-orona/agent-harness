@@ -72,13 +72,21 @@ class AgentBusWireTest(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)  # the success reset the count
 
     def test_polar_notice_counts(self):
-        class P:  # a failing `sh -c` run
-            returncode, stderr = 1, 'boom'
+        class P:  # a failing `sh -c` run: a connection error (exit 255) keeps the streak
+            returncode, stderr = 255, 'boom'
         with mock.patch.object(self.ab.subprocess, 'run', lambda *a, **k: P()):
             self.ab.polar_notice('t', 'b', 'sid')
             self.assertEqual(self.calls, [])
             self.ab.polar_notice('t', 'b', 'sid')
         self.assertEqual([c[0] for c in self.calls], ['agent-bus:polar-notice'])
+
+    def test_polar_notice_refusal_is_not_a_streak(self):
+        class P:  # a validation refusal: exit 1 with a message, Polar is up
+            returncode, stderr = 1, 'ValueError: no evidence'
+        with mock.patch.object(self.ab.subprocess, 'run', lambda *a, **k: P()):
+            self.ab.polar_notice('t', 'b', 'sid')
+            self.ab.polar_notice('t', 'b', 'sid')
+        self.assertEqual([c[0] for c in self.calls], ['agent-bus:polar-notice-refused'] * 2)
 
     def test_laptop_notice_counts(self):
         with mock.patch.object(self.ab.subprocess, 'run', side_effect=OSError('no polar')):

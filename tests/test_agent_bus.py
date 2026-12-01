@@ -4492,18 +4492,54 @@ class PolarNoticeTest(BusBase):
         ev = self.c.execute("SELECT data FROM events WHERE type='taken-over-told'").fetchone()
         self.assertEqual(json.loads(ev[0]), {'sent': True})
 
-    def test_notice_command_has_silent_only_when_asked(self):
+    def test_notice_command_is_silent_by_default(self):
         cmds = []
         run = lambda argv, **kw: cmds.append(argv[-1]) or subprocess.CompletedProcess(argv, 0, '', '')
         with mock.patch.object(bus.subprocess, 'run', run):
             self.assertTrue(bus.polar_notice('t', 'b', A))
-            self.assertTrue(bus.polar_notice('t', 'b', A, silent=True))
-        self.assertNotIn(bus.POLAR_SILENT, cmds[0])
-        self.assertTrue(cmds[1].endswith(' ' + bus.POLAR_SILENT))
+            self.assertTrue(bus.polar_notice('t', 'b', A, silent=False))
+        self.assertTrue(cmds[0].endswith(' ' + bus.POLAR_SILENT))  # a bus notice is not a session report
+        self.assertNotIn(bus.POLAR_SILENT, cmds[1])
 
     def test_notice_failure(self):
         with mock.patch.object(bus.subprocess, 'run', side_effect=OSError):
             self.assertFalse(bus.polar_notice('t', 'b', A))
+
+    def _fail(self, rc, err):
+        alarms, streaks = [], []
+        run = lambda argv, **kw: subprocess.CompletedProcess(argv, rc, '', err)
+        with mock.patch.object(bus.subprocess, 'run', run), \
+                mock.patch.object(bus, 'harness_alarm', lambda k, t, x='': alarms.append((k, t, x)) or True), \
+                mock.patch.object(bus, 'fail_streak', lambda *a, **k: streaks.append(a) or 1):
+            ok = bus.polar_notice('t', 'b', A)
+        return ok, alarms, streaks
+
+    def test_refusal_alarms_with_true_title_and_keeps_stderr(self):
+        ok, alarms, streaks = self._fail(1, 'ValueError: report has no checked section token=' + 'a' * 40 + '\n')
+        self.assertFalse(ok)
+        self.assertEqual(len(alarms), 1)
+        self.assertTrue(alarms[0][1].startswith('Polar refused a bus notice: '))
+        self.assertIn('no checked section', alarms[0][2])
+        self.assertNotIn('a' * 40, alarms[0][2])
+        self.assertEqual(streaks, [])  # a refusal is not "Polar does not receive"
+        self.assertIn('no checked section', bus.polar_notice.last_error)
+
+    def test_connection_error_keeps_the_streak_title(self):
+        ok, alarms, streaks = self._fail(255, 'ssh: connect to host: Connection refused')
+        self.assertFalse(ok)
+        self.assertEqual(alarms, [])
+        self.assertEqual(streaks[0][:4], ('polar-notice', False, 2, 'Polar does not take the bus notices'))
+        self.assertIn('Connection refused', streaks[0][4])
+
+    def test_laptop_wait_event_keeps_the_error(self):
+        w = {'id': 1, 'about': 'x', 'kind': 'k', 'met_at': bus.now()}
+        with mock.patch.object(bus.subprocess, 'run',
+                               lambda argv, **kw: subprocess.CompletedProcess(argv, 1, '', 'ValueError: no')), \
+                mock.patch.object(bus, 'harness_alarm', lambda *a, **k: True):
+            self.assertFalse(bus.tell_laptop_wait(self.c, A, w))
+        d = json.loads(self.c.execute("SELECT data FROM events WHERE type='laptop-wait'").fetchone()[0])
+        self.assertFalse(d['sent'])
+        self.assertIn('ValueError: no', d['error'])
 
 
 class WakeHeartbeatTest(DeliverBase):
