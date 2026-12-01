@@ -2198,9 +2198,15 @@ def successor(c, sid):
     return sid
 
 
+# One line every successor gets (handoff prompt and automatic note), for example a rule on how reports start.
+# Empty: none.
+REPORT_RULE = (os.environ.get("AGENT_BUS_REPORT_RULE") or "").strip()
+
+
 def handoff_prompt(title, old):
     return (f"Fresh restart of {title or old[:8]} (handoff from {old}). "
-            f"Read your handoff note: agent-bus note {old}. Continue the task.")
+            f"Read your handoff note: agent-bus note {old}. Continue the task."
+            + (f" {REPORT_RULE}" if REPORT_RULE else ""))
 
 
 def handoff(c, sid, about, note, new_sid=None, allow_dirty=False, spawn=True):
@@ -2311,7 +2317,7 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
     if not pane:
         herdr("tab", "close", tab)  # a certain failure: do not leave the empty tab
         return False, "no pane in new tab"
-    got = start_in_pane(pane, f"cd {shlex_quote(cwd)} && claude --session-id {new} {flag_of(model)}{shlex_quote(text)}",
+    got = start_in_pane(pane, f"cd {shlex_quote(cwd)} && POLAR_SESSION_ID={new} claude --session-id {new} {flag_of(model)}{shlex_quote(text)}",
                         f"--session-id {new}", ready_timeout, poll)
     if got == "trust":  # recorded: a delivery that finds the same question sends no second card
         card_sent(c, new, "trust-question-card", polar_trust_card(tab_position(tab) or "0", s["title"] or old[:8]))
@@ -5072,6 +5078,8 @@ def auto_note(c, sid):
              "Polar cards open: " + (", ".join(open_ids) or "none") +
              ("; answered: " + ", ".join(done_ids) if done_ids else ""),
              "Old transcript (grep it for more): " + (tr or "(not found)")]
+    if REPORT_RULE:
+        lines.append(REPORT_RULE)
     return "\n".join(lines)
 
 

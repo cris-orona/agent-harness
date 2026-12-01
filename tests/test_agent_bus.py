@@ -5199,6 +5199,7 @@ class FreshWakeTest(BusBase):
         self.assertIn('approved', sent)
         self.assertIn('You were parked for 2 h, so this is a new session by design. Your handoff note has the state.', sent)
         self.assertIn(f'agent-bus note {A}', sent)
+        self.assertIn(f'POLAR_SESSION_ID={new} claude --session-id {new}', run)  # Polar ties the report to it
         self.assertEqual({r['session_id'] for r in bus.owners(self.c, 'pr', 'app-db#1')}, {new})
         left = {(r['kind'], r['session_id']) for r in self.c.execute('SELECT * FROM waits WHERE met_at IS NULL '
                                                                      'AND cancelled_at IS NULL')}
@@ -5324,6 +5325,16 @@ class FreshWakeTest(BusBase):
         note = bus.auto_note(self.c, A)
         self.assertIn('x' * 1500, note)
         self.assertNotIn('x' * 1501, note)
+
+    def test_report_rule_goes_to_the_handoff_prompt_and_the_auto_note(self):
+        self.write_transcript('work')
+        rule = 'Reports start with the answer.'
+        with mock.patch.object(bus, 'REPORT_RULE', ''):
+            self.assertTrue(bus.handoff_prompt('t', A).endswith('Continue the task.'))
+            self.assertNotIn(rule, bus.auto_note(self.c, A))
+        with mock.patch.object(bus, 'REPORT_RULE', rule):
+            self.assertTrue(bus.handoff_prompt('t', A).endswith('Continue the task. ' + rule))
+            self.assertTrue(bus.auto_note(self.c, A).endswith(rule))
 
     def test_stale_note_from_before_an_earlier_wake_is_not_used(self):
         self.parked(120, note='old state')
