@@ -168,6 +168,7 @@ class RefusedRestartTest(BusBase):
         super().setUp()
         self.acct = os.path.join(self.tmp.name, 'state.json')
         self.typed, self.delivered, self.alarms, self.tmux_up = [], [], [], set()
+        self.ssh_cmds, self.screen, self.restart_rc = [], '❯ \n', 0
         patches = [
             mock.patch.dict(os.environ, {'AGENT_BUS_ACCOUNT_STATE': self.acct, 'AGENT_BUS_RESUME_BUDGET': '0'}),
             mock.patch.object(bus, 'deliver_tmux', lambda name, text, stash=False: self.typed.append((name, text)) or 0),
@@ -181,6 +182,11 @@ class RefusedRestartTest(BusBase):
             self.addCleanup(p.stop)
 
     def fake_ssh(self, cmd, timeout=40):
+        self.ssh_cmds.append(cmd)
+        if 'capture-pane' in cmd:
+            return 0, self.screen
+        if 'restart.sh' in cmd:
+            return self.restart_rc, ''
         for name in self.tmux_up:
             if f"'={name}'" in cmd:
                 return 0, ''
@@ -321,16 +327,115 @@ class RefusedRestartTest(BusBase):
         self.assertEqual(self.sweep(), [])  # told once
         self.assertEqual(len(self.alarms), 1)
 
-    def test_release_desk_skipped(self):
+    def desk(self, ago=60, error='oauth_org_not_allowed'):
         self.account(switch_ago=300)
         self.session(S1, start_ago=600, tmux='release-desk', cwd='/srv/release-desk')
-        self.refuse(S1, ago=60)
+        with self.c:
+            self.c.execute("INSERT INTO events VALUES(?,?,?,?)", (bus.ago_s(ago), S1, 'refused', json.dumps({'error': error})))
+
+    def restarts(self):
+        return [c for c in self.ssh_cmds if 'restart.sh' in c]
+
+    def test_release_desk_restarts_with_its_own_script_never_exit_or_resume(self):
+        self.desk()
         out = self.sweep()
-        self.assertEqual(self.typed, [])
-        self.assertIn('No reinicié', out[0])
-        self.assertIn('release desk', out[0])
-        self.sweep()
+        self.assertEqual((self.typed, self.delivered), ([], []))  # no /exit, no resume: no second copy
+        self.assertEqual(len(self.restarts()), 1)
+        self.assertIn('release-desk/restart.sh', self.restarts()[0])
+        self.assertIn('con su script', out[0])
         self.assertEqual(len(self.alarms), 1)
+        self.sweep()
+        self.assertEqual(len(self.restarts()), 1)  # once only
+
+    def test_release_desk_in_a_turn_waits_without_an_alarm(self):
+        self.desk()
+        self.screen = '✻ Working… (12s · esc to interrupt)\n'
+        self.assertEqual(self.sweep(), [])
+        self.assertEqual((self.restarts(), self.alarms), ([], []))
+        self.screen = '❯ \n'  # the turn ended
+        self.sweep()
+        self.assertEqual(len(self.restarts()), 1)
+
+    def test_release_desk_script_failure_is_reported_and_not_repeated(self):
+        self.desk()
+        self.restart_rc = 1
+        out = self.sweep()
+        self.assertIn('No reinicié', out[0])
+        self.sweep()
+        self.assertEqual(len(self.restarts()), 1)
+
+    def test_the_alarm_does_not_blame_anthropic_for_an_old_login(self):
+        self.account(switch_ago=300)
+        self.session(S1, start_ago=600)
+        with self.c:
+            self.c.execute("INSERT INTO events VALUES(?,?,?,?)", (bus.ago_s(60), S1, 'refused',
+                                                                  '{"error": "old_account_limit"}'))
+        self.sweep()
+        self.end(S1)
+        out = self.sweep()
+        self.assertEqual(self.alarms[-1][1], 'Sesiones movidas a la cuenta activa')
+        self.assertNotIn('Anthropic', self.alarms[-1][1] + self.alarms[-1][2] + out[0])
+        # a refusal by Anthropic keeps its own title
+        self.session(S2, start_ago=600)
+        self.refuse(S2, ago=30)
+        self.sweep()
+        self.end(S2)
+        self.sweep()
+        self.assertEqual(self.alarms[-1][1], 'Sesiones rechazadas por Anthropic')
+
+    def test_release_desk_later_pulls_do_not_restart_or_report_again(self):
+        self.desk()
+        self.restart_rc = 1
+        for _ in range(4):
+            self.sweep()
+        self.assertEqual((len(self.restarts()), len(self.alarms)), (1, 1))
+        # the desk loop guard marks the event too: no repeat «sin reiniciar»
+        with self.c:
+            self.c.execute("DELETE FROM events WHERE type LIKE 'refused-%'")
+            self.c.execute("INSERT INTO events VALUES(?,?,?,?)", (bus.ago_s(20), S1, 'refused-restart', '{"refused_at": "x"}'))
+        before = len(self.alarms)
+        for _ in range(3):
+            self.sweep()
+        self.assertEqual(len(self.alarms), before + 1)
+
+    def test_release_desk_new_process_in_the_same_tmux_is_never_restarted_for_the_old_row(self):
+        self.desk()
+        with self.c:  # the owner restarted the desk by hand: a new row in the same tmux, after the refusal
+            self.c.execute("INSERT INTO sessions(session_id, cwd, started_at, last_seen, host, tmux) VALUES(?,?,?,?,?,?)",
+                           (S2, '/srv/release-desk', bus.ago_s(10), bus.ago_s(5), bus.SERVER_LABEL, 'release-desk'))
+        self.assertEqual(self.sweep(), [])
+        self.assertEqual((self.restarts(), self.alarms), ([], []))
+        self.sweep()
+        self.assertEqual(self.restarts(), [])  # marked: left alone for good
+
+    def test_old_account_limit_restarts_a_session_with_the_same_conversation(self):
+        self.account(switch_ago=300)
+        self.session(S1, start_ago=600)
+        with self.c:
+            self.c.execute("INSERT INTO events VALUES(?,?,?,?)", (bus.ago_s(60), S1, 'refused',
+                                                                  '{"error": "old_account_limit"}'))
+        self.sweep()
+        self.assertEqual(self.typed, [(f'task-w{S1[:8]}', '/exit')])
+        self.end(S1)
+        out = self.sweep()
+        sid, text, k = self.delivered[0]  # deliver resumes the same session id (and its recorded model)
+        self.assertEqual(sid, S1)
+        self.assertIn('misma conversación', text)
+        self.assertIn('Reinicié', out[0])
+
+    def test_old_account_limit_leaves_alone_a_session_started_after_the_switch(self):
+        self.account(switch_ago=900)  # it already runs on the live login
+        self.session(S1, start_ago=600)
+        with self.c:
+            self.c.execute("INSERT INTO events VALUES(?,?,?,?)", (bus.ago_s(30), S1, 'refused',
+                                                                  '{"error": "old_account_limit"}'))
+        self.sweep()
+        self.assertEqual(self.typed, [])
+
+    def test_old_account_limit_hook_event_is_recorded(self):
+        self.hook({'session_id': S1, 'hook_event_name': 'StopFailure', 'error': 'old_account_limit'})
+        data = json.loads(self.c.execute("SELECT data FROM events WHERE type='refused'").fetchone()[0])
+        self.assertEqual(data['error'], 'old_account_limit')
 
     def test_no_close_after_exit_is_reported_not_forced(self):
         self.account(switch_ago=300)

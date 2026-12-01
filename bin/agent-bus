@@ -4458,12 +4458,19 @@ def model_limit_sweep(c):
 # into the same process is refused again, because the process keeps the login it started with. Only a new process
 # (`/exit`, then `claude --resume`) takes the account that claude-account switched to.
 # refused_restart_sweep does it, in two pulls: /exit first, then the resume of `deliver`.
-REFUSED_ERRORS = ("oauth_org_not_allowed", "account_on_hold", "billing_error")
+# "old_account_limit" is not a Claude Code error: an account switcher (claude-account) sends it as a synthetic
+# StopFailure when a session stopped at the limit of a saved account that is no longer the live one.
+REFUSED_ERRORS = ("oauth_org_not_allowed", "account_on_hold", "billing_error", "old_account_limit")
 REFUSED_MAX_AGE = 86400     # s: an older refusal is not acted on
 REFUSED_EXIT_WAIT = 300     # s: a row that did not end this long after /exit is reported, not forced
 REFUSED_LOOP_MAX = 2        # restarts of one session in REFUSED_LOOP_WINDOW, then stop and report
 REFUSED_LOOP_WINDOW = 3600  # s
 REFUSED_RESUMES_PER_PULL = 1  # a resume can take a minute: pull must not wait long
+OLD_LIMIT_WAKE_TEXT = ("Esta sesión se detuvo en el límite de una cuenta que ya no es la activa, y el router ya cambió "
+                       "de cuenta. El bus cerró la sesión y la abrió de nuevo con la cuenta activa, con la misma "
+                       "conversación y el mismo modelo. Sigue con la tarea donde la dejaste.")
+DESK_IDLE_BAD = ("esc to interrupt",)  # on the desk's screen: a turn runs, restart.sh must not kill it
+DESK_RESTART = "~/release-desk/restart.sh"  # the desk's own restart: it kills its tmux, then launchd starts one desk
 REFUSED_WAKE_TEXT = ("Anthropic rechazó la cuenta con la que corría esta sesión, y el router ya cambió de cuenta. "
                      "El bus cerró la sesión y la abrió de nuevo con la cuenta nueva. Sigue con la tarea donde la dejaste.")
 
@@ -4519,6 +4526,42 @@ def is_release_desk(s):
     return row_text(s, "tmux") == "release-desk" or bool(re.search(r"/release-desk(/|$)", row_text(s, "cwd")))
 
 
+def refused_error(s):
+    """The `error` of the refusal event that refused_restart_sweep joined into the row `s`."""
+    try:
+        return (json.loads(s["refused_data"] or "{}") or {}).get("error")
+    except (ValueError, AttributeError, KeyError, IndexError):
+        return None
+
+
+def restart_desk(c, sid, s, t_r, mark):
+    """Restart the release desk with its own script after a refusal or an old-account limit. Never in a turn (the
+    screen must show no «esc to interrupt»), never twice in REFUSED_LOOP_WINDOW, never over a newer desk process in
+    the same tmux, and only when its tmux has a screen. True when the script ran and exited 0, False when it failed
+    or was skipped, None to wait for the next pull."""
+    place = row_text(s, "tmux") or "release-desk"
+    n = c.execute("SELECT COUNT(*) AS n FROM events WHERE session_id=? AND type='refused-restart' AND at>=?",
+                  (sid, ago_s(REFUSED_LOOP_WINDOW))).fetchone()["n"]
+    if n >= 1:
+        mark(sid, "refused-skip", t_r, why="desk-loop")
+        return False
+    newer = c.execute("SELECT session_id FROM sessions WHERE session_id!=? AND COALESCE(host, 'local')=? AND tmux=? "
+                      "AND ended_at IS NULL AND (started_at>=? OR last_seen>?) LIMIT 1",
+                      (sid, SERVER_LABEL, place, t_r, t_r)).fetchone()
+    if newer:  # another desk process runs in this tmux since the refusal: restart.sh would kill a healthy desk
+        mark(sid, "refused-skip", t_r, why="desk-replaced", by=newer["session_id"])
+        return None
+    screen = place_screen(SERVER_LABEL, place)
+    if not screen.strip():
+        return None  # no tmux or no screen: nothing to restart, the next pull looks again
+    if any(w in screen for w in DESK_IDLE_BAD):
+        return None  # a turn runs: the next pull looks again
+    rc = ssh(f"/bin/zsh {DESK_RESTART}", timeout=90)[0]
+    mark(sid, "refused-restart", t_r, outcome=f"desk restart.sh rc={rc}", desk=True)
+    log_line(f"{sid[:8]} release desk: restart.sh rc={rc} after the account switch")
+    return rc == 0
+
+
 def refused_restart_sweep(c):
     """server: restart the live sessions that Anthropic refused, after the router switched the account. A
     session is a candidate only when ALL hold: a «refused» event (StopFailure hook) newer than its process start;
@@ -4526,11 +4569,11 @@ def refused_restart_sweep(c):
     A process that started after the switch and is refused again is not one: the live account is the bad one.
     Pull 1 types /exit (refused-exit). A later pull sees the row ended and its tmux gone, and resumes it the way
     `agent-bus deliver` does (refused-restart). No end in REFUSED_EXIT_WAIT: reported, nothing forced. The
-    release desk, and a session restarted REFUSED_LOOP_MAX times in REFUSED_LOOP_WINDOW, are reported, not
-    restarted. resume_budget() holds: over it, a session waits for the next pull. One alarm line when something
+    release desk restarts with its own script (restart_desk). A session restarted REFUSED_LOOP_MAX times in
+    REFUSED_LOOP_WINDOW is reported, not restarted. resume_budget() holds: over it, a session waits for the next pull. One alarm line when something
     ended (restarted or not). Returns the report lines."""
     latest = {}
-    for r in c.execute("""SELECT s.*, e.at AS refused_at FROM events e JOIN sessions s ON s.session_id=e.session_id
+    for r in c.execute("""SELECT s.*, e.at AS refused_at, e.data AS refused_data FROM events e JOIN sessions s ON s.session_id=e.session_id
                           WHERE e.type='refused' AND e.at>=? AND COALESCE(s.host, 'local')=? ORDER BY e.at""",
                        (ago_s(REFUSED_MAX_AGE), SERVER_LABEL)):
         latest[r["session_id"]] = r  # the newest refusal of each session
@@ -4538,8 +4581,10 @@ def refused_restart_sweep(c):
         return []
     budget = resume_budget()
     done, notdone, fresh, pending = [], [], [], 0
+    errors = set()  # the `error` of each refusal named in the report: the alarm title must not blame Anthropic for an old login
 
     def label(sid, s):
+        errors.add(refused_error(s))
         n = session_name(c, sid, create=False)
         place = row_text(s, "tmux") or sid[:8]
         return f"{n} ({place})" if n else place
@@ -4563,7 +4608,8 @@ def refused_restart_sweep(c):
             if resumed >= REFUSED_RESUMES_PER_PULL or (budget and recent_resumes(c) >= budget):
                 pending += 1  # the next pull resumes it
                 continue
-            out = deliver(c, sid, REFUSED_WAKE_TEXT, ref=f"refused-restart:{t_r}", source="agent-bus")
+            out = deliver(c, sid, OLD_LIMIT_WAKE_TEXT if refused_error(s) == "old_account_limit" else REFUSED_WAKE_TEXT,
+                          ref=f"refused-restart:{t_r}", source="agent-bus")
             resumed += 1
             mark(sid, "refused-restart", t_r, outcome=out[:300])
             done.append(label(sid, s) + ("" if "ok: " in out else " (reanudación en cola)"))
@@ -4582,9 +4628,14 @@ def refused_restart_sweep(c):
         if not (t_r > start and switch_at and switch_at > start and free):
             continue  # no switch since this process started, or the live account is blocked: the router acts first
         if is_release_desk(s):
-            mark(sid, "refused-skip", t_r, why="release-desk")
-            notdone.append(f"{label(sid, s)}: release desk")
-            continue
+            # The desk restarts through its own script (never /exit + resume: that would start a second copy). The
+            # script starts a fresh tick; the desk keeps its state in its own files. Between turns only.
+            ok = restart_desk(c, sid, s, t_r, mark)
+            if ok:
+                done.append(label(sid, s) + " (con su script)")
+            elif ok is False:
+                notdone.append(f"{label(sid, s)}: escritorio de liberaciones, sin reiniciar")
+            continue  # None: a turn runs or no screen yet, the next pull looks again (no alarm)
         n = c.execute("SELECT COUNT(*) AS n FROM events WHERE session_id=? AND type='refused-exit' AND at>=?",
                       (sid, ago_s(REFUSED_LOOP_WINDOW))).fetchone()["n"]
         if n >= REFUSED_LOOP_MAX:
@@ -4614,7 +4665,10 @@ def refused_restart_sweep(c):
     if lines:
         line = " ".join(lines)
         log_line("refused restart: " + line)
-        harness_alarm(f"agent-bus:refused-restart:{now()}", "Sesiones rechazadas por Anthropic", line)
+        title = ("Sesiones movidas a la cuenta activa" if errors == {"old_account_limit"} else
+                 "Sesiones reiniciadas con la cuenta nueva" if "old_account_limit" in errors else
+                 "Sesiones rechazadas por Anthropic")
+        harness_alarm(f"agent-bus:refused-restart:{now()}", title, line)
     return lines
 
 
