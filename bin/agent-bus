@@ -1750,17 +1750,34 @@ def overlap_ref_ids(ref):
 
 
 def overlap_reconcile(c):
-    """A queued overlap message that ended without a delivery (the side parked, or its box stayed busy until the bus
-    gave up) clears told_at of its rows for that side, so the side is told when it is live again. The ref of that
-    delivery row changes (`overlap:` -> `redo:`) so it is read once."""
-    for d in c.execute("SELECT id, session_id, ref FROM deliveries WHERE ref LIKE 'overlap:%' AND done_at IS NOT NULL "
-                       "AND COALESCE(outcome,'') NOT LIKE 'delivered to %' "
-                       "AND COALESCE(outcome,'') NOT LIKE 'left in the input box%'").fetchall():
+    """A queued overlap message that ended with an outcome that proves the session got nothing and nobody got a note
+    (the side parked or closed before the pull: «not delivered: <id8> is parked|closed (--if-live: no resume)», or the
+    row expired: outcome «expired») clears told_at of its rows, so the side is told when it is live again. Every
+    other done outcome (typed, left in the box, router note, agent machine, ...) counts as told. The ref of a redone
+    row changes (`overlap:` -> `redo:`) so it is read once. The delivery's session may have a successor now
+    (handoff moved the overlap rows): the rows of the whole chain match."""
+    for d in c.execute("SELECT id, session_id, ref FROM deliveries WHERE ref LIKE 'overlap:%' AND done_at IS NOT NULL AND "
+                       "(outcome LIKE 'not delivered: % is parked (--if-live%' OR "
+                       "outcome LIKE 'not delivered: % is closed (--if-live%' OR outcome='expired')").fetchall():
+        chain = lineage(c, d["session_id"])
+        marks = ",".join("?" * len(chain))
         with c:
             for oid in overlap_ref_ids(d["ref"]):
-                c.execute("UPDATE overlaps SET a_told_at=NULL WHERE id=? AND a=? AND settled_at IS NULL", (oid, d["session_id"]))
-                c.execute("UPDATE overlaps SET b_told_at=NULL WHERE id=? AND b=? AND settled_at IS NULL", (oid, d["session_id"]))
+                for side in ("a", "b"):
+                    c.execute(f"UPDATE overlaps SET {side}_told_at=NULL WHERE id=? AND {side} IN ({marks}) "
+                              "AND settled_at IS NULL", (oid, *chain))
             c.execute("UPDATE deliveries SET ref='redo:'||ref WHERE id=?", (d["id"],))
+
+
+def overlap_recent(c, sid):
+    """True when an overlap delivery of the handoff chain of `sid` is still pending or was created less than
+    OVERLAP_TELL_GAP_S ago, whatever its outcome (the invariant: one overlap delivery for a chain in the gap)."""
+    root = handoff_chain(c, sid)[-1]
+    chain = lineage(c, root)
+    marks = ",".join("?" * len(chain))
+    rows = c.execute(f"SELECT done_at, created_at FROM deliveries WHERE session_id IN ({marks}) AND "
+                     "(ref LIKE 'overlap:%' OR ref LIKE 'redo:overlap:%')", chain).fetchall()
+    return any(r["done_at"] is None or not older_than(r["created_at"], OVERLAP_TELL_GAP_S) for r in rows)
 
 
 def overlap_tell(c, max_n=6):
@@ -1798,6 +1815,8 @@ def overlap_tell(c, max_n=6):
         told = [x[0] for x in c.execute("SELECT a_told_at FROM overlaps WHERE a=? UNION ALL SELECT b_told_at FROM "
                                         "overlaps WHERE b=?", (sid, sid)).fetchall() if x[0]]
         if told and not older_than(max(told), OVERLAP_TELL_GAP_S):
+            continue
+        if overlap_recent(c, sid):
             continue
         if n >= max_n:
             break

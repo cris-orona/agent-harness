@@ -257,6 +257,9 @@ class TellTest(OverlapBase):
         with self.c:
             self.c.execute('UPDATE overlaps SET a_told_at=? WHERE a_told_at IS NOT NULL', (bus.ago_s(31 * 60),))
             self.c.execute('UPDATE overlaps SET b_told_at=? WHERE b_told_at IS NOT NULL', (bus.ago_s(31 * 60),))
+        with self.c:
+            self.c.execute("UPDATE deliveries SET done_at=?, outcome='delivered to x in w1:p1' WHERE done_at IS NULL", (bus.now(),))
+        self.shift(31 * 60)
         bus.overlap_tell(self.c, max_n=50)
         self.assertEqual(len(self.queued(ids[0])), 2)
         self.assertIn('Same file as another session.', self.queued(ids[0])[1]['text'])  # one row: the plain text
@@ -268,6 +271,7 @@ class TellTest(OverlapBase):
         done, line = bus.delivery_try(self.c, d)
         self.assertTrue(done)
         self.assertIn('not delivered', line)
+        self.shift(31 * 60)
         self.assertEqual(bus.overlap_tell(self.c), 0)  # parked: nothing queued; told_at is cleared meanwhile
         self.assertIsNone(self.rows('overlaps')[0]['a_told_at' if self.rows('overlaps')[0]['a'] == B else 'b_told_at'])
         self.set_state(B, parked_at=None)
@@ -282,6 +286,133 @@ class TellTest(OverlapBase):
         self.assertEqual(bus.overlap_tell(self.c), 0)
         row = self.rows('overlaps')[0]
         self.assertTrue(row['a_told_at'] and row['b_told_at'])
+
+    PARKED = 'not delivered: 00000052 is parked (--if-live: no resume)'
+
+    def ticks(self, n, work=None):
+        """n ticks of the periodic job (20 s each, simulated); `work` plays the pull job after each tick."""
+        for _ in range(n):
+            bus.overlap_tell(self.c)
+            if work:
+                work()
+            self.shift(20)
+
+    def shift(self, secs):
+        """Move every delivery and told time `secs` into the past (time passes)."""
+        def back(ts):
+            t = bus.datetime.strptime(ts, '%Y-%m-%dT%H:%M:%SZ') - bus.timedelta(seconds=secs)
+            return t.strftime('%Y-%m-%dT%H:%M:%SZ')
+        with self.c:
+            for r in self.c.execute('SELECT id, created_at, done_at FROM deliveries').fetchall():
+                self.c.execute('UPDATE deliveries SET created_at=?, done_at=? WHERE id=?',
+                               (back(r['created_at']), back(r['done_at']) if r['done_at'] else None, r['id']))
+            for r in self.c.execute('SELECT id, a_told_at, b_told_at FROM overlaps').fetchall():
+                self.c.execute('UPDATE overlaps SET a_told_at=?, b_told_at=? WHERE id=?',
+                               (back(r['a_told_at']) if r['a_told_at'] else None,
+                                back(r['b_told_at']) if r['b_told_at'] else None, r['id']))
+
+    def pull_like(self):
+        for d in [dict(r) for r in self.c.execute("SELECT * FROM deliveries WHERE done_at IS NULL AND ref LIKE 'overlap:%'")]:
+            bus.delivery_try(self.c, d)
+
+    def only_one_for(self, session, setup, notes=2):
+        setup()
+        router = mock.Mock(return_value='router inbox')
+        with mock.patch.object(bus, 'router_note', router):
+            self.ticks(15, self.pull_like)  # 5 minutes of ticks
+        self.assertEqual(len(self.queued(session)), 1, [d['outcome'] for d in self.queued(session)])
+        self.assertEqual(len(self.queued()), 2)  # one row for each side, no more
+        self.assertLessEqual(router.call_count, notes)
+        self.assertTrue(self.queued(session)[0]['done_at'])
+
+    def test_a_live_session_with_no_pane_gets_one_row_in_5_minutes(self):
+        self.only_one_for(B, lambda: self.set_state(B, pane=''))
+
+    def test_herdr_rc7_gets_one_row_and_one_typing_try(self):
+        self.set_state(B, pane='w1:p1')
+        with mock.patch.object(bus, 'deliver_pane', return_value=7) as typed, mock.patch.object(bus, 'runs_here', return_value=True):
+            self.only_one_for(B, lambda: None)
+        self.assertEqual(typed.call_count, 1)  # A has no pane
+
+    def test_a_session_on_an_agent_machine_gets_one_row_in_5_minutes(self):
+        self.only_one_for(B, lambda: self.set_state(B, host='lima-1'), notes=2)
+        self.assertIn('not delivered: ', self.queued(B)[0]['outcome'])
+        self.assertIn('agent machine', self.queued(B)[0]['outcome'])
+
+    def test_a_busy_box_with_a_router_note_gets_one_row_in_5_minutes(self):
+        self.set_state(B, pane='w1:p1')
+        with mock.patch.object(bus, 'deliver_pane', return_value=5), mock.patch.object(bus, 'runs_here', return_value=True), \
+                mock.patch.object(bus, 'place_alive', return_value=True), mock.patch.object(bus, 'answer_limit_screen', return_value=''), \
+                mock.patch.object(bus, 'question_on_place', return_value=(None, None)):
+            bus.overlap_tell(self.c)
+            self.ticks(15, self.pull_like)
+            self.assertEqual(len(self.queued(B)), 1)
+            self.assertIsNone(self.queued(B)[0]['done_at'])  # waits for the box
+            self.shift(31 * 60)
+            with mock.patch.object(bus, 'router_note', return_value='router inbox'):
+                self.pull_like()
+            self.assertIn('no free input box', self.queued(B)[0]['outcome'])
+            with mock.patch.object(bus, 'router_note', return_value='router inbox'):
+                self.ticks(3, self.pull_like)
+            self.assertEqual(len(self.queued(B)), 1)
+
+    def test_a_parked_outcome_is_told_again_when_live_and_after_the_gap(self):
+        self.assertEqual(bus.overlap_tell(self.c), 2)
+        self.set_state(B, parked_at=bus.ago_s(3600))
+        bus.delivery_try(self.c, self.queued(B)[0])
+        self.ticks(15)
+        self.set_state(B, parked_at=None)
+        self.ticks(15)  # live again, but the gap has not ended
+        self.assertEqual(len(self.queued(B)), 1)
+        self.shift(31 * 60)
+        self.ticks(15)
+        self.assertEqual(len([d for d in self.queued(B)]), 2)
+        self.assertEqual(len([d for d in self.queued(B) if d['done_at'] is None]), 1)
+
+    def test_an_expired_row_is_told_again_after_the_gap(self):
+        self.assertEqual(bus.overlap_tell(self.c), 2)
+        with self.c:
+            self.c.execute("UPDATE deliveries SET done_at=?, outcome='expired' WHERE session_id=?", (bus.now(), B))
+        self.shift(31 * 60)
+        self.ticks(3)
+        self.assertEqual(len(self.queued(B)), 2)
+
+    def test_handoff_between_queue_and_a_parked_outcome_tells_the_successor_once(self):
+        self.assertEqual(bus.overlap_tell(self.c), 2)
+        code, msg = bus.handoff(self.c, A, 'x', 'note', new_sid=NEW, allow_dirty=True, spawn=False)
+        self.assertEqual(code, 0, msg)
+        with self.c:  # the outcome comes in on the OLD session id; the overlap row is on NEW now
+            self.c.execute("UPDATE deliveries SET done_at=?, outcome=? WHERE session_id=?", (bus.now(), self.PARKED, A))
+        self.set_state(NEW, parked_at=None, ended_at=None)
+        self.shift(31 * 60)
+        self.ticks(15)
+        mine = [d for d in self.queued() if d['session_id'] == NEW]
+        self.assertEqual(len(mine), 1, [d['session_id'][:8] for d in self.queued()])
+        self.assertIn(self.oid, mine[0]['ref'])
+
+    def test_sixty_minutes_of_mixed_outcomes_keep_one_delivery_per_chain_in_30_minutes(self):
+        outcomes = ['delivered to x in w1:p1', self.PARKED, 'router inbox: no live input box',
+                    'expired', 'not delivered: 00000052 runs on agent machine lima-1 (--if-live: no box to type into)']
+        seen, n = {}, [0]
+
+        def work():
+            for d in [dict(r) for r in self.c.execute("SELECT * FROM deliveries WHERE ref LIKE 'overlap:%'")]:
+                seen.setdefault(d['id'], (d['session_id'], tick[0]))
+                if d['done_at'] is None:
+                    with self.c:
+                        self.c.execute('UPDATE deliveries SET done_at=?, outcome=? WHERE id=?',
+                                       (bus.now(), outcomes[n[0] % len(outcomes)], d['id']))
+                    n[0] += 1
+        tick = [0]
+        for _ in range(180):  # 60 minutes
+            bus.overlap_tell(self.c)
+            work()
+            self.shift(20)
+            tick[0] += 1
+        for sid_ in (A, B):
+            at = sorted(t for s_, t in seen.values() if s_ == sid_)
+            self.assertTrue(at)
+            self.assertTrue(all(y - x >= 90 for x, y in zip(at, at[1:])), at)  # 90 ticks = 30 minutes
 
     def test_a_settled_row_is_not_told_and_does_not_reopen(self):
         self.cli('overlap', 'settle', self.oid, '--text', 'A primero')
