@@ -3343,6 +3343,7 @@ class RouterHostTest(DeliverBase):
         self.assertEqual(calls, [])
         self.assertEqual(len(res), 1, res)
         self.assertTrue(res[0].startswith('later:'), res)
+        self.assertIn('the resume budget is full (2 resumes for all sessions in 10 min)', res[0])
         self.assertIsNone(self.c.execute('SELECT woken_at FROM waits').fetchone()[0])
 
     def test_live_wake_events_do_not_count(self):

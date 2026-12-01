@@ -5621,8 +5621,8 @@ def wake(c, max_n=2, only=None, ignore_budget=False, **kw):
                 continue
         budget = 0 if ignore_budget else resume_budget()
         if budget and recent_resumes(c) >= budget:
-            out.append(f"later: {sid[:8]}: {budget} resumes in the last {RESUME_WINDOW // 60} min; its met wait "
-                       "stays for the next wake")
+            out.append(f"later: {sid[:8]}: the resume budget is full ({budget} resumes for all sessions in "
+                       f"{RESUME_WINDOW // 60} min); its met wait stays for the next wake")
             break
         ok, msg = wake_one(c, sid, ws, **kw)
         out.append(("ok: " if ok else "failed: ") + msg)
