@@ -2,7 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _isolate  # noqa: F401,E402
-import http.server, json, subprocess, tempfile, threading, unittest
+import http.server, json, subprocess, tempfile, threading, time, unittest
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parents[1] / 'bin/harness-alarm'
@@ -60,6 +60,78 @@ class AlarmTest(unittest.TestCase):
             return len(open(os.path.join(self.d, 'osa.log')).readlines())
         except OSError:
             return 0
+
+    def test_log_only_writes_history_and_uses_no_channel(self):
+        self.set_push(1)  # a channel would fail; none must run
+        for _ in range(2):  # no quiet time: every call is one history line
+            p = subprocess.run([sys.executable, str(BIN), '--log-only', '--key', 'q1', '--title', 'T', '--text', 'X'],
+                               env=self.env, capture_output=True, text=True, timeout=30)
+            self.assertEqual((p.returncode, p.stdout.strip()), (0, 'logged'))
+        rows = [json.loads(l) for l in open(os.path.join(self.d, 'state', 'log'))]
+        self.assertEqual([(r['key'], r['title'], r['text'], r['how']) for r in rows], [('q1', 'T', 'X', 'logged')] * 2)
+        self.assertEqual((self.posts, self.osa_calls()), ([], 0))
+        self.assertEqual(self.alarm('q1'), (0, 'slack'))  # a logged line starts no quiet time for the key
+
+    def wait_for(self, path, seconds=3.0):
+        """The ssh forward runs detached: poll for what the fake ssh wrote."""
+        end = time.time() + seconds
+        while time.time() < end:
+            if os.path.exists(path) and os.path.getsize(path):
+                time.sleep(0.05)
+                return open(path).read()
+            time.sleep(0.05)
+        return open(path).read() if os.path.exists(path) else ''
+
+    def test_log_only_on_the_laptop_also_reaches_the_server_history(self):
+        self.env['AGENT_BUS_ROLE'] = 'local'
+        self.env['HARNESS_ALARM_SSH_CMD'] = script(os.path.join(self.d, 'ssh'), 'echo "$@" >> %s/ssh.log' % self.d)
+        p = subprocess.run([sys.executable, str(BIN), '--log-only', '--key', 'q2', '--title', 'T', '--text', 'X Y'],
+                           env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, 'logged'))
+        sent = self.wait_for(os.path.join(self.d, 'ssh.log'))
+        self.assertIn('harness-alarm --log-only --key q2 --title T --text', sent)   # the server writes its own line
+        self.assertIn('how', open(os.path.join(self.d, 'state', 'log')).read())      # and the local line stays
+        self.assertEqual((self.posts, self.osa_calls()), ([], 0))                     # no card, no screen notice
+
+    def test_log_only_forward_passes_hostile_text_as_data(self):
+        self.env['AGENT_BUS_ROLE'] = 'local'
+        x = os.path.join(self.d, 'X')
+        self.env['HARNESS_ALARM_SSH_CMD'] = script(os.path.join(self.d, 'ssh'), 'for a in "$@"; do printf "%%s\\0" "$a"; done > %s/ssh.args' % self.d)
+        text = 'it\'s "q" $(touch %s) `touch %s`; a\nb' % (x, x)
+        p = subprocess.run([sys.executable, str(BIN), '--log-only', '--key', 'q4', '--title', 'T', '--text', text],
+                           env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0)
+        got = self.wait_for(os.path.join(self.d, 'ssh.args'))
+        self.assertIn('--text', got)
+        import shlex
+        remote = got.split('\0')[-2]
+        self.assertEqual(shlex.split(remote.split('harness-alarm', 1)[1])[-1], text)   # the text arrives as one datum
+        time.sleep(0.3)
+        self.assertFalse(os.path.exists(x))
+
+    def test_log_only_on_the_server_does_not_forward(self):
+        self.env['AGENT_BUS_ROLE'] = 'server'
+        self.env['HARNESS_ALARM_SSH_CMD'] = script(os.path.join(self.d, 'ssh'), 'echo "$@" >> %s/ssh.log' % self.d)
+        p = subprocess.run([sys.executable, str(BIN), '--log-only', '--key', 'q5', '--title', 'T'],
+                           env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, 'logged'))
+        time.sleep(0.5)
+        self.assertFalse(os.path.exists(os.path.join(self.d, 'ssh.log')))
+
+    def test_log_only_does_not_wait_for_a_slow_ssh(self):
+        self.env['AGENT_BUS_ROLE'] = 'local'
+        self.env['HARNESS_ALARM_SSH_CMD'] = script(os.path.join(self.d, 'ssh'), 'sleep 5')
+        t0 = time.time()
+        p = subprocess.run([sys.executable, str(BIN), '--log-only', '--key', 'q6', '--title', 'T'],
+                           env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertLess(time.time() - t0, 2)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, 'logged'))
+
+    def test_log_only_on_the_laptop_survives_a_dead_server(self):
+        self.env['AGENT_BUS_ROLE'] = 'local'                       # setUp's ssh stub exits 255
+        p = subprocess.run([sys.executable, str(BIN), '--log-only', '--key', 'q3', '--title', 'T'],
+                           env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, 'logged'))
 
     def test_server_push_first(self):
         self.assertEqual(self.alarm(), (0, 'push'))

@@ -2,6 +2,12 @@
 """harness-alarm: make one delivery failure loud, through a channel that does not use Polar.
 
   harness-alarm --key K --title T [--text X] [--repeat-min 60]
+  harness-alarm --log-only --key K --title T [--text X]
+
+--log-only is the quiet level for a notice that asks nothing of the owner (a switch that went well, a quota that
+came back): it writes the history line (how = "logged") and uses no channel: no push, no DM, no Polar card, no
+quiet time. On the laptop it also sends the line to the server's history over ssh, detached and best effort. Exit 0.
+A caller that wants the owner to see it must not use it.
 
 Order of channels:
   server (agent-bus role server): 1. push command (if set)   2. Slack DM from a bot token file (if set up)
@@ -123,12 +129,16 @@ def push(title, text):
                cwd=cwd if os.path.isdir(cwd) else None) == 0
 
 
-def over_ssh(key, title, text, repeat_min):
+def ssh_prefix():
     host = os.environ.get("AGENT_BUS_SERVER_HOST") or "server"
     raw = os.environ.get("HARNESS_ALARM_SSH_CMD") or "ssh -o BatchMode=yes -o ConnectTimeout=8 " + shlex.quote(host)
+    return shlex.split(raw)
+
+
+def over_ssh(key, title, text, repeat_min):
     remote = "harness-alarm --key %s --title %s --text %s --repeat-min %d" % (
         shlex.quote(key), shlex.quote(title), shlex.quote(text), repeat_min)
-    return run(shlex.split(raw) + ["PATH=$HOME/.local/bin:$PATH " + remote], timeout=60) == 0
+    return run(ssh_prefix() + ["PATH=$HOME/.local/bin:$PATH " + remote], timeout=60) == 0
 
 
 def slack_dm(title, text):
@@ -198,12 +208,39 @@ def alarm(key, title, text="", repeat_min=60):
     return how is not None, how or "failed"
 
 
+def record(key, title, text=""):
+    """The quiet level: one history line, no channel. Returns (ok, how). Never raises."""
+    if os.environ.get("HARNESS_ALARM") == "0":
+        return True, "off"
+    d = state_dir()
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        pass
+    log_line(d, {"t": int(time.time()), "key": key, "title": title, "text": text[:300], "how": "logged"})
+    if role() != "server":
+        # The dashboard runs on the server and reads the server's history. Send the line there too. Best effort: the
+        # local line stays whatever happens, and a quiet notice never fails a caller.
+        remote = "harness-alarm --log-only --key %s --title %s --text %s" % (
+            shlex.quote(key), shlex.quote(title), shlex.quote(text[:300]))
+        try:
+            # Detached: an offline laptop must not make the caller wait for the ssh connect timeout.
+            subprocess.Popen(ssh_prefix() + ["PATH=$HOME/.local/bin:$PATH " + remote], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        except (OSError, ValueError):
+            pass
+    return True, "logged"
+
+
 def main(argv):
     try:
         a = {"repeat-min": 60, "text": ""}
         i = 0
         while i < len(argv):
-            if argv[i].startswith("--") and i + 1 < len(argv):
+            if argv[i] == "--log-only":
+                a["log-only"] = True
+                i += 1
+            elif argv[i].startswith("--") and i + 1 < len(argv):
                 a[argv[i][2:]] = argv[i + 1]
                 i += 2
             else:
@@ -211,7 +248,10 @@ def main(argv):
         if not a.get("key") or not a.get("title"):
             print("usage: harness-alarm --key K --title T [--text X] [--repeat-min 60]", file=sys.stderr)
             return 2
-        ok, how = alarm(a["key"], a["title"], a["text"], int(a["repeat-min"]))
+        if a.get("log-only"):
+            ok, how = record(a["key"], a["title"], a["text"])
+        else:
+            ok, how = alarm(a["key"], a["title"], a["text"], int(a["repeat-min"]))
         print(how)
         return 0 if ok else 1
     except Exception:
