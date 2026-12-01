@@ -166,6 +166,7 @@ POLAR_BIN=~/polar/bin/polar
 | `AGENT_BUS_SERVER_TMUX` | tmux binary on the server | `tmux` |
 | `AGENT_BUS_GH_ORG` | GitHub org or user whose PRs the hook tracks | `your-org` |
 | `AGENT_BUS_OWNER_NAMES` | comma list of the owner's chat names or ids (not treated as "another person") | `owner` |
+| `AGENT_BUS_OVERLAP` | `0` turns off the same-file record and notice between sessions | on |
 | `AGENT_TASK_MODEL` | model for sessions the bus starts | `opus` |
 | `POLAR_BIN` | approval app CLI (agent-bus, polar-notify and prod-op) | `polar` |
 | `PROD_OP_SCRIPT_ROOT` | folder of prod-op script folders | `~/.local/share/agent-tasks` |
@@ -204,6 +205,7 @@ instead of sending a real card. Alarm settings point at nothing, so no test send
 
 - Some owner-facing card texts and the Polar status words in `polar-notify` are in Spanish. Translate them.
 - The hooks installer is not included. Register `agent-bus hook` for Claude Code hook events yourself.
+  For the same-file notice, also register it for `PostToolUse` with the matcher `Edit|Write|NotebookEdit|MultiEdit`.
 - It assumes macOS or Linux, and a single owner.
 
 ## License
