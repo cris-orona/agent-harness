@@ -2322,18 +2322,49 @@ def work_space(create=True):
         return WORK_SPACE_OLD
 
 
+TIME_FORMS = ("+3h, +90m, +2d, 2026-12-03T10:00, 2026-12-03 10:00:30, 2026-12-03T16:00:00Z, "
+              "2026-12-03T10:00-06:00, 2026-12-03 (09:00) or 14:30")
+_ISO_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:[T ]\s*(\d{1,2}):(\d{2})(?::(\d{2})(?:[.,](\d+))?)?)?"
+                     r"\s*(Z|[+-]\d{2}(?::?\d{2})?)?", re.I)
+
+
+def parse_any_time(raw, tz=None, now_=None):
+    """Any time a person or session types -> aware datetime. Works on Python 3.9 (no fromisoformat on the input).
+    Forms: +3h +90m +2d +23h30m; ISO date-time (T or space, seconds, fraction, Z or +hh[:mm] offset); a date alone
+    (09:00); HH:MM (today, or tomorrow when it has passed). No zone = `tz` (default: this machine's local zone)."""
+    s = (raw or "").strip()
+    now_ = now_ or datetime.now(timezone.utc)
+    try:
+        m = re.fullmatch(r"\+((?:\d+[dhm])+)", s.lower())
+        if m:
+            parts = re.findall(r"(\d+)([dhm])", m.group(1))
+            units = {"m": "minutes", "h": "hours", "d": "days"}
+            return now_ + sum((timedelta(**{units[u]: int(n)}) for n, u in parts), timedelta())  # +1h2h = 3 hours
+        local = now_.astimezone(tz) if tz else now_.astimezone()
+        m = re.fullmatch(r"(\d{1,2}):(\d{2})", s)
+        if m:
+            at = local.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+            return at if at > local else at + timedelta(days=1)
+        m = _ISO_RE.fullmatch(s)
+        if m:
+            y, mo, d, h, mi, sec, frac, z = m.groups()
+            at = datetime(int(y), int(mo), int(d), 9 if h is None else int(h), int(mi or 0), int(sec or 0),
+                          int((frac or "0")[:6].ljust(6, "0")))
+            if not z:
+                return at.replace(tzinfo=tz) if tz else at.astimezone()  # no tz: this machine's zone on that date
+            if z.upper() == "Z":
+                return at.replace(tzinfo=timezone.utc)
+            digits = z[1:].replace(":", "")
+            off = timedelta(hours=int(digits[:2]), minutes=int(digits[2:] or 0))
+            return at.replace(tzinfo=timezone(-off if z[0] == "-" else off))
+    except (ValueError, OverflowError):
+        pass
+    raise ValueError(f"cannot read the time {raw!r}. Accepted forms: {TIME_FORMS}.")
+
+
 def parse_time(key):
-    """'+2h', '+30m', '+1d' or an ISO local time -> UTC ISO string."""
-    m = re.fullmatch(r"\+(\d+)([mhd])", key.strip())
-    if m:
-        n, u = int(m.group(1)), m.group(2)
-        dt = datetime.now(timezone.utc) + timedelta(**{ {"m": "minutes", "h": "hours", "d": "days"}[u]: n })
-    else:
-        dt = datetime.fromisoformat(key.strip())
-        if dt.tzinfo is None:
-            dt = dt.astimezone()  # naive = local time
-        dt = dt.astimezone(timezone.utc)
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    """Any form of parse_any_time -> UTC ISO string."""
+    return parse_any_time(key).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def parse_wait(spec):
@@ -3578,14 +3609,9 @@ def _when_time(s, raw):
             at = at.replace(year=year + 1)  # «5-ene» in December is next January; «24-nov» on 25-nov has passed
         return at
     try:
-        iso = raw.strip()
-        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", iso):
-            d = datetime.fromisoformat(iso)
-            return _tz_at(d, None, None, raw)
-        dt = datetime.fromisoformat(iso[:-1] + "+00:00" if iso.endswith("Z") else iso)
+        return parse_any_time(raw, tz=bus_tz(), now_=base)
     except ValueError:
         raise FollowupError(f"No entiendo la fecha «{raw}».")
-    return dt if dt.tzinfo else dt.replace(tzinfo=bus_tz())
 
 
 def parse_when(spec):
