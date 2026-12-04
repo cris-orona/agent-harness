@@ -4220,7 +4220,8 @@ class SnapshotTest(StageBase):
         self.g('clone', '-q', self.origin, srv)
         self.g('checkout', '-qB', r['branch'], r['sha'], cwd=srv)
         Path(srv, 's.txt').write_text('server work')
-        self.g('add', 's.txt', cwd=srv); self.g('commit', '-qm', 'server only', cwd=srv)
+        self.g('add', 's.txt', cwd=srv)
+        self.g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'server only', cwd=srv)  # a new clone: no identity
         self.g('checkout', '-q', '--detach', cwd=srv)
         p = self.prepare(r, srv)
         self.assertNotIn('READY', p.stdout)
