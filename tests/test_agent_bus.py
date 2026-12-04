@@ -2431,6 +2431,84 @@ class DeliveryAlarmTest(DeliverBase):
         self.assertEqual(self.tried, ['uno', 'dos'])
         self.assertEqual([t.split(':')[0] for t, _, _ in self.cards], ['Entrega interrumpida'])
 
+    def test_cut_run_card_that_polar_did_not_take_keeps_the_rows(self):
+        self.cut_run()
+        bus.polar_wake_card = lambda *a, **k: False
+        bus.delivery_alarm_answers(self.c)
+        r = self.c.execute("SELECT done_at, lease_at FROM deliveries WHERE text='uno'").fetchone()
+        self.assertIsNone(r['done_at'])  # not lost: still open
+        self.assertIsNotNone(r['lease_at'])  # and held away from a normal try
+        with mock.patch.object(bus, 'delivery_alarm_answers', lambda *a, **k: []):
+            self.server_pull()
+        self.assertNotIn('uno', self.tried)  # never typed a second time
+        bus.polar_wake_card = lambda title, ctx, plain, body=None, options=None: self.cards.append((title, ctx, body)) or 'r2'
+        bus.delivery_alarm_answers(self.c)
+        self.assertEqual([t.split(':')[0] for t, _, _ in self.cards], ['Entrega interrumpida'])
+        self.assertIn('«uno»', self.cards[0][2])
+        r = self.c.execute("SELECT done_at, outcome FROM deliveries WHERE text='uno'").fetchone()
+        self.assertIsNotNone(r['done_at'])
+        self.assertIn('not tried again', r['outcome'])
+
+    def test_cut_run_rows_close_only_after_the_card(self):
+        self.cut_run()
+        seen = []
+
+        def card(title, ctx, plain, body=None, options=None):
+            seen.append(self.c.execute("SELECT done_at FROM deliveries WHERE text='uno'").fetchone()[0])
+            return 'r2'
+        bus.polar_wake_card = card
+        bus.delivery_alarm_answers(self.c)
+        self.assertEqual(seen, [None])  # the row was still open when the card went out
+        self.assertIsNotNone(self.c.execute("SELECT done_at FROM deliveries WHERE text='uno'").fetchone()[0])
+
+    def test_failure_text_says_when_the_backoff_stopped_the_row(self):
+        self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
+        bus.delivery_try = lambda c, d: (False, 'queued 7: no free input box in task-wx for 10 min')
+        ids = [r[0] for r in self.c.execute("SELECT id FROM deliveries WHERE session_id=?", (A,))]
+        stop = {str(i): {'n': len(bus.DELIVERY_BACKOFF) + 1, 'at': 0, 'sig': 'x'} for i in ids}
+        with mock.patch.object(bus, '_backoff_load', lambda: dict(stop)):
+            bus.delivery_alarm_answers(self.c)
+        body = self.cards[0][2]
+        self.assertNotIn('Sigo intentando solo', body)
+        self.assertIn('dejó de reintentar solo 2', body)
+
+    def test_failure_text_says_it_keeps_trying_when_the_backoff_did_not_stop(self):
+        self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
+        bus.delivery_try = lambda c, d: (False, 'queued 7: no free input box in task-wx for 10 min')
+        with mock.patch.object(bus, '_backoff_load', lambda: {}):
+            bus.delivery_alarm_answers(self.c)
+        self.assertIn('Sigo intentando solo', self.cards[0][2])
+
+    def test_interrupted_card_says_when_the_backoff_stopped_the_rows_left(self):
+        self.cut_run()
+        dos = self.c.execute("SELECT id FROM deliveries WHERE text='dos'").fetchone()[0]
+        stop = {str(dos): {'n': len(bus.DELIVERY_BACKOFF) + 1, 'at': 0, 'sig': 'x'}}
+        with mock.patch.object(bus, '_backoff_load', lambda: dict(stop)):
+            bus.delivery_alarm_answers(self.c)
+        body = self.cards[0][2]
+        self.assertIn('Quedan 1 mensaje(s)', body)
+        self.assertIn('dejó de reintentar solo 1', body)
+        self.assertNotIn('sigue intentando solo', body)
+
+    def test_pull_killed_after_the_answer_and_before_the_first_try_runs_it_next_tick(self):
+        self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
+        real = bus.deliver_now
+        calls = []
+
+        def killed_once(c, sid, card='', **k):
+            calls.append(sid)
+            if len(calls) == 1:
+                raise KeyboardInterrupt  # after the answer event, before any deliver-now-try
+            return real(c, sid, card, **k)
+        with mock.patch.object(bus, 'deliver_now', killed_once):
+            with self.assertRaises(KeyboardInterrupt):
+                bus.delivery_alarm_answers(self.c)
+            self.assertEqual((self.tried, self.cards), ([], []))
+            bus.delivery_alarm_answers(self.c)  # the answer event is the durable request
+            bus.delivery_alarm_answers(self.c)
+        self.assertEqual(self.tried, ['uno', 'dos'])
+        self.assertEqual([t.split(':')[0] for t, _, _ in self.cards], ['Entregado'])
+
     def test_old_ok_later_discarded_and_expired_do_nothing(self):
         for row in ({'status': 'chosen', 'chosen_option': 'ok'}, {'status': 'chosen', 'chosen_option': 'later'},
                     {'status': 'discarded'}, {'status': 'expired'}):

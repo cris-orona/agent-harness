@@ -8735,11 +8735,16 @@ def _alarm_title(c, sid):
 
 def deliver_now_recover(c):
     """An «Entregar ahora» answer with no result card: the run was cut (a kill, a crash, the bus offline) or Polar did
-    not take the result card. Never a second try here: the row that was in a try when the run stopped (a
-    `deliver-now-try` with no `deliver-now-tried`) may be typed already, so it is closed with no new try, as for
-    herdr-deliver code 7, and the owner gets ONE card with its text and what is still open. Runs under the
-    deliver-now lock (the caller, delivery_alarm_answers, holds it), so a run in another pull is never taken as cut.
-    Returns the lines done."""
+    not take the result card. The answer event is written before the run, so it is the durable record of the request:
+    - no `deliver-now-try` event for the card: the run stopped before its first try, so nothing was typed. The
+      request runs now (_alarm_deliver_now), with its normal result card.
+    - else never a second try here: the row that was in a try when the run stopped (a `deliver-now-try` with no
+      `deliver-now-tried`) may be typed already, so it is closed with no new try, as for herdr-deliver code 7, and
+      the owner gets ONE card with its text and what is still open. The card goes first; the rows are closed only
+      after Polar took it. When Polar does not take it, the rows stay open with a new lease (no normal try types
+      them) and the next tick sends the card again.
+    Runs under the deliver-now lock (the caller, delivery_alarm_answers, holds it), so a run in another pull is never
+    taken as cut. Returns the lines done."""
     answers = _alarm_events(c, "delivery-alarm-answer")
     results = _alarm_events(c, "delivery-alarm-result")
     pending = [(card, sid) for card, (sid, a) in answers.items() if a.get("choice") == "deliver" and card not in results]
@@ -8757,38 +8762,59 @@ def deliver_now_recover(c):
             if d.get("card") != card:
                 continue
             (started.__setitem__(d.get("delivery"), 1) if r["type"] == "deliver-now-try" else ended.add(d.get("delivery")))
-        cut = [x for x in started if x not in ended]
-        maybe = []
-        for did in cut:
-            row = c.execute("SELECT * FROM deliveries WHERE id=? AND done_at IS NULL", (did,)).fetchone()
-            if not row:
-                continue
-            with c:
-                n = c.execute("UPDATE deliveries SET done_at=?, lease_at=NULL, outcome=? WHERE id=? AND done_at IS NULL",
-                              (now(), "not tried again: «Entregar ahora» stopped during its try; the text may be "
-                                      "there; the owner has a card", did)).rowcount
-            if n:
-                maybe.append(row["text"] or "")
-        left = c.execute("SELECT count(*) FROM deliveries WHERE session_id=? AND done_at IS NULL", (sid,)).fetchone()[0]
+        if not started:  # stopped after the answer and before the first try: nothing typed, run the request now
+            log_line(f"delivery alarm {sid[:8]}: deliver now stopped before its first try; it runs now")
+            out.extend(_alarm_deliver_now(c, sid, card))
+            continue
+        maybe = []  # (row id, text) of the rows that were in a try when the run stopped
+        for did in (x for x in started if x not in ended):
+            row = c.execute("SELECT id, text FROM deliveries WHERE id=? AND done_at IS NULL", (did,)).fetchone()
+            if row:
+                maybe.append((row["id"], row["text"] or ""))
+        left = c.execute("SELECT count(*) FROM deliveries WHERE session_id=? AND done_at IS NULL",
+                         (sid,)).fetchone()[0] - len(maybe)
         title = _alarm_title(c, sid)
         text = ("Pediste «Entregar ahora» y no te pude dar el resultado: el intento se cortó o Polar no recibió la "
                 "tarjeta. No lo intento otra vez por mi cuenta.")
         if maybe:
             text += (" Este mensaje se estaba escribiendo cuando se cortó; puede que haya entrado o no. Ya no lo "
-                     "reintento: revisa la sesión.\n\n" + "\n".join(f"- «{flat(t, 200)}»" for t in maybe) + "\n")
-        text += (f"\n\nQuedan {left} mensaje(s) en cola para esta sesión; el bus los sigue intentando solo."
+                     "reintento: revisa la sesión.\n\n" + "\n".join(f"- «{flat(t, 200)}»" for _, t in maybe) + "\n")
+        stopped = backoff_stopped(c, sid) if left else 0  # the back-off may have stopped some: say the true state
+        text += (f"\n\nQuedan {left} mensaje(s) en cola para esta sesión. " +
+                 (stopped_text_es(stopped) if stopped else "El bus los sigue intentando solo.")
                  if left else "\n\nNo queda ningún otro mensaje en cola para esta sesión.")
         cid = polar_wake_card(f"Entrega interrumpida: {title}", f"«Entregar ahora» se cortó para {title}.",
                               "Una entrega que pediste se cortó.", text + "\n", options=RESULT_OPTIONS)
         if not cid:
+            if maybe:  # keep the rows, and keep normal tries off them until the card goes out
+                with c:
+                    c.executemany("UPDATE deliveries SET lease_at=? WHERE id=? AND done_at IS NULL",
+                                  [(now(), did) for did, _ in maybe])
             log_change(f"deliver-now-recover:{card}", f"delivery alarm {sid[:8]}: the cut-run card did not go out; next tick")
             continue
         with c:
+            closed = sum(c.execute("UPDATE deliveries SET done_at=?, lease_at=NULL, outcome=? WHERE id=? AND done_at IS NULL",
+                                   (now(), "not tried again: «Entregar ahora» stopped during its try; the text may be "
+                                           "there; the owner has a card", did)).rowcount for did, _ in maybe)
             event(c, sid, "delivery-alarm-result", {"card": card, "result": cid if isinstance(cid, str) else "",
-                                                    "interrupted": True, "closed": len(maybe), "left": left})
-        log_line(f"delivery alarm {sid[:8]}: deliver now was cut; {len(maybe)} row(s) closed with no new try, {left} left")
+                                                    "interrupted": True, "closed": closed, "left": left})
+        log_line(f"delivery alarm {sid[:8]}: deliver now was cut; {closed} row(s) closed with no new try, {left} left")
         out.append(f"{sid[:8]}: deliver now was cut; owner told")
     return out
+
+
+def backoff_stopped(c, sid):
+    """How many open rows of `sid` the back-off stopped (delivery_backoff_note): pull tries a stopped row again only
+    when the pane changes. Read from delivery-backoff.json, so a card says the true state."""
+    st = _backoff_load()
+    return sum(1 for r in c.execute("SELECT id FROM deliveries WHERE session_id=? AND done_at IS NULL", (sid,))
+               if ((st.get(str(r["id"])) or {}).get("n") or 0) > len(DELIVERY_BACKOFF))
+
+
+def stopped_text_es(n):
+    """The Spanish sentence for `n` rows the back-off stopped."""
+    return (f"El bus dejó de reintentar solo {n} de ellos después de muchos intentos fallidos; los vuelve a intentar "
+            "cuando cambie la pantalla de la sesión, o puedes pedir «Entregar ahora» otra vez.")
 
 
 def deliver_now_recover_locked(c):
@@ -8892,12 +8918,14 @@ def _alarm_deliver_now(c, sid, card):
         res_title, text = f"Entregado: {title}", f"Entregué {n} mensaje(s) a la sesión."
     elif cut:
         res_title = f"Entrega a medias: {title}"
-        text = (f"Entregué {n} y quedan {left}: se acabó el tiempo de este intento. Los que quedan siguen en cola y el "
-                "bus los intenta en el próximo ciclo.")
+        stopped = backoff_stopped(c, sid)
+        text = (f"Entregué {n} y quedan {left}: se acabó el tiempo de este intento. Los que quedan siguen en cola. " +
+                (stopped_text_es(stopped) if stopped else "El bus los intenta en el próximo ciclo."))
     else:
         res_title = f"No pude entregar: {title}"
-        text = (f"Entregué {n} y quedan {left} sin entregar. Motivo: {alarm_reason_es(line)}. "
-                "Sigo intentando solo.")
+        stopped = backoff_stopped(c, sid)  # the back-off may have stopped the row: say the true state
+        text = (f"Entregué {n} y quedan {left} sin entregar. Motivo: {alarm_reason_es(line)}. " +
+                (stopped_text_es(stopped) if stopped else "Sigo intentando solo."))
     log_line(f"delivery alarm {sid[:8]}: owner chose deliver now: {n} done, {left} left"
              f"{' (time budget)' if cut else ''} ({flat(line, 160)})")
     cid = polar_wake_card(res_title, text, text, text + "\n", options=RESULT_OPTIONS)
