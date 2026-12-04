@@ -4043,6 +4043,35 @@ class TranscriptScanTest(unittest.TestCase):
         with open(self.f, 'a') as fh:
             fh.write(json.dumps({'type': 'tool_use', 'input': text}) + '\n')
 
+    def test_finds_repos_and_worktrees_below_the_first_level(self):
+        # The first real move-all (2026-12-04) left a worktree behind: only ~/<repo> and ~/<repo>/.worktrees/<wt>
+        # were found, so ~/<repo>-wt/<wt> and ~/work/<repo> were not.
+        home = self.home
+        for d in ('work/shop/.git', 'work/shop/.worktrees/feat', 'demo-wt/fix', '.claude/plugins/x/.git', 'notes/a'):
+            os.makedirs(os.path.join(home, d))
+        for d in ('work/shop/.worktrees/feat', 'demo-wt/fix'):
+            Path(home, d, '.git').write_text('gitdir: x\n')  # a worktree has a .git file
+        self.line(f'git -C {home}/demo-wt/fix status; cat {home}/work/shop/.worktrees/feat/src/app/deep/a.ts')
+        self.line(f'cat {home}/.claude/plugins/x/README.md {home}/notes/a/b.txt')
+        self.assertEqual(bus.used_repo_dirs(A), [f'{home}/demo-wt/fix', f'{home}/work/shop/.worktrees/feat'])
+        self.line(f'ls {home}/work/shop/src')  # the main clone counts only when the session used it
+        self.assertEqual(bus.used_repo_dirs(A), [f'{home}/demo-wt/fix', f'{home}/work/shop',
+                                                 f'{home}/work/shop/.worktrees/feat'])
+        # A worktree that the session made after the scan read its line is found when it exists.
+        self.line(f'git worktree add {home}/demo-wt/later')
+        self.assertNotIn(f'{home}/demo-wt/later', bus.used_repo_dirs(A))
+        os.makedirs(os.path.join(home, 'demo-wt', 'later', '.git'))
+        self.assertIn(f'{home}/demo-wt/later', bus.used_repo_dirs(A))
+
+    def test_an_old_cache_is_scanned_again(self):
+        os.makedirs(os.path.join(self.home, 'demo-wt', 'fix', '.git'))
+        self.line(f'ls {self.home}/demo-wt/fix')
+        cache = os.path.join(self.home, 'client', 'scan-cache', A + '.json')
+        os.makedirs(os.path.dirname(cache))
+        Path(cache).write_text(json.dumps({'path': self.f, 'offset': os.path.getsize(self.f), 'tied': '',
+                                           'dirs': [f'{self.home}/demo-wt']}))  # written by the old scan
+        self.assertEqual(bus.used_repo_dirs(A), [f'{self.home}/demo-wt/fix'])
+
     def test_scans_only_the_new_tail(self):
         self.line(f'ls {self.home}/demo/src')
         self.assertEqual((bus.laptop_only_use(A), bus.used_repo_dirs(A)), ('', [f'{self.home}/demo']))

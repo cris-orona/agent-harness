@@ -4506,6 +4506,10 @@ git -C "$top" merge-base --is-ancestor "$sha" HEAD && echo READY
 LAPTOP_ONLY_DIRS = ("Downloads", "Desktop", "Documents", "Pictures", "Movies", "Library", "Docs")
 
 
+SCAN_V = 2      # the scan-cache format: a new number makes each cache scan its transcript again
+SCAN_DEPTH = 4  # folder levels under ~ where a repo is found: ~/work/<repo>/.worktrees/<wt>, ~/<repo>-wt/<wt>
+
+
 def transcript_scan(sid):
     """What the session's tool calls used: {"tied": why it is tied to the laptop or "", "dirs": [repo-looking folders
     under ~]}. The transcript only grows, so a cache (client_dir()/scan-cache) keeps the result and the offset read;
@@ -4518,15 +4522,26 @@ def transcript_scan(sid):
     cache = os.path.join(client_dir(), "scan-cache", f"{sid}.json")
     try:
         res = json.load(open(cache))
-        if res.get("path") != path or os.path.getsize(path) < res.get("offset", 0):
+        if res.get("v") != SCAN_V or res.get("path") != path or os.path.getsize(path) < res.get("offset", 0):
             res = None
     except (OSError, ValueError):
         res = None
-    res = res or {"path": path, "offset": 0, "tied": "", "dirs": []}
-    home = re.escape(os.path.expanduser("~"))
+    res = res or {"v": SCAN_V, "path": path, "offset": 0, "tied": "", "dirs": []}
+    home_dir = os.path.expanduser("~")
+    home = re.escape(home_dir)
     tie = re.compile(home + r"/(" + "|".join(LAPTOP_ONLY_DIRS) + r")/")
-    repo = re.compile(home + r"/([\w.-]+)(/\.worktrees/[\w.-]+)?")
-    dirs = set(res["dirs"])
+    repo = re.compile(home + r"/(?!\.)((?:[\w.-]+/){0,%d}[\w.-]+)" % (SCAN_DEPTH - 1))
+    dirs, memo = set(res["dirs"]), {}
+
+    def tops(rel):
+        """The folders to keep for one path under ~: the deepest git top on it (a clone or a worktree, at any of
+        the first SCAN_DEPTH levels); with none, the levels that do not exist yet (a worktree made later)."""
+        if rel not in memo:
+            parts = rel.split("/")
+            cand = [os.path.join(home_dir, *parts[:i]) for i in range(len(parts), 0, -1)]
+            top = next((d for d in cand if os.path.exists(os.path.join(d, ".git"))), None)
+            memo[rel] = [top] if top else [d for d in cand if not os.path.exists(d)]
+        return memo[rel]
     try:
         with open(path, "rb") as fh:
             fh.seek(res["offset"])
@@ -4545,7 +4560,7 @@ def transcript_scan(sid):
                         if m and ".claude/" not in line[max(0, m.start() - 10):m.end()]:
                             res["tied"] = f"it used files in ~/{m.group(1)}"
                 for m in repo.finditer(line):
-                    dirs.add(os.path.expanduser("~/" + m.group(1) + (m.group(2) or "")))
+                    dirs.update(tops(m.group(1)))
     except OSError:
         return {"tied": "", "dirs": []}
     res["dirs"] = sorted(dirs)
@@ -4566,7 +4581,8 @@ def laptop_only_use(sid):
 
 
 def used_repo_dirs(sid):
-    """Repo folders (main clones and worktrees under ~) that the session's tool calls used and that still exist."""
+    """Repo folders (main clones and worktrees, up to SCAN_DEPTH levels under ~, not under a dot folder) that the
+    session's tool calls used and that still exist."""
     return [d for d in transcript_scan(sid)["dirs"]
             if os.path.isdir(d) and os.path.exists(os.path.join(d, ".git"))]
 
