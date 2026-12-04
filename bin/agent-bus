@@ -4988,7 +4988,9 @@ def move_staged(c, sid, s):
         return False, why
     with c:
         # Not if the session was used on the laptop while the repos were prepared (minutes): stale transcript.
-        n = c.execute("UPDATE sessions SET host=?, cwd=? WHERE session_id=? AND COALESCE(host, 'local')='local' "
+        # taking (take_over_lost_one) guards only up to here; from now on host guards a late laptop stage.
+        n = c.execute("UPDATE sessions SET host=?, cwd=?, stage=CASE WHEN json_valid(stage) THEN "
+                      "json_remove(stage, '$.taking') ELSE stage END WHERE session_id=? AND COALESCE(host, 'local')='local' "
                       "AND COALESCE(last_seen, '')<=?", (SERVER_LABEL, st.get("cwd"), sid, st.get("seen") or "")).rowcount
         if n:
             event(c, sid, "moved", {"to": SERVER_LABEL, "cwd": st.get("cwd"), "staged": True})
@@ -8247,7 +8249,15 @@ def pull(c, max_n=5, budget=60.0):
     # Router inbox lines (session_id '') go to the machine where the router runs now, whatever their host.
     role = bus_role()
     if role == "client":  # the laptop (slice 5b): heartbeat, close copies the server took over, stage idle sessions
-        agents = herdr_json("agent", "list").get("agents", [])  # {} on a Herdr failure: no session is working
+        # herdr_json returns {} on any Herdr failure (missing binary, timeout, bad JSON); a result that is not an
+        # object, or agents that are not a list, count as no agents too. Chosen: an empty status (no session is
+        # working, so a lost laptop moves nothing), not agents=None (which would keep the last status).
+        try:
+            agents = herdr_json("agent", "list").get("agents") or []
+            agents = [a for a in agents if isinstance(a, dict)] if isinstance(agents, list) else []
+        except Exception as e:
+            agents = []
+            log_line(f"pull laptop steps: herdr agent list: {e}")
 
         def reap():
             clear_taken_over_markers(c)

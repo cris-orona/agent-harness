@@ -5249,6 +5249,21 @@ class LostTakeoverTest(DeliverBase):
         self.assertEqual((Path(top, 'a.txt').read_text(), Path(top, 'n.txt').read_text()), ('a2', 'new'))
         self.assertEqual(g('rev-parse', 'HEAD', cwd=top), r['sha'])
 
+    def test_a_moved_session_keeps_no_taking_and_can_stage_again_on_the_laptop(self):
+        bus.wake, bus._wake_one = self.saved['wake'], self.saved['_wake_one']
+        with mock.patch.object(bus, 'prepare_repos', lambda repos, before_each=None: (True, None)):
+            out = bus.take_over_lost(self.c)
+        self.assertTrue(out[0].startswith('moved: '), out)
+        self.assertEqual(self.s()['host'], bus.SERVER_LABEL)
+        self.assertNotIn('taking', json.loads(self.s()['stage']))
+        self.set_session(A, host='local', ended_at=None)  # a later resume on the laptop
+        os.environ['AGENT_BUS_ROLE'] = 'local'
+        with mock.patch.object(bus, 'move_checks', lambda cwd, sid, snap=False: ({'cwd': '/w/demo'}, [], None)), \
+                mock.patch.object(bus, 'transcript_file', lambda sid: self.tfile), \
+                mock.patch.object(bus, 'stage_transcript', lambda sid, f: os.path.getsize(f)):
+            self.assertEqual(bus._stage_session(self.c, A, 0, 0, live=True), (True, '/w/demo'))
+        self.assertTrue(json.loads(self.s()['stage'])['ok'])
+
     def test_pull_runs_it_on_the_server(self):
         out = bus.pull(self.c)
         self.assertTrue(any(x.startswith('moved: ') for x in out), out)
@@ -5549,6 +5564,13 @@ class PullClientRoleStepsTest(BusBase):
     def test_a_failing_step_does_not_stop_pull(self):
         with mock.patch.object(bus, 'stage_idle', side_effect=RuntimeError('x')):
             self.assertEqual(len(bus.pull(self.c)), 1)
+
+    def test_a_bad_herdr_answer_still_runs_the_steps(self):
+        for answer in ([], {'agents': 'x'}, {'agents': [1, None]}):
+            self.calls.clear()
+            with mock.patch.object(bus, 'herdr_json', lambda *a: answer):
+                bus.pull(self.c)
+            self.assertEqual(self.calls, ['heartbeat', 'reap', 'idle'], answer)
 
     def test_other_roles_skip_the_steps(self):
         for role in ('server', 'local'):
