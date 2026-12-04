@@ -2972,7 +2972,7 @@ def handoff_spawn_remote(c, old, new, s, text, ready_timeout=60, poll=2, model_t
     mflag = flag_of(model) if model is not None else model_flag(model_text or text)
     text = folder_note(s["cwd"], how) + text  # as in wake_remote: the new session must know what its folder is
     inner = ('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin" POLAR_SESSION_ID=%s '
-             '"$HOME/.local/bin/claude" --session-id %s %s%s') % (new, new, mflag, shlex.quote(text))
+             '"$HOME/.local/bin/claude" --no-chrome --session-id %s %s%s') % (new, new, mflag, shlex.quote(text))
     rc, _ = ssh(f"{SERVER_TMUX} new-session -d -s {name} -c {cdir} {shlex.quote(inner)}")
     if rc != 0:
         return False, f"ssh/tmux failed on {SERVER_LABEL}"
@@ -4220,7 +4220,7 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
     name = "task-w" + sid[:8]
     cwd = s["cwd"] if s["cwd"] and s["cwd"].startswith("/") else None
     inner = ('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin" POLAR_SESSION_ID=%s '
-             '"$HOME/.local/bin/claude" --resume %s%s') % (sid, sid, (" " + resume_flag(c, sid).strip()).rstrip())
+             '"$HOME/.local/bin/claude" --no-chrome --resume %s%s') % (sid, sid, (" " + resume_flag(c, sid).strip()).rstrip())
     rc, _ = ssh(f"{SERVER_TMUX} has-session -t '={name}' 2>/dev/null")
     existed = rc == 0
     if not existed:  # a folder that is not trusted would stop at the trust question: no text could be typed
@@ -6064,11 +6064,11 @@ RESUME_WINDOW = 600  # s
 
 def resume_budget():
     """Resumes (a new claude process) allowed in RESUME_WINDOW, on both machines together. Env
-    AGENT_BUS_RESUME_BUDGET (0 = no limit). Default 4: server runs about 4 sessions at once."""
+    AGENT_BUS_RESUME_BUDGET (0 = no limit). Default 8 (it was 4)."""
     try:
-        return int(os.environ.get("AGENT_BUS_RESUME_BUDGET") or 4)
+        return int(os.environ.get("AGENT_BUS_RESUME_BUDGET") or 8)
     except ValueError:
-        return 4
+        return 8
 
 
 def recent_resumes(c):
@@ -6121,6 +6121,9 @@ def wake(c, max_n=2, only=None, ignore_budget=False, **kw):
             laptop_waits.setdefault(w["session_id"], w)
             continue  # its transcript or repos are only on the laptop: the laptop wakes it
         by.setdefault(w["session_id"], []).append(w)
+    # A wake that carries an owner answer (a met Polar card wait) goes first when the budget is tight. The sort is
+    # stable: inside each group the oldest met wait stays first.
+    by = dict(sorted(by.items(), key=lambda kv: 0 if any(w["kind"] == "polar" for w in kv[1]) else 1))
     held = set()
     if not only and len(by) > 1:
         # A session that waits for the owner at a question fails each wake until he answers. With the oldest met

@@ -2002,6 +2002,15 @@ class WakeRemoteLimitTest(DeliverBase):
         self.assertEqual(len(sent), 1)
         self.assertTrue(sent[0].endswith(' Escape'))
 
+    def test_new_server_session_starts_with_chrome_off(self):
+        # 2026-12-03: «Claude in Chrome extension detected» stopped two wakes; --no-chrome is the native switch.
+        bus.place_screen = lambda host, place: LIMIT_MENU_GONE
+        bus.ssh = lambda cmd, timeout=40: self.ssh_calls.append(cmd) or (1 if 'has-session' in cmd else 0, '')
+        ok, line = bus.wake_remote(self.c, A, self.s, self.w, poll=0)
+        news = [c for c in self.ssh_calls if 'new-session' in c]
+        self.assertEqual(len(news), 1, self.ssh_calls)
+        self.assertIn('.local/bin/claude" --no-chrome --resume ' + A, news[0].replace("'\\''", "'"))
+
     def test_model_menu_on_wake_gets_enter_on_opus_then_text_goes(self):
         screens = [MODEL_LIMIT_MENU, LIMIT_MENU_GONE]
         bus.place_screen = lambda host, place: screens.pop(0) if len(screens) > 1 else screens[0]
@@ -3345,6 +3354,31 @@ class RouterHostTest(DeliverBase):
         self.assertTrue(res[0].startswith('later:'), res)
         self.assertIn('the resume budget is full (2 resumes for all sessions in 10 min)', res[0])
         self.assertIsNone(self.c.execute('SELECT woken_at FROM waits').fetchone()[0])
+
+    def test_default_budget_is_8(self):
+        os.environ.pop('AGENT_BUS_RESUME_BUDGET', None)
+        self.assertEqual(bus.resume_budget(), 8)
+        os.environ['AGENT_BUS_RESUME_BUDGET'] = 'x'
+        self.assertEqual(bus.resume_budget(), 8)
+
+    def test_eight_recent_resumes_fill_the_default_budget(self):
+        os.environ.pop('AGENT_BUS_RESUME_BUDGET', None)
+        self.parked_wait()
+        for i in range(7):
+            self.wake_event(minutes_ago(1))
+        res, calls = self.run_wake()
+        self.assertEqual(calls, [A])  # 7 of 8 used: one more wake fits
+        self.wake_event(minutes_ago(1))
+        res, calls = self.run_wake()
+        self.assertEqual(calls, [])
+        self.assertIn('the resume budget is full (8 resumes', res[0])
+
+    def test_polar_answer_wakes_before_older_task_wake(self):
+        self.parked_wait(A)  # older met wait, no owner answer
+        self.set_session(B, parked_at=minutes_ago(5), host='local')
+        self.add_wait(B, 'polar', 'card-b', met=True)
+        res, calls = self.run_wake()
+        self.assertEqual(calls, [B, A])
 
     def test_live_wake_events_do_not_count(self):
         os.environ['AGENT_BUS_RESUME_BUDGET'] = '2'
