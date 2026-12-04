@@ -9781,8 +9781,23 @@ class BackgroundExitMenuTest(DeliverBase):
 
     def test_sweep_moves_the_cursor_to_row_one_first(self):
         self.screen = [BG_EXIT_CURSOR_3]
+        moved = BG_EXIT_CURSOR_3.replace('❯ 3. Stay', '  3. Stay').replace('❯ 2.', '  2.')
+
+        def press(host, place, key):  # the fake screen follows the cursor: Up moves it one row
+            self.keys.append(key)
+            if key == 'Up':
+                n = 3 - self.keys.count('Up')
+                self.screen.append(moved.replace(f'    {n}. ', f'  ❯ {n}. ', 1))
+            return True
+        bus.press_key = press
         bus.refused_restart_sweep(self.c)
         self.assertEqual(self.keys, ['Up', 'Up', 'Enter'])
+
+    def test_sweep_gives_no_enter_when_the_cursor_did_not_reach_row_one(self):
+        self.screen = [BG_EXIT_CURSOR_3]  # the fake screen does not follow the Up keys
+        bus.refused_restart_sweep(self.c)
+        self.assertEqual(self.keys, ['Up', 'Up'])
+        self.assertEqual(self.events('refused-exit-menu'), [])
 
     def test_sweep_presses_nothing_when_no_cursor_is_visible(self):
         self.screen = [BG_EXIT_MENU.replace('❯ 1.', '  1.')]
@@ -9839,6 +9854,91 @@ class BackgroundExitMenuTest(DeliverBase):
         out = self.saved['deliver'](self.c, A, 'hello')
         self.assertEqual(self.keys, [])
         self.assertIn('the exit menu (background work) holds it', out)
+
+
+BG_PERMISSION = ("\n Bash command\n\n   rm -rf build\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n"
+                 " Esc to cancel\n")
+
+
+class ExitMenuStrictTest(BackgroundExitMenuTest):
+    """Escape (cancel_exit_menu) and Up/Enter (answer_exit_menu) only for the exit menu at the bottom of the screen,
+    with no permission words below its title, and only when a second capture gives the same menu (third review of
+    0102b66: a QUOTED exit menu above an open «Do you want to proceed? 1. Yes / 2. No» got Escape or Enter)."""
+
+    def setUp(self):
+        super().setUp()
+        self.reads = []  # the captures in order; then self.screen[-1]
+        bus.place_screen = lambda host, place: self.reads.pop(0) if self.reads else self.screen[-1]
+
+    HOSTILE = (
+        BG_EXIT_MENU + BG_PERMISSION,  # a quoted menu above a live permission prompt
+        ''.join('  ⎿ ' + l + '\n' for l in BG_EXIT_MENU.splitlines()) + BG_PERMISSION,  # quoted in tool output
+        BG_EXIT_MENU + BG_PERMISSION.replace(' Esc to cancel', ' Enter to confirm · Esc to cancel'),
+        BG_EXIT_MENU + '  something else\n',  # the menu is not at the bottom of the screen
+        BG_EXIT_MENU.replace('  shell · tail -f build.log', '  Do you want to proceed?'),  # permission words
+        BG_EXIT_MENU.replace('    3. Stay', '    3. Yes, allow all edits'),
+        BG_EXIT_MENU.replace('    2. Move', '  ❯ 2. Move'),  # two cursors
+        BG_EXIT_MENU.replace('    3. Stay\n', '    3. Stay\n    4. Other\n    5. More\n'),  # rows not known
+        BG_EXIT_MENU.replace('  ❯ 1. Exit and stop tasks\n    2.', '  ❯ 1. Stay\n    2.'),  # row 1 is not exit
+    )
+
+    def cancel(self):
+        with mock.patch.object(bus, 'exit_planned', lambda c, sid: False):
+            return bus.cancel_exit_menu(self.c, A, bus.SERVER_LABEL, 'task-wa', 1)
+
+    def test_true_menu_still_gets_its_one_key(self):
+        self.assertTrue(self.cancel())
+        self.assertEqual(self.keys, ['Escape'])
+        self.keys.clear()
+        bus.refused_restart_sweep(self.c)
+        self.assertEqual(self.keys, ['Enter'])
+
+    def test_hostile_screens_are_not_the_menu(self):
+        for out in self.HOSTILE:
+            self.assertFalse(bus.background_exit_menu(out), out)
+            self.assertIsNone(bus.background_exit_view(out), out)
+
+    def test_cancel_presses_nothing_on_a_hostile_screen(self):
+        for out in self.HOSTILE:
+            self.screen = [out]
+            self.assertFalse(self.cancel(), out)
+            self.assertEqual(self.keys, [], out)
+        self.assertEqual(self.events('exit-menu-cancelled'), [])
+
+    def test_sweep_presses_nothing_on_a_hostile_screen(self):
+        for out in self.HOSTILE:
+            self.screen = [out]
+            bus.refused_restart_sweep(self.c)
+            self.assertEqual(self.keys, [], out)
+        self.assertEqual(self.events('refused-exit-menu'), [])
+
+    def test_delivery_presses_nothing_on_a_quoted_menu_above_a_permission_prompt(self):
+        self.c.execute('DELETE FROM events')
+        self.c.commit()
+        self.rc_tmux = 5
+        self.screen = [BG_EXIT_MENU + BG_PERMISSION]
+        out = self.saved['deliver'](self.c, A, 'hello')
+        self.assertEqual(self.keys, [])
+        self.assertTrue(out.startswith('queued'), out)
+
+    def test_screen_that_changes_between_the_two_captures(self):
+        later = (BG_PERMISSION, BG_EXIT_MENU + BG_PERMISSION, BG_EXIT_CURSOR_3, '',
+                 BG_EXIT_MENU.replace('shell · tail -f build.log', 'shell · npm test'))
+        for second in later:
+            self.reads = [BG_EXIT_MENU, second]
+            self.assertFalse(self.cancel(), second)
+            self.assertEqual(self.keys, [], second)
+            self.reads = [BG_EXIT_MENU, second]
+            bus.refused_restart_sweep(self.c)
+            self.assertEqual(self.keys, [], second)
+        self.assertEqual(self.events('exit-menu-cancelled') + self.events('refused-exit-menu'), [])
+
+    def test_screen_that_changes_after_the_up_keys_gets_no_enter(self):
+        self.screen = [BG_EXIT_CURSOR_3]
+        self.reads = [BG_EXIT_CURSOR_3, BG_EXIT_CURSOR_3, BG_PERMISSION]  # look, second look, after the Up keys
+        bus.refused_restart_sweep(self.c)
+        self.assertEqual(self.keys, ['Up', 'Up'])
+        self.assertEqual(self.events('refused-exit-menu'), [])
 
 
 class WakeNoBoxScreenTest(DeliverBase):

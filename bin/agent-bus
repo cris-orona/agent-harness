@@ -5353,29 +5353,58 @@ BG_EXIT_STOP = "Exit and stop tasks"
 BG_EXIT_LIST = "The following will stop when you exit:"
 
 
+BG_EXIT_ROWS_MAX = 4  # option rows of the menu (3 on Claude Code 2.1: exit and stop, move to background, stay)
+
+
 def _bg_exit_lines(out):
-    """(lines, at, options): the non-empty rows, the index of the last title row, the QUESTION_OPTION matches of the
-    rows after the list. (None, None, None) when the menu is not on this screen."""
-    out = out or ""
-    if BG_EXIT_TITLE not in out or BG_EXIT_STOP not in out or has_input_box(out):
-        return None, None, None
-    lines = [l for l in out.splitlines() if l.strip()]
-    at = [i for i, l in enumerate(lines) if " ".join(l.strip(" │|").split()) == BG_EXIT_TITLE]
+    """(lines, at, body): the non-blank lines of the screen, the index of the title line, and the lines between the
+    title and the hint (the list title, the task lines, the option rows). (None, None, None) when the menu is not the
+    open menu at the bottom of this screen. Strict, like limit_menu_rows, because the callers press Escape, Up or
+    Enter (third review 2026-12-03: a QUOTED exit menu above an open «Do you want to proceed? 1. Yes / 2. No / Esc to
+    cancel» passed the old check, and the key went into the permission prompt). All of these must hold:
+    - no input box; the last non-blank line is the hint «Enter to confirm · Esc to cancel» (_menu_tail);
+    - the title is the last line whose text IS «Background work is running»;
+    - the lines between the title and the hint end with 2 to BG_EXIT_ROWS_MAX option rows numbered 1, 2, … and row 1
+      is «Exit and stop tasks»; the lines above the rows (the list title and the tasks) have no cursor «❯»;
+    - no permission words (PERMISSION_MARKS) from the title to the end;
+    - at most one row has the cursor «❯» (none is allowed: Escape chooses no row)."""
+    none = None, None, None
+    lines = _menu_tail(out)
+    if lines is None:
+        return none
+    at = [i for i, l in enumerate(lines) if " ".join(l.strip(MENU_GLYPHS).split()) == BG_EXIT_TITLE]
     if not at:
-        return None, None, None
-    rest = lines[at[-1] + 1:at[-1] + 16]
-    hint = next((i for i, l in enumerate(rest) if "esc to cancel" in l.lower()), None)
-    if hint is None:
-        return None, None, None
-    rows = [QUESTION_OPTION.match(l) for l in rest[:hint]]
-    if not any(re.match(r"^\d+\.\s+Exit and stop tasks\b", (m.group(0).strip(" │|❯").strip())) for m in rows if m):
-        return None, None, None
-    return lines, at[-1], rest[:hint]
+        return none
+    if any(PERMISSION_MARKS.search(l) for l in lines[at[-1]:]):
+        return none
+    body = lines[at[-1] + 1:-1]
+    k = len(body)
+    while k > 0 and MENU_ROW.match(body[k - 1]):
+        k -= 1
+    rows = [MENU_ROW.match(l) for l in body[k:]]
+    if not 2 <= len(rows) <= BG_EXIT_ROWS_MAX or [m.group(2) for m in rows] != [str(i + 1) for i in range(len(rows))]:
+        return none
+    if " ".join(rows[0].group(3).split()) != BG_EXIT_STOP or any("❯" in l for l in body[:k]):
+        return none
+    if sum(1 for m in rows if m.group(1)) > 1:
+        return none
+    return lines, at[-1], body
+
+
+def background_exit_view(out):
+    """(lines, cursor row) of the open «Background work is running» menu: its lines between the title and the hint,
+    with the cursor «❯» and runs of spaces taken out, and the number of the row with the cursor (None when no cursor
+    shows). None when the menu is not the open menu at the bottom of the screen (_bg_exit_lines). The reader that
+    same_screen_menu compares on a second capture, just before a key."""
+    _, _, body = _bg_exit_lines(out)
+    if body is None:
+        return None
+    return tuple(" ".join(l.replace("❯", " ").split()) for l in body), background_exit_cursor(out)
 
 
 def background_exit_menu(out):
-    """Claude Code's «Background work is running» menu (after /exit) is open on this screen: no input box, the title
-    row, an «Exit and stop tasks» option row and the «Esc to cancel» hint. The cursor «❯» may be on any row."""
+    """Claude Code's «Background work is running» menu (after /exit) is the open menu at the bottom of this screen
+    (_bg_exit_lines: strict). The cursor «❯» may be on any row, or not show."""
     return _bg_exit_lines(out)[0] is not None
 
 
@@ -5696,14 +5725,22 @@ def restart_desk(c, sid, s, t_r, mark):
 def answer_exit_menu(c, sid, place, t_r):
     """The planned /exit of a refused session met «Background work is running»: choose «1. Exit and stop tasks» (the
     session restarts at once, and a background shell cannot follow it; option 2 would leave a second copy alive).
-    The cursor is moved to row 1 with Up, then Enter. No key when the menu is not on the screen or shows no cursor.
-    Records refused-exit-menu with the task lines. True when the key went out."""
+    The cursor is moved to row 1 with Up, then Enter. No key when the menu is not the open menu at the bottom of the
+    screen (background_exit_view: strict) or shows no cursor, or when a second capture just before the first key
+    does not show the same menu (same_screen_menu). After Up, Enter goes only when a new capture shows the same menu
+    with the cursor on row 1. Records refused-exit-menu with the task lines. True when Enter went out."""
     out = place_screen(SERVER_LABEL, place)
-    row = background_exit_cursor(out)
-    if row is None:
+    view = background_exit_view(out)  # strict: the menu at the bottom of the screen, no permission words
+    if view is None or view[1] is None:
         return False
-    keys = ["Up"] * (row - 1) + ["Enter"]
-    if not all(press_key(SERVER_LABEL, place, k) for k in keys):
+    if not same_screen_menu(SERVER_LABEL, place, background_exit_view, view):
+        return False  # a second capture, just before the first key, must show the same menu and cursor
+    if view[1] > 1:
+        if not all(press_key(SERVER_LABEL, place, "Up") for _ in range(view[1] - 1)):
+            return False
+        if not same_screen_menu(SERVER_LABEL, place, background_exit_view, (view[0], 1)):
+            return False  # Enter only on the same menu with the cursor on row 1; the next pull looks again
+    if not press_key(SERVER_LABEL, place, "Enter"):
         return False
     tasks = background_exit_tasks(out)
     with c:
@@ -6137,14 +6174,17 @@ def exit_planned(c, sid):
 def cancel_exit_menu(c, sid, host, place, did):
     """«Background work is running» holds a place and no /exit of ours is pending: press Escape once («Stay»: nothing
     stops) and record exit-menu-cancelled. False when no such menu is on the screen, the sweep owns it, Escape was
-    pressed for it in the last EXIT_MENU_RETRY_S (the stuck card follows), or the key failed."""
-    if not background_exit_menu(place_screen(host, place)) or exit_planned(c, sid):
+    pressed for it in the last EXIT_MENU_RETRY_S (the stuck card follows), a second capture just before the key does
+    not show the same menu (same_screen_menu), or the key failed. The menu check is strict (background_exit_view):
+    a quoted menu above an open permission prompt gets no Escape."""
+    view = background_exit_view(place_screen(host, place))
+    if view is None or exit_planned(c, sid):
         return False
     last = c.execute("SELECT at FROM events WHERE session_id=? AND type='exit-menu-cancelled' ORDER BY at DESC LIMIT 1",
                      (sid,)).fetchone()
     if last and not older_than(last["at"], EXIT_MENU_RETRY_S):
         return False
-    if not press_key(host, place, "Escape"):
+    if not same_screen_menu(host, place, background_exit_view, view) or not press_key(host, place, "Escape"):
         return False
     with c:
         event(c, sid, "exit-menu-cancelled", {"delivery": did, "place": place})
