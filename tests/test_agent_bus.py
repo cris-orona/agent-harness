@@ -2087,12 +2087,12 @@ class GoneSessionTest(DeliverBase):
 
 class DeliveryAlarmTest(DeliverBase):
     """A message not typed after 30 min: one Polar card per session and oldest message, whatever the reason."""
-    PATCHED = DeliverBase.PATCHED + ('place_screen', 'polar_wake_card')
+    PATCHED = DeliverBase.PATCHED + ('place_screen', 'polar_wake_card', 'delivery_try', 'polar_card_row')
 
     def setUp(self):
         super().setUp()
         self.cards = []
-        bus.polar_wake_card = lambda title, ctx, plain, body=None: self.cards.append((title, ctx, body)) or True
+        bus.polar_wake_card = lambda title, ctx, plain, body=None, **k: self.cards.append((title, ctx, body)) or 'card1'
         bus.place_screen = lambda host, place: MODEL_LIMIT_MENU
 
     def add(self, sid, text, mins):
@@ -2129,6 +2129,98 @@ class DeliveryAlarmTest(DeliverBase):
         self.add(A, 'ok', 45)
         bus.pull(self.c)  # role local in tests
         self.assertEqual(self.cards, [])
+
+    # ---- the owner's answer on the card: «Entregar ahora» ----
+    def answer_setup(self, row):
+        """One alarm card for A (and B), Polar answers `row`; delivery_try is a fake that records the rows tried."""
+        self.opts, self.tried, self.row = [], [], row
+        self.cards.clear()
+        bus.polar_wake_card = lambda title, ctx, plain, body=None, options=None: (
+            self.cards.append((title, ctx, body)) or self.opts.append(options) or 'card%d' % len(self.cards))
+        self.add(A, 'uno', 45)
+        self.add(A, 'dos', 44)
+        self.add(B, 'otro', 50)
+        self.set_session(title='Caso Angélica')
+        bus.delivery_alarm(self.c)
+        self.cards.clear()
+        bus.polar_card_row = lambda card: dict(self.row) if card == 'card1' else {'status': 'shown'}  # card1 is A's
+
+        def fake_try(c, d):
+            self.tried.append(d['text'])
+            with c:
+                c.execute('UPDATE deliveries SET done_at=? WHERE id=?', (bus.now(), d['id']))
+            return True, 'delivered'
+        bus.delivery_try = fake_try
+
+    def test_card_has_deliver_first_and_later_and_no_ok(self):
+        self.answer_setup({'status': 'shown'})
+        self.assertEqual(self.opts[0], (('deliver', 'Entregar ahora'), ('later', 'Lo veo después')))
+        card = self.c.execute("SELECT data FROM events WHERE type='delivery-alarm' AND session_id=?", (A,)).fetchone()[0]
+        self.assertIn('"card": "card1"', card)
+
+    def test_deliver_tries_only_the_open_rows_of_that_session_then_one_result_card(self):
+        self.answer_setup({'status': 'shown'})
+        self.assertEqual(bus.delivery_alarm_answers(self.c), [])  # still open: nothing
+        self.row = {'status': 'chosen', 'chosen_option': 'deliver'}
+        out = bus.delivery_alarm_answers(self.c)
+        self.assertEqual(self.tried, ['uno', 'dos'])  # B's row (its card is still open) is not touched
+        self.assertEqual(len(out), 1)
+        self.assertEqual(len(self.cards), 1)
+        self.assertIn('Entregué 2', self.cards[0][2])
+
+    def test_answer_runs_once(self):
+        self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
+        bus.delivery_alarm_answers(self.c)
+        n = len(self.tried)
+        self.assertEqual(bus.delivery_alarm_answers(self.c), [])
+        self.assertEqual(len(self.tried), n)
+
+    def test_result_card_is_plain_spanish_with_no_ids(self):
+        self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
+        bus.delivery_alarm_answers(self.c)
+        titles = [t for t, _, _ in self.cards]
+        self.assertTrue(all(t.startswith('Entregado: ') for t in titles), titles)
+        for _, ctx, body in self.cards:
+            self.assertNotIn(A, body)
+            self.assertNotIn('_', body)
+
+    def test_failure_names_the_reason_in_one_plain_line(self):
+        self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
+        bus.delivery_try = lambda c, d: (False, 'queued 7: no free input box in task-wx for 10 min; the router knows')
+        bus.delivery_alarm_answers(self.c)
+        title, ctx, body = self.cards[0]
+        self.assertTrue(title.startswith('No pude entregar'))
+        self.assertIn('caja de entrada', body)
+        self.assertNotIn('task-wx', body)
+
+    def test_session_with_nothing_open_gives_a_clean_result(self):
+        self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
+        with self.c:
+            self.c.execute('UPDATE deliveries SET done_at=?', (bus.now(),))
+        bus.delivery_alarm_answers(self.c)
+        self.assertEqual(self.tried, [])
+        self.assertTrue(all(t.startswith('Nada que entregar') for t, _, _ in self.cards), self.cards)
+
+    def test_free_text_go_word_counts_as_deliver_but_stop_words_and_later_do_not(self):
+        yes = bus.alarm_wants_delivery
+        self.assertTrue(yes({'status': 'chosen', 'chosen_option': 'deliver'}))
+        self.assertTrue(yes({'status': 'revise', 'instructions': 'corre'}))
+        self.assertTrue(yes({'status': 'answered', 'respond_note': 'Entrégalo ya'}))
+        self.assertFalse(yes({'status': 'revise', 'instructions': 'no, espera'}))
+        self.assertFalse(yes({'status': 'chosen', 'chosen_option': 'later', 'respond_note': 'corre'}))
+        self.assertFalse(yes({'status': 'chosen', 'chosen_option': 'ok'}))  # an old card
+        self.assertFalse(yes({'status': 'discarded'}))
+
+    def test_old_ok_later_discarded_and_expired_do_nothing(self):
+        for row in ({'status': 'chosen', 'chosen_option': 'ok'}, {'status': 'chosen', 'chosen_option': 'later'},
+                    {'status': 'discarded'}, {'status': 'expired'}):
+            self.answer_setup(row)
+            self.assertEqual(bus.delivery_alarm_answers(self.c), [], row)
+            self.assertEqual(self.tried, [], row)
+            self.assertEqual(self.cards, [], row)
+            with self.c:
+                self.c.execute('DELETE FROM events')
+                self.c.execute('DELETE FROM deliveries')
 
 
 
@@ -6715,6 +6807,12 @@ class StartQuestionDeliverTest(DeliverBase, QuestionHelpers):
             self.c.execute('UPDATE deliveries SET outcome=?', (f'left in the input box of {A[:8]} in w4:p1 (Enter did not submit it)',))
         self.assertTrue(bus.passed_since(self.c, A, minutes_ago(10)))
 
+    def forget_backoff(self):
+        try:
+            os.remove(bus._backoff_path())
+        except OSError:
+            pass
+
     def test_a_card_that_polar_refuses_is_said_in_the_outcome_and_the_router_knows_once(self):
         polar = []
         with polar_rec(polar, [2, 2]):  # the first card (two tries, the second in plain words) is refused
@@ -6731,6 +6829,7 @@ class StartQuestionDeliverTest(DeliverBase, QuestionHelpers):
             self.assertEqual(len(self.events('delivery-no-box')), 1)
             self.assertIsNone(self.rows()[0]['done_at'])
             self.age('start-question-card', 11)  # CARD_RETRY_S has passed
+            self.forget_backoff()  # the row waited out its back-off step
             bus.pull(self.c, 5, 60)
         self.assertEqual(len(polar), 3)  # tried again, and Polar took it
         self.assertEqual(len(self.inbox), 1)
@@ -6782,6 +6881,7 @@ class StartQuestionDeliverTest(DeliverBase, QuestionHelpers):
         self.assertIn('the text', self.inbox[0])
         self.assertIsNone(self.row(did)['done_at'])
         self.rc = 0  # the menu went away
+        self.forget_backoff()  # the row waited out its back-off step
         bus.pull(self.c, 5, 60)
         self.assertIsNotNone(self.row(did)['done_at'])
         self.assertEqual(self.pane_calls[-1], ('w4:p1', 'the text'))

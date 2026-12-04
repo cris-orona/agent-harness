@@ -2279,16 +2279,20 @@ def tab_position(tab_id):
         return None
 
 
-def polar_wake_card(title, context, plain, body=None):
+WAKE_OPTIONS = (("ok", "Listo"), ("later", "Lo veo después"))
+
+
+def polar_wake_card(title, context, plain, body=None, options=None):
     """One Polar decision card of the wake for the owner. `context` names the session; Polar refuses a context with
     a code in it (a session title can have one), so `plain`, a context with no session text, is the second try.
-    `body` is the card's Markdown text. Returns True when Polar took the card. Never raises.
+    `body` is the card's Markdown text. `options`: (key, label) pairs, WAKE_OPTIONS when None. Returns the card id
+    (True when Polar gave none) when Polar took the card, else False. Never raises.
     Polar refuses a decision with fewer than 2 options (found 2026-11-24: every wake card had one, and none went out).
     """
+    opts = [x for k, label in (options or WAKE_OPTIONS) for x in ("--option", f"{k}:{label}")]
     for ctx in (context, plain):
         try:
-            p = subprocess.run([polar_bin(), "ask", "decision", "--title", title, "--context", ctx, "--option", "ok:Listo",
-                                "--option", "later:Lo veo después",
+            p = subprocess.run([polar_bin(), "ask", "decision", "--title", title, "--context", ctx, *opts,
                                 "--requester", "agent-bus-wake", *(["--text-file", "-"] if body else [])],
                                input=body, capture_output=True, text=True, timeout=30)
         except Exception as e:
@@ -2297,7 +2301,10 @@ def polar_wake_card(title, context, plain, body=None):
             return False
         if p.returncode == 0:
             fail_streak("polar-wake-card", True, 2)
-            return True
+            try:
+                return str(json.loads((p.stdout or "").strip().splitlines()[-1]).get("id") or "") or True
+            except Exception:
+                return True
         log_line(f"polar card «{title}» refused ({p.returncode}): {((p.stderr or '') + ' ' + (p.stdout or '')).strip()[:300]}")
     fail_streak("polar-wake-card", False, 2, "Polar does not take the bus cards", f"Last card: «{title}»")
     return False
@@ -2889,6 +2896,9 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
         card_sent(c, new, "trust-question-card", polar_trust_card(tab_position(tab) or "0", s["title"] or old[:8]))
     elif got == "question":
         tell_start_question(c, new, f"la pestaña {tab_position(tab) or '0'}", s["title"] or old[:8])
+    elif got == "settings":
+        tell_settings_error(c, new, f"la pestaña {tab_position(tab) or '0'}", s["title"] or old[:8],
+                            screen=herdr("pane", "read", pane) or "")
     elif got == "none":
         runs = session_runs(new, pause=poll)
         if runs is False:
@@ -4285,6 +4295,8 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
                 about = (wait_rows[0]["about"] if wait_rows else "") or s["title"] or sid[:8]
                 if kind == "trust":
                     card = tell_trust_question(c, sid, about, trust_folder_on_screen(out) or (cwd or ""), name)
+                elif kind == "settings":
+                    card = tell_settings_error(c, sid, f"una sesión de {SERVER_LABEL}", about, name, out)
                 else:
                     card = tell_start_question(c, sid, f"una sesión de {SERVER_LABEL}", about, name)
                 show_server_place(c, sid, name, poll)  # the owner answers it there
@@ -4899,12 +4911,25 @@ START_QUESTION_CARD_S = 6 * 3600  # s: at most one Polar card per session and qu
 CARD_RETRY_S = 600                # s before a card that Polar did not take is tried again
 QUESTION_OPTION = re.compile(r"^[\s│|]*(❯)?\s*(?:\d+\.\s+)?(.*?)[\s│|]*$")
 QUESTION_WORDS = {"trust": "the folder trust question", "question": "a start question",
-                  "exit-menu": "the exit menu (background work)"}
+                  "exit-menu": "the exit menu (background work)",
+                  "settings": "the «Settings Error» menu (a settings file is broken)"}
+
+
+def settings_error_menu(out):
+    """Claude Code's «Settings Error» menu is open on this screen (2026-12-03: a malformed ~/.claude/settings.json held
+    two parked server sessions for hours: «Invalid or malformed JSON … ❯ 1. Fix with Claude / 2. Exit and fix
+    manually / 3. Continue without these settings»). No input box, the title, the «Files with errors are skipped»
+    line and the «Exit and fix manually» row are all there. The bus never answers it: a person or a session repairs
+    the file, and «Continue without these settings» would start the session without its hooks and permissions."""
+    out = out or ""
+    return (not has_input_box(out) and "Settings Error" in out and "Exit and fix manually" in out
+            and ("Files with errors are skipped" in out or "Invalid or malformed JSON" in out))
 
 
 def question_kind(out):
-    """"trust" or "question" when Claude Code waits at that question on this screen, else None."""
-    return "trust" if trust_question(out) else "question" if start_question(out) else None
+    """"trust", "question" or "settings" when Claude Code waits at that question or menu on this screen, else None."""
+    return ("trust" if trust_question(out) else "question" if start_question(out)
+            else "settings" if settings_error_menu(out) else None)
 
 
 def has_input_box(out):
@@ -5051,11 +5076,41 @@ def model_limit_cursor(out):
 SWITCH_TO_OPUS = re.compile(r"^(?:\d+\.\s*)?Switch to Opus\b.*\bcontinue\b", re.I)
 
 
+CHROME_MENU_TITLE = "Claude in Chrome extension detected"
+CHROME_KEEP_OFF = "No, keep browser tools off"
+CHROME_USE_BROWSER = "Yes, use my browser"
+
+
+def chrome_menu_cursor(out):
+    """The text of the cursor row of an open «Claude in Chrome extension detected» menu, or None when no such menu is
+    open (the title is the last one on screen, no input box, both rows are there, one row has the cursor «❯», and
+    the «Enter to confirm» hint follows). Screen of Claude Code 2026-12-03 on the server."""
+    out = out or ""
+    if CHROME_MENU_TITLE not in out or has_input_box(out):
+        return None
+    lines = [l for l in out.splitlines() if l.strip()]
+    at = [i for i, l in enumerate(lines) if CHROME_MENU_TITLE in l]
+    rest = lines[at[-1] + 1:at[-1] + 10]
+    rows = [m for m in (QUESTION_OPTION.match(l) for l in rest) if m and m.group(2).lstrip("0123456789. ") in
+            (CHROME_KEEP_OFF, CHROME_USE_BROWSER)]
+    if len(rows) != 2 or not any("enter to confirm" in l.lower() for l in rest):
+        return None
+    cursor = [m.group(2).lstrip("0123456789. ") for m in rows if m.group(1)]
+    return cursor[0] if len(cursor) == 1 else None
+
+
 def answer_limit_screen(host, place, out=None):
     """«What do you want to do? ❯ 1. Stop and wait…» holds this place: press Escape (no option is chosen). The
     «You've reached your … limit» menu with the cursor on «Switch to Opus … and continue»: press Enter. Returns
-    "escape", "opus", "model" (another model limit menu, or Enter failed: no key, the owner chooses) or ""."""
+    "escape", "opus", "model" (another model limit menu, or Enter failed: no key, the owner chooses), "chrome" (the
+    «Claude in Chrome extension detected» menu, Enter on «No, keep browser tools off») or ""."""
     out = place_screen(host, place) if out is None else out
+    chrome = chrome_menu_cursor(out)
+    if chrome is not None:  # Enter only on «No, keep browser tools off»; never on «Yes, use my browser»
+        if chrome == CHROME_KEEP_OFF and press_key(host, place, "Enter"):
+            log_line(f"{place}: Claude in Chrome menu; Enter on «{chrome}»")
+            return "chrome"
+        return ""
     if limit_menu(out):
         return "escape" if press_key(host, place, "Escape") else ""
     row = model_limit_cursor(out)
@@ -5518,6 +5573,22 @@ def tell_start_question(c, sid, where, about, place=None):
     return card_once(c, sid, "start-question-card", lambda: polar_question_card(where, about, body))
 
 
+def tell_settings_error(c, sid, where, about, place=None, screen=""):
+    """One Polar card for a session that waits at the «Settings Error» menu (card_once gives the result). The bus
+    presses no key. `screen`: the last lines of the pane, secrets hidden."""
+    shown = "\n".join([l.rstrip() for l in strip_secrets(screen).splitlines() if l.strip()][-15:])
+    body = ("Claude Code no arrancó bien: un archivo de configuración está roto («Settings Error»). El bus no contesta "
+            "ese menú. Mientras siga abierto, los mensajes de esta sesión no entran, y el bus dejó de reintentar.\n\n"
+            + (attach_line(place) + "\n" if place else "") +
+            (f"\n**Lo que muestra la pantalla:**\n```\n{shown}\n```\n" if shown else "") +
+            "\n- Qué hacer: arregla el archivo que nombra el menú (o pide a una sesión que lo arregle) y elige "
+            "«Continue without these settings» o reinicia la sesión. Los mensajes en espera entran solos después.\n")
+    return card_once(c, sid, "settings-error-card",
+                     lambda: polar_wake_card(f"Archivo de configuración roto: {clip_text(about, 60)}",
+                                             f"{clip_text(where, 100)}: Claude muestra «Settings Error» y no recibe mensajes.",
+                                             "Una sesión está parada en un menú de error de configuración.", body))
+
+
 def tell_trust_question(c, sid, about, folder, place=None, label=None):
     """One Polar card for a session that waits at the folder trust question (card_once gives the result). The bus
     presses no key. `place`: the tmux of a server session. `label`: the laptop tab or session words for the
@@ -5634,6 +5705,19 @@ def cancel_exit_menu(c, sid, host, place, did):
         event(c, sid, "exit-menu-cancelled", {"delivery": did, "place": place})
     log_line(f"{sid[:8]}: exit menu (background work) in {place}; Escape (Stay)")
     return True
+
+
+def question_here(c, sid, host, place, about):
+    """question_on_place, plus the «Settings Error» menu (2026-12-03). That menu has its own card and is never
+    answered by the bus. Same return: (kind, card)."""
+    out = place_screen(host, place)
+    server = (host or "local") == SERVER_LABEL
+    if settings_error_menu(out) and (server or pane_claude(place) is not False):
+        card = tell_settings_error(c, sid, f"la sesión «{clip_text(about, 60)}»", about, place if server else None, out)
+        if card == "new":
+            log_line(f"{QUESTION_WORDS['settings']} of {sid[:8]} in {place}: the owner has a card")
+        return "settings", card
+    return question_on_place(c, sid, host, place, about)
 
 
 def note_question_after_deliver(c, sid, host, place):
@@ -6144,7 +6228,7 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
         if rc in (3, 5, 6):
             holds = ""
             if rc == 5:  # no input box: when a question of Claude Code holds it, the owner gets its one card
-                kind, card = question_on_place(c, sid, "local", live, rows[0]["about"] or sid[:8])
+                kind, card = question_here(c, sid, "local", live, rows[0]["about"] or sid[:8])
                 if kind:
                     holds = f"; {QUESTION_WORDS[kind]} holds it, " + ("the owner has a card" if card else
                                                                          "no card went out")
@@ -6192,6 +6276,9 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
         told = ("trust-question-card", polar_trust_card(tab_position(tab) or label, w["about"]))
     elif got == "question":  # the session runs and keeps the wake text; it starts when the owner answers
         told = ("start-question-card", polar_question_card(f"la pestaña {tab_position(tab) or label}", w["about"]))
+    elif got == "settings":
+        tell_settings_error(c, sid, f"la pestaña {tab_position(tab) or label}", w["about"],
+                            screen=herdr("pane", "read", pane) or "")
     elif got == "none":
         runs = session_runs(sid, pause=poll)
         if runs is False:
@@ -7110,10 +7197,11 @@ def _delivery_try(c, d, again=False):
     if key:
         with c:
             event(c, sid, "limit-menu-closed", {"delivery": did, "place": place, "key": key})
-        what = "Enter chose «Switch to Opus»" if key == "opus" else "Escape closed it (no option chosen)"
-        return False, f"queued {did}: a limit menu held {place}; {what}; next try soon"
+        what = ("Enter chose «Switch to Opus»" if key == "opus" else
+                "Enter chose «No, keep browser tools off»" if key == "chrome" else "Escape closed it (no option chosen)")
+        return False, f"queued {did}: a menu held {place}; {what}; next try soon"
     if alive:
-        kind, card = question_on_place(c, sid, host, place, s["title"] or sid[:8])
+        kind, card = question_here(c, sid, host, place, s["title"] or sid[:8])
         holds = (f"{QUESTION_WORDS[kind]} holds it; " + ("the owner has a Polar card for it" if card else
                                                            "no Polar card went out for it")) if kind else ""
         old = older_than(d["created_at"], DELIVERY_NO_BOX_MIN * 60)
@@ -7178,6 +7266,131 @@ def deliver(c, sid, text, ref=None, wait=None, source=None, place=None, live_onl
         if not done:
             break
     return outcome
+
+
+# ---- back-off for a row that does not go in (2026-12-03) --------------------------------------------------------------
+# Two parked server sessions had 5005 and 4977 tries and no delivery: a Claude Code menu (the «Claude in Chrome»
+# question, then «Settings Error») held the pane, and every pull tried again. From DELIVERY_FREE_TRIES tries a row waits
+# 1, 2, 5, 15 and 30 min between tries (pull only; `deliver_now` and the first tries ignore it). After that the row
+# stops and one loud alarm goes out; it is tried again only when the pane changed. A «Settings Error» menu stops it at
+# once: only a repaired file helps. State: delivery-backoff.json beside the other bus state files.
+DELIVERY_FREE_TRIES = 3
+DELIVERY_BACKOFF = (60, 120, 300, 900, 1800)
+
+
+def menu_reason(out):
+    """(code, plain Spanish reason) for a screen that holds a delivery, or ("", "") when it shows nothing known."""
+    if settings_error_menu(out):
+        return "settings", "Claude muestra «Settings Error»: un archivo de configuración está roto"
+    kind = question_kind(out)
+    if kind == "trust":
+        return "trust", "Claude espera la confirmación de la carpeta"
+    if kind == "question":
+        return "question", "Claude espera la respuesta a una pregunta de arranque"
+    if chrome_menu_cursor(out) is not None:
+        return "chrome", "Claude pregunta por la extensión de Chrome y el cursor no está en «No»"
+    if (out or "").strip() and not has_input_box(out):
+        return "nobox", "la pantalla no tiene caja de entrada (un menú que el bus no conoce)"
+    return "", ""
+
+
+def _backoff_path():
+    return os.path.join(state_dir(), "delivery-backoff.json")
+
+
+def _backoff_load():
+    try:
+        with open(_backoff_path()) as fh:
+            st = json.load(fh)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _backoff_save(st):
+    try:
+        tmp = _backoff_path() + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(st, fh)
+        os.replace(tmp, _backoff_path())
+    except OSError:
+        pass
+
+
+def _row_place(c, d):
+    s = c.execute("SELECT host, tmux, pane FROM sessions WHERE session_id=?", (d["session_id"],)).fetchone()
+    row = dict(d)  # d may be a sqlite3.Row, which has no .get
+    host = (s["host"] if s else None) or row.get("host") or "local"
+    place = ((s["tmux"] if host == SERVER_LABEL else s["pane"]) if s else "") or row.get("place") or ""
+    return host, place
+
+
+def _screen_sig(out):
+    lines = [l.strip() for l in (out or "").splitlines() if l.strip()][-15:]
+    return hashlib.sha1("\n".join(lines).encode()).hexdigest()[:16]
+
+
+def delivery_backoff_skip(c, d, t=None):
+    """True when pull must not try row `d` now (a back-off wait, or stopped with the pane unchanged)."""
+    if (d["tries"] or 0) < DELIVERY_FREE_TRIES:
+        return False
+    st = _backoff_load()
+    e = st.get(str(d["id"]))
+    if not e:
+        return False
+    t = time.time() if t is None else t
+    if 1 <= e.get("n", 0) <= len(DELIVERY_BACKOFF):  # n failures so far: wait DELIVERY_BACKOFF[n-1]
+        return t - e.get("at", 0) < DELIVERY_BACKOFF[e["n"] - 1]
+    host, place = _row_place(c, d)  # stopped: one look at the pane; a changed pane gives the row new tries
+    try:
+        sig = _screen_sig(place_screen(host, place)) if place else e.get("sig")
+    except Exception:
+        sig = e.get("sig")
+    if sig == e.get("sig"):
+        return True
+    st.pop(str(d["id"]), None)
+    _backoff_save(st)
+    return False
+
+
+def delivery_backoff_note(c, d, done, t=None):
+    """After a try of row `d` in pull: forget a finished row; count a failed one (from DELIVERY_FREE_TRIES tries). At
+    the end of the steps, or at once for a «Settings Error» menu: stop the row, record the reason and the last pane
+    lines in a `delivery-stopped` event (the alarm card shows them) and raise one alarm. Never raises but BusOffline."""
+    try:
+        st = _backoff_load()
+        key = str(d["id"])
+        if done:
+            if st.pop(key, None) is not None:
+                _backoff_save(st)
+            return None
+        if (d["tries"] or 0) + 1 < DELIVERY_FREE_TRIES:
+            return None
+        t = time.time() if t is None else t
+        e = st.get(key) or {"n": 0}
+        n = e.get("n", 0) + 1
+        host, place = _row_place(c, d)
+        out = place_screen(host, place) if place else ""
+        code, why = menu_reason(out)
+        if n > len(DELIVERY_BACKOFF) or code == "settings":
+            n = len(DELIVERY_BACKOFF) + 1  # stopped
+            tail = " / ".join(l.strip() for l in strip_secrets(out).splitlines() if l.strip())[-400:]
+            if e.get("n", 0) <= len(DELIVERY_BACKOFF):  # the first stop only: no second event for the same stop
+                with c:
+                    event(c, d["session_id"], "delivery-stopped",
+                          {"delivery": d["id"], "code": code, "reason": why or "no se sabe", "screen": tail})
+                log_line(f"delivery {d['id']} for {d['session_id'][:8]} stopped: {why or 'unknown'}")
+                harness_alarm("agent-bus:delivery-stopped:" + str(d["id"]), "Un mensaje dejó de reintentarse",
+                              f"{why or 'sin causa conocida'}. Pantalla: {tail[-160:]}")
+            st[key] = {"n": n, "at": t, "sig": _screen_sig(out)}
+        else:
+            st[key] = {"n": n, "at": t}
+        _backoff_save(st)
+    except BusOffline:
+        raise
+    except Exception as e:
+        log_line(f"delivery backoff note: {e}")
+    return None
 
 
 def pull(c, max_n=5, budget=60.0):
@@ -7261,7 +7474,12 @@ def pull(c, max_n=5, budget=60.0):
                 delivery_to_router(c, d, f"not delivered in {DELIVERY_EXPIRE_DAYS} days")
             out.append(f"{d['id']} expired")
             continue
+        if d["session_id"] and delivery_backoff_skip(c, d):
+            blocked.add(d["session_id"])  # its later messages wait behind it, as for any queued row
+            continue
         done, line = delivery_try(c, d)
+        if d["session_id"]:
+            delivery_backoff_note(c, d, done)
         if done or log_change(f"pull:{d['id']}", f"{d['id']} {line}"):
             out.append(f"{d['id']} {line}")  # a row that fails the same way again is told once, then with a backoff
         if not done and d["session_id"]:
@@ -7284,6 +7502,7 @@ def pull(c, max_n=5, budget=60.0):
         except Exception as e:
             log_line(f"stuck sweep: {e}")
         try:
+            delivery_alarm_answers(c)
             delivery_alarm(c)
         except Exception as e:
             log_line(f"delivery alarm: {e}")
@@ -7303,13 +7522,18 @@ def server_session_gone(sid):
 
 DELIVERY_ALARM_MIN = 30   # min: a message for a session not typed by then -> one Polar card to the owner
 DELIVERY_ALARM_MAX = 3    # cards in one pull at most
+# `ok:Listo` is gone: it promised «done» and nothing happened. The card now has one real action and a «later».
+ALARM_STATUS_MAX = 10   # polar status calls for each tick, for the answers to these cards
+ALARM_OPTIONS = (("deliver", "Entregar ahora"), ("later", "Lo veo después"))
 
 
 def delivery_alarm(c, now_s=None):
     """The loud fail (owner, 2026-11-24: «I should know if something is failing. it should loudly fail»). Any message
     for a session that is still not typed DELIVERY_ALARM_MIN after it came gets ONE Polar card per session and per
     oldest open message, whatever the reason: a menu, a question, a resume that closed, a bug. On 2026-11-24 five
-    sessions held the owner's answers for hours and he only saw it in a terminal. Returns the session ids told."""
+    sessions held the owner's answers for hours and he only saw it in a terminal. Returns the session ids told.
+    The card has two options: `deliver` «Entregar ahora» (delivery_alarm_answers tries every open row of the session
+    now and sends one result card; free text that says go, like «corre», counts as `deliver`) and `later`."""
     rows = [dict(r) for r in c.execute(
         "SELECT * FROM deliveries WHERE done_at IS NULL AND session_id<>'' AND created_at<? ORDER BY id",
         (ago_s(DELIVERY_ALARM_MIN * 60),))]
@@ -7347,24 +7571,150 @@ def delivery_alarm(c, now_s=None):
             except Exception:
                 screen = ""
         msgs = "\n".join(f"- «{flat(d['text'] or '', 160)}» ({d['tries'] or 0} intentos)" for d in ds[:5])
+        why = menu_reason(screen)[1]
+        stop = c.execute("SELECT data FROM events WHERE session_id=? AND type='delivery-stopped' ORDER BY rowid DESC LIMIT 1",
+                         (sid,)).fetchone()
+        stopped = ""
+        if stop:
+            try:
+                sd = json.loads(stop["data"] or "{}")
+            except ValueError:
+                sd = {}
+            if sd.get("delivery") in [x["id"] for x in ds]:
+                why = why or sd.get("reason") or ""
+                stopped = ("\n**El bus dejó de reintentar** hasta que cambie la pantalla.\n" +
+                           (f"\nÚltimas líneas de la pantalla cuando paró:\n```\n{sd.get('screen', '')}\n```\n"
+                            if not screen and sd.get("screen") else ""))
         body = (f"Tengo {len(ds)} mensaje(s) para esta sesión sin entregar desde hace más de {DELIVERY_ALARM_MIN} min. "
                 "El bus sigue intentando, pero algo la bloquea.\n\n"
                 f"**Sesión:** {clip_text(title, 120)}\n\n**Mensajes en espera:**\n{msgs}\n\n"
                 f"**Último resultado del bus:** `{flat(d0['outcome'] or 'sin intento todavía', 240)}`\n\n" +
+                (f"**Motivo:** {why}.\n" if why else "") + stopped + "\n" +
                 (attach_line(place) + "\n\n" if place and host == SERVER_LABEL else "") +
                 (f"**Lo que muestra la pantalla:**\n```\n{screen}\n```\n" if screen else "**Pantalla:** no la pude leer.\n") +
                 f"\nSi el bus no los entrega en {DELIVERY_EXPIRE_DAYS} días, pasan al router.\n")
         sent = polar_wake_card(f"Mensajes sin entregar: {clip_text(title, 60)}",
                                f"{clip_text(title, 120)}: tus mensajes no entran desde hace más de {DELIVERY_ALARM_MIN} min.",
-                               f"Una sesión no recibe tus mensajes desde hace más de {DELIVERY_ALARM_MIN} min.", body)
+                               f"Una sesión no recibe tus mensajes desde hace más de {DELIVERY_ALARM_MIN} min.",
+                               body + "\n- **Entregar ahora:** intento escribirlos otra vez ya, sin esperar, y te digo cómo salió.\n"
+                                      "- **Lo veo después:** no hago nada.\n"
+                                      "Si escribes «corre» o «entrega» en la tarjeta, es lo mismo que Entregar ahora.\n",
+                               options=ALARM_OPTIONS)
         with c:
-            event(c, sid, "delivery-alarm", {"delivery": first, "sent": bool(sent), "count": len(ds)})
+            event(c, sid, "delivery-alarm", {"delivery": first, "sent": bool(sent), "count": len(ds),
+                                             "card": sent if isinstance(sent, str) else ""})
         log_line(f"delivery alarm {sid[:8]}: {len(ds)} open, card {'sent' if sent else 'NOT sent'}")
         if not sent:  # the card is the only way the owner learns of stuck messages: use the channel that needs no Polar
             harness_alarm("agent-bus:delivery-alarm-card:" + sid[:8], "Undelivered messages and Polar does not take the card",
                           f"{clip_text(title, 80)}: {len(ds)} message(s) older than {DELIVERY_ALARM_MIN} min")
         told.append(sid)
     return told
+
+
+ALARM_GO_WORDS = {"corre", "correr", "entrega", "entregar", "entregalo", "entrégalo", "ahora", "ya", "dale", "adelante",
+                  "hazlo", "si", "sí", "deliver", "go", "now"}
+ALARM_STOP_WORDS = {"no", "espera", "esperar", "despues", "después", "luego", "cancela", "descarta", "nada", "later"}
+
+
+def polar_card_row(card):
+    """The `polar status` JSON of a card as a dict ({} when Polar does not answer). Tests replace this."""
+    try:
+        p = subprocess.run([polar_bin(), "status", card], capture_output=True, text=True, timeout=30)
+        d = json.loads(p.stdout or "{}") if p.returncode == 0 else {}
+        return d if isinstance(d, dict) and not d.get("error") else {}
+    except Exception:
+        return {}
+
+
+def alarm_wants_delivery(row):
+    """True when the owner's answer on a «Mensajes sin entregar» card means «deliver now»: the option `deliver`, or
+    free text that Polar kept (`respond_note` of the web «Responder» box, `instructions` of «Pedir cambios») that
+    says go («corre») and does not say stop. The option `later` is never overruled by text."""
+    status, choice = row.get("status"), row.get("chosen_option")
+    if status == "chosen" and choice == "deliver":
+        return True
+    if status == "chosen" and choice == "later":
+        return False
+    text = " ".join(str(row.get(k) or "") for k in ("respond_note", "instructions")).lower()
+    words = set(re.findall(r"[\wáéíóúñ]+", text))
+    return bool(words & ALARM_GO_WORDS) and not (words & ALARM_STOP_WORDS)
+
+
+def deliver_now(c, sid):
+    """Try every open delivery of `sid` now, oldest first, with the code of the normal retry (delivery_try: a parked
+    or closed session is resumed by it, as in deliver()). No back-off: the lease alone keeps two tries apart. Stops
+    at the first row that stays queued (the order of the messages). Returns (rows done, rows left, last outcome)."""
+    rows = [dict(r) for r in c.execute("SELECT * FROM deliveries WHERE session_id=? AND done_at IS NULL ORDER BY id",
+                                       (sid,))]
+    done_n, line = 0, ""
+    for d in rows:
+        done, line = delivery_try(c, d)
+        if not done:
+            break
+        done_n += 1
+    return done_n, len(rows) - done_n, line
+
+
+def alarm_reason_es(line):
+    """One plain Spanish reason for an outcome line of a try that did not finish. No ids."""
+    low = (line or "").lower()
+    if "another try runs" in low:
+        return "otro intento de entrega estaba en curso"
+    if "no free input box" in low or "input box" in low:
+        return "la caja de entrada de la sesión está ocupada (un menú, una pregunta o un borrador)"
+    if "is parked" in low or "is closed" in low or "resume" in low:
+        return "no pude reanudar la sesión"
+    return "la sesión no aceptó el mensaje"
+
+
+def delivery_alarm_answers(c, limit=ALARM_STATUS_MAX):
+    """Act on the owner's answer to each «Mensajes sin entregar» card (the server pull reads it, as stuck_answers
+    does). `deliver` or free text that says go: deliver_now for that session, then ONE result card in Spanish. The
+    answer is recorded before the try, so a later tick never tries twice. A card that is discarded, expired or sent
+    back with other text is closed with no action. Returns the lines done."""
+    out = []
+    answered = set()
+    for r in c.execute("SELECT data FROM events WHERE type='delivery-alarm-answer'"):
+        try:
+            answered.add(json.loads(r["data"] or "{}").get("card"))
+        except ValueError:
+            pass
+    cards = []
+    for r in c.execute("SELECT session_id, data FROM events WHERE type='delivery-alarm' AND at>? ORDER BY rowid", (ago(14),)):
+        try:
+            d = json.loads(r["data"] or "{}")
+        except ValueError:
+            continue
+        if d.get("card") and d["card"] not in answered:
+            cards.append((r["session_id"], d["card"]))
+    t0 = time.monotonic()
+    for sid, card in cards[:limit]:
+        if time.monotonic() - t0 > 20:
+            break
+        row = polar_card_row(card)
+        status = row.get("status")
+        if not status or status in ("shown", "pending", "sent", "open"):
+            continue
+        go = alarm_wants_delivery(row)
+        with c:
+            event(c, sid, "delivery-alarm-answer", {"card": card, "choice": "deliver" if go else "none", "status": status})
+        if not go:
+            continue
+        s = c.execute("SELECT title FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        title = clip_text(flat((s["title"] if s else "") or sid[:8], 60), 60)
+        n, left, line = deliver_now(c, sid)
+        if n == 0 and left == 0:
+            res_title, text = f"Nada que entregar: {title}", "Ya no tenía mensajes en espera: se entregaron solos o se cerraron."
+        elif left == 0:
+            res_title, text = f"Entregado: {title}", f"Entregué {n} mensaje(s) a la sesión."
+        else:
+            res_title = f"No pude entregar: {title}"
+            text = (f"Entregué {n} y quedan {left} sin entregar. Motivo: {alarm_reason_es(line)}. "
+                    "Sigo intentando solo.")
+        out.append(f"{sid[:8]}: deliver now: {n} done, {left} left")
+        log_line(f"delivery alarm {sid[:8]}: owner chose deliver now: {n} done, {left} left ({flat(line, 160)})")
+        polar_wake_card(res_title, text, text, text + "\n")
+    return out
 
 
 # ---- the stuck input box (H1, 2026-11-25) ----------------------------------------------------------------------
@@ -7490,9 +7840,12 @@ def stuck_sweep(c, limit=2):
             break
         s = c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
         first = ds[0]
-        if (not s or s["ended_at"] or s["parked_at"] or (s["host"] or "local") != SERVER_LABEL
+        if (not s or s["ended_at"] or (s["host"] or "local") != SERVER_LABEL
                 or not (first["tries"] or 0) or not older_than(first["created_at"], STUCK_MIN * 60)):
             continue
+        if s["parked_at"] and not (older_than(first["created_at"], DELIVERY_ALARM_MIN * 60)
+                                   and (s["tmux"] or first["place"]) and place_alive(SERVER_LABEL, s["tmux"] or first["place"])):
+            continue  # parked: only with a live tmux (a resume that opened a menu) and a message that waits 30 min
         prev = stuck_card_for(c, sid, first["id"])
         if prev and not prev.get("card"):  # Polar did not take the card: try again after CARD_RETRY_S
             if not older_than(prev["at"], CARD_RETRY_S):
