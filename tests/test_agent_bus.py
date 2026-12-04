@@ -2000,7 +2000,7 @@ class WakeRemoteLimitTest(DeliverBase):
         self.w = [{'id': 1, 'about': 'a', 'kind': 'time', 'key': 'k'}]
 
     def test_stop_menu_on_wake_gets_escape_then_text_goes(self):
-        screens = [LIMIT_MENU, LIMIT_MENU_GONE]
+        screens = [LIMIT_MENU, LIMIT_MENU, LIMIT_MENU_GONE]  # the look, the second look before the key, then gone
         bus.place_screen = lambda host, place: screens.pop(0) if len(screens) > 1 else screens[0]
         ok, line = bus.wake_remote(self.c, A, self.s, self.w, poll=0)
         self.assertTrue(ok, line)
@@ -2018,7 +2018,7 @@ class WakeRemoteLimitTest(DeliverBase):
         self.assertIn('.local/bin/claude" --no-chrome --resume ' + A, news[0].replace("'\\''", "'"))
 
     def test_model_menu_on_wake_gets_enter_on_opus_then_text_goes(self):
-        screens = [MODEL_LIMIT_MENU, LIMIT_MENU_GONE]
+        screens = [MODEL_LIMIT_MENU, MODEL_LIMIT_MENU, LIMIT_MENU_GONE]  # the look, the second look before the key, then gone
         bus.place_screen = lambda host, place: screens.pop(0) if len(screens) > 1 else screens[0]
         ok, line = bus.wake_remote(self.c, A, self.s, self.w, poll=0)
         self.assertTrue(ok, line)
@@ -2097,6 +2097,7 @@ class DeliveryAlarmTest(DeliverBase):
 
     def setUp(self):
         super().setUp()
+        self.saved_pwc = bus.polar_wake_card
         self.cards = []
         bus.polar_wake_card = lambda title, ctx, plain, body=None, **k: self.cards.append((title, ctx, body)) or 'card1'
         bus.place_screen = lambda host, place: MODEL_LIMIT_MENU
@@ -2207,15 +2208,170 @@ class DeliveryAlarmTest(DeliverBase):
         self.assertEqual(self.tried, [])
         self.assertTrue(all(t.startswith('Nada que entregar') for t, _, _ in self.cards), self.cards)
 
-    def test_free_text_go_word_counts_as_deliver_but_stop_words_and_later_do_not(self):
+    def test_only_the_deliver_button_is_a_go_never_free_text(self):
         yes = bus.alarm_wants_delivery
         self.assertTrue(yes({'status': 'chosen', 'chosen_option': 'deliver'}))
-        self.assertTrue(yes({'status': 'revise', 'instructions': 'corre'}))
-        self.assertTrue(yes({'status': 'answered', 'respond_note': 'Entrégalo ya'}))
-        self.assertFalse(yes({'status': 'revise', 'instructions': 'no, espera'}))
+        self.assertFalse(yes({'status': 'revise', 'instructions': 'corre'}))
+        self.assertFalse(yes({'status': 'answered', 'respond_note': 'Entrégalo ya'}))
+        self.assertFalse(yes({'status': 'answered', 'respond_note': 'ya lo arreglé'}))
         self.assertFalse(yes({'status': 'chosen', 'chosen_option': 'later', 'respond_note': 'corre'}))
         self.assertFalse(yes({'status': 'chosen', 'chosen_option': 'ok'}))  # an old card
         self.assertFalse(yes({'status': 'discarded'}))
+
+    def test_free_text_ya_lo_arregle_types_nothing(self):
+        self.answer_setup({'status': 'answered', 'respond_note': 'ya lo arreglé'})
+        self.assertEqual(bus.delivery_alarm_answers(self.c), [])
+        self.assertEqual(self.tried, [])
+        self.assertEqual(self.cards, [])
+
+    def test_result_card_options_fit_a_result(self):
+        self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
+        self.opts.clear()
+        bus.delivery_alarm_answers(self.c)
+        self.assertEqual(self.opts, [bus.RESULT_OPTIONS])
+        self.assertNotIn('Lo veo después', json.dumps(self.opts, ensure_ascii=False))
+        res = self.c.execute("SELECT count(*) FROM events WHERE type='delivery-alarm-result'").fetchone()[0]
+        self.assertEqual(res, 1)
+
+    def test_unknown_status_is_logged_once_and_skipped(self):
+        self.answer_setup({'status': 'weird'})
+        logged = []
+        with mock.patch.object(bus, 'log_change', lambda key, msg: logged.append(key)):
+            bus.delivery_alarm_answers(self.c)
+            bus.delivery_alarm_answers(self.c)
+        self.assertEqual(self.tried, [])
+        self.assertEqual(set(logged), {'alarm-status:card1'})
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='delivery-alarm-answer'").fetchone()[0], 0)
+
+    def test_no_card_id_from_polar_stores_no_card(self):
+        bus.polar_wake_card = lambda *a, **k: True
+        self.add(A, 'ok', 45)
+        bus.delivery_alarm(self.c)
+        data = json.loads(self.c.execute("SELECT data FROM events WHERE type='delivery-alarm'").fetchone()[0])
+        self.assertNotIn('card', data)
+        self.assertTrue(data['sent'])
+
+    def test_polar_wake_card_logs_a_missing_id(self):
+        bus.polar_wake_card = self.saved_pwc
+        logged = []
+        ok = mock.Mock(returncode=0, stdout='{"ok": true}\n', stderr='')
+        with mock.patch.object(bus.subprocess, 'run', return_value=ok), \
+                mock.patch.object(bus, 'log_line', lambda m: logged.append(m)):
+            self.assertIs(bus.polar_wake_card('T', 'ctx', 'plain', 'body'), True)
+        self.assertTrue(any('no card id' in m for m in logged), logged)
+
+    def test_card_of_a_session_with_no_open_row_is_closed_once_and_not_polled(self):
+        self.answer_setup({'status': 'shown'})
+        with self.c:
+            self.c.execute("UPDATE deliveries SET done_at=? WHERE session_id=?", (bus.now(), B))
+        polled = []
+        bus.polar_card_row = lambda card: polled.append(card) or {'status': 'shown'}
+        bus.delivery_alarm_answers(self.c)
+        bus.delivery_alarm_answers(self.c)
+        self.assertEqual(polled, ['card1', 'card1'])  # B's card2 is never polled
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='delivery-alarm-closed'").fetchone()[0], 1)
+
+    def many_cards(self, n=25):
+        self.tried = []
+        bus.delivery_try = lambda c, d: self.tried.append(d['text']) or (True, 'delivered')
+        bus.polar_wake_card = lambda *a, **k: 'res'
+        with self.c:
+            for i in range(n):
+                sid = 'c%02d' % i + A[3:]
+                self.c.execute("INSERT INTO deliveries(session_id, host, text, ref, created_at, tries, place) "
+                               "VALUES(?,?,?,?,?,?,?)", (sid, 'server', 't%d' % i, 'r', bus.now(), 9, 'p'))
+                bus.event(self.c, sid, 'delivery-alarm', {'card': 'k%02d' % i, 'sent': True})  # k00 oldest
+
+    def ticks_until_answered(self, answered):
+        polls = []
+        def row(card):
+            polls.append(card)
+            return {'status': 'chosen', 'chosen_option': 'deliver'} if card == answered else {'status': 'shown'}
+        bus.polar_card_row = row
+        for tick in range(1, 6):
+            polls.clear()
+            bus.delivery_alarm_answers(self.c, limit=10)
+            self.assertLessEqual(len(polls), 10)
+            if self.tried:
+                return tick
+        return None
+
+    def test_25_cards_answered_newest_is_read_on_the_first_tick(self):
+        self.many_cards()
+        self.assertEqual(self.ticks_until_answered('k24'), 1)
+
+    def test_25_cards_answered_oldest_is_read_within_three_ticks(self):
+        self.many_cards()
+        self.assertEqual(self.ticks_until_answered('k00'), 3)
+
+    def test_a_second_runner_skips_while_the_lock_is_held(self):
+        self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
+        fd = bus._state_flock('deliver-now.lock')
+        try:
+            self.assertEqual(bus.delivery_alarm_answers(self.c), [])
+            self.assertEqual(self.tried, [])
+        finally:
+            bus._unlock(fd)
+        bus.delivery_alarm_answers(self.c)
+        self.assertEqual(self.tried, ['uno', 'dos'])
+
+    def test_deliver_now_stops_between_rows_at_the_budget(self):
+        self.answer_setup({'status': 'shown'})
+        t = [0.0]
+        def slow_try(c, d):
+            self.tried.append(d['text'])
+            t[0] += 100
+            with c:
+                c.execute('UPDATE deliveries SET done_at=? WHERE id=?', (bus.now(), d['id']))
+            return True, 'delivered'
+        bus.delivery_try = slow_try
+        n, left, line, cut = bus.deliver_now(self.c, A, 'card1', budget=60, clock=lambda: t[0])
+        self.assertEqual((n, left, cut), (1, 1, True))
+        self.assertEqual(self.tried, ['uno'])
+        self.assertLess(bus.DELIVER_NOW_BUDGET_S, 300)
+
+    def test_budget_cut_result_says_pending_next_tick(self):
+        self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
+        with mock.patch.object(bus, 'DELIVER_NOW_BUDGET_S', -1):
+            bus.delivery_alarm_answers(self.c)
+        title, ctx, body = self.cards[0]
+        self.assertTrue(title.startswith('Entrega a medias'), title)
+        self.assertIn('próximo ciclo', body)
+
+    def test_cut_run_gets_one_interrupted_card_and_no_second_try(self):
+        self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
+        def killed(c, d):  # the pull dies inside the first try: no deliver-now-tried, no result card
+            self.tried.append(d['text'])
+            raise KeyboardInterrupt
+        bus.delivery_try = killed
+        with self.assertRaises(KeyboardInterrupt):
+            bus.delivery_alarm_answers(self.c)
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='delivery-alarm-answer'").fetchone()[0], 1)
+        self.assertEqual(self.cards, [])
+        self.tried.clear()
+        bus.delivery_try = lambda c, d: self.tried.append(d['text']) or (True, 'x')
+        bus.delivery_alarm_answers(self.c)
+        bus.delivery_alarm_answers(self.c)
+        self.assertEqual(self.tried, [])  # never a second try
+        self.assertEqual(len(self.cards), 1)
+        title, ctx, body = self.cards[0]
+        self.assertTrue(title.startswith('Entrega interrumpida'), title)
+        self.assertIn('«uno»', body)
+        r = self.c.execute("SELECT done_at, outcome FROM deliveries WHERE text='uno'").fetchone()
+        self.assertIsNotNone(r['done_at'])
+        self.assertIn('not tried again', r['outcome'])
+        self.assertIsNone(self.c.execute("SELECT done_at FROM deliveries WHERE text='dos'").fetchone()[0])
+
+    def test_result_card_polar_did_not_take_gives_one_interrupted_card_later(self):
+        self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
+        bus.polar_wake_card = lambda *a, **k: False
+        bus.delivery_alarm_answers(self.c)
+        self.assertEqual(self.tried, ['uno', 'dos'])
+        bus.polar_wake_card = lambda title, ctx, plain, body=None, options=None: self.cards.append((title, ctx, body)) or 'r2'
+        bus.delivery_alarm_answers(self.c)
+        bus.delivery_alarm_answers(self.c)
+        self.assertEqual(self.tried, ['uno', 'dos'])
+        self.assertEqual([t.split(':')[0] for t, _, _ in self.cards], ['Entrega interrumpida'])
 
     def test_old_ok_later_discarded_and_expired_do_nothing(self):
         for row in ({'status': 'chosen', 'chosen_option': 'ok'}, {'status': 'chosen', 'chosen_option': 'later'},
@@ -8083,7 +8239,7 @@ class QuestionReviewTest(DeliverBase, QuestionHelpers):
             {'argv': ['node', '/opt/lib/node_modules/@anthropic-ai/claude-code/cli.js'], 'argv0': 'node'}]}}})
         self.assertIs(bus.pane_claude('w4:p1'), True)  # a Claude Code that runs on node
         bus.herdr = lambda *a, timeout=15: json.dumps({'result': {'process_info': {'foreground_processes': [
-            {'argv': ['node', '/Users/x/.claude/hooks/notify.js'], 'argv0': 'node'}]}}})
+            {'argv': ['node', '~/.claude/hooks/notify.js'], 'argv0': 'node'}]}}})
         self.assertIsNone(bus.pane_claude('w4:p1'))  # a hook script of the owner is not Claude Code
         bus.herdr = lambda *a, timeout=15: json.dumps({'result': {'process_info': {'foreground_processes': [
             {'argv': ['claude', '--resume', 'x'], 'name': '2.1.330'}]}}})
@@ -9601,6 +9757,19 @@ class WakeNoBoxScreenTest(DeliverBase):
         self.assertTrue(lines[-2].startswith('line 59'))
         self.assertIn('Chrome blocks start', self.logged[0])
         self.assertLessEqual(len(ev[0]['screen']), 1500)
+
+    def test_settings_error_screen_gives_the_same_line_and_event_as_main(self):
+        # finding 4: a Settings Error screen is not a wake «question»; wake_remote logs and records it as on main
+        self.screen = ("\n Settings Error\n\n ~/.claude/settings.json\n Invalid or malformed JSON\n"
+                       " Files with errors are skipped entirely\n\n ❯ 1. Fix with Claude\n  2. Exit and fix manually\n"
+                       "  3. Continue without these settings\n")
+        self.assertIsNone(bus.question_kind(self.screen))
+        ok, line = bus.wake_remote(self.c, A, self.s, self.w, poll=0)
+        self.assertFalse(ok)
+        ev = [json.loads(r['data']) for r in self.c.execute("SELECT data FROM events WHERE type='wake-nobox-screen'")]
+        self.assertEqual(len(ev), 1)
+        self.assertIn('Settings Error', ev[0]['screen'])
+        self.assertTrue(any('Continue without these settings' in m for m in self.logged), self.logged)
 
     def test_second_failure_adds_nothing(self):
         bus.wake_remote(self.c, A, self.s, self.w, poll=0)

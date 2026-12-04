@@ -27,37 +27,82 @@ SETTINGS = ("\n Settings Error\n\n ~/.claude/settings.json\n Invalid or malforme
 BOX = "\n" + "─" * 20 + "\n❯ \n" + "─" * 20 + "\n"
 
 
+# The real «Claude in Chrome» start screen of 2026-12-03 on server (tmux capture-pane), cursor on «No».
+REAL_CHROME = (" ▐▛███▜▌   Claude Code v2.1\n▝▜█████▛▘  Fable 5 · Claude Max\n  ▘▘ ▝▝    ~/work\n\n"
+               "──────────────────────────────────────────────\n Claude in Chrome extension detected\n\n"
+               " ❯ 1. No, keep browser tools off\n   2. Yes, use my browser\n\n Enter to confirm · Esc to cancel\n\n\n")
+PERMISSION = ("\n Bash command\n\n   rm -rf build\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask "
+              "again for rm commands\n   3. No, and tell Claude what to do differently (esc)\n\n Esc to cancel\n")
+
+
 class MenuTest(unittest.TestCase):
     def setUp(self):
-        self.keys = []
-        self.saved = bus.press_key
+        self.keys, self.screens = [], []
+        self.saved = {k: getattr(bus, k) for k in ('press_key', 'place_screen')}
         bus.press_key = lambda host, place, key: self.keys.append(key) or True
+        # the second capture, just before the key: the next screen of the list, else the screen given to the call
+        bus.place_screen = lambda host, place: self.screens.pop(0) if self.screens else self.out
 
     def tearDown(self):
-        bus.press_key = self.saved
+        for k, v in self.saved.items():
+            setattr(bus, k, v)
+
+    def answer(self, out, *later):
+        self.out, self.screens = out, list(later)
+        return bus.answer_limit_screen('server', 'p', out)
 
     def test_chrome_cursor(self):
         self.assertEqual(bus.chrome_menu_cursor(chrome('keep')), bus.CHROME_KEEP_OFF)
         self.assertEqual(bus.chrome_menu_cursor(chrome('use')), bus.CHROME_USE_BROWSER)
+        self.assertEqual(bus.chrome_menu_cursor(REAL_CHROME), bus.CHROME_KEEP_OFF)
         self.assertIsNone(bus.chrome_menu_cursor(chrome('keep') + BOX))
         self.assertIsNone(bus.chrome_menu_cursor('nothing'))
 
-    def test_enter_only_on_keep_off(self):
-        self.assertEqual(bus.answer_limit_screen('server', 'p', chrome('keep')), 'chrome')
+    def test_real_capture_gets_enter_exactly_once(self):
+        self.assertEqual(self.answer(REAL_CHROME), 'chrome')
         self.assertEqual(self.keys, ['Enter'])
-        self.assertEqual(bus.answer_limit_screen('server', 'p', chrome('use')), '')
-        self.assertEqual(self.keys, ['Enter'])  # no second key
+
+    def test_quoted_menu_above_a_permission_prompt_gets_no_key(self):
+        self.assertEqual(self.answer(chrome('keep') + PERMISSION), '')
+        self.assertEqual(self.keys, [])
+
+    def test_extra_line_below_the_menu_gets_no_key(self):
+        self.assertEqual(self.answer(chrome('keep') + ' something else\n'), '')
+        self.assertEqual(self.keys, [])
+
+    def test_third_option_row_gets_no_key(self):
+        out = chrome('keep').replace(' Enter to confirm', '   3. Yes, always\n Enter to confirm')
+        self.assertEqual(self.answer(out), '')
+        self.assertEqual(self.keys, [])
+
+    def test_title_inside_a_longer_line_gets_no_key(self):
+        out = chrome('keep').replace(' Claude in Chrome extension detected', ' Note: Claude in Chrome extension detected here')
+        self.assertEqual(self.answer(out), '')
+        self.assertEqual(self.keys, [])
+
+    def test_cursor_on_yes_gets_no_key(self):
+        self.assertEqual(self.answer(chrome('use')), '')
+        self.assertEqual(self.keys, [])
+
+    def test_second_capture_that_differs_gets_no_key(self):
+        for later in (chrome('use'), PERMISSION, chrome('keep') + PERMISSION, ''):
+            self.keys.clear()
+            self.assertEqual(self.answer(chrome('keep'), later), '', later)
+            self.assertEqual(self.keys, [], later)
 
     def test_settings_error_is_blocking(self):
         self.assertTrue(bus.settings_error_menu(SETTINGS))
         self.assertFalse(bus.settings_error_menu(SETTINGS + BOX))
-        self.assertEqual(bus.question_kind(SETTINGS), 'settings')
-        self.assertEqual(bus.answer_limit_screen('server', 'p', SETTINGS), '')
+        self.assertIsNone(bus.question_kind(SETTINGS))  # question_kind keeps the results of main
+        self.assertEqual(bus.start_screen_kind(SETTINGS), 'settings')
+        self.assertEqual(self.answer(SETTINGS), '')
         self.assertEqual(self.keys, [])
         self.assertEqual(bus.menu_reason(SETTINGS)[0], 'settings')
 
     def test_menu_reason_unknown_and_chrome(self):
         self.assertEqual(bus.menu_reason(chrome('use'))[0], 'chrome')
+        self.assertIn('no está en «No»', bus.menu_reason(chrome('use'))[1])
+        self.assertIn('presiona Enter', bus.menu_reason(chrome('keep'))[1])
         self.assertEqual(bus.menu_reason('Some menu\n1. a\n2. b')[0], 'nobox')
         self.assertEqual(bus.menu_reason(BOX), ('', ''))
 
@@ -122,6 +167,54 @@ class BackoffTest(unittest.TestCase):
         self.assertTrue(bus.delivery_backoff_skip(self.c, d, 1000.0 + 10 ** 6))
         ev = self.c.execute("SELECT data FROM events WHERE type='delivery-stopped'").fetchone()
         self.assertEqual(json.loads(ev['data'])['code'], 'settings')
+
+    def test_first_delivery_is_never_skipped(self):
+        d = self.row()
+        for n in range(5):
+            bus.delivery_backoff_note(self.c, d, False, 1000.0 + n)
+        for tries in range(bus.DELIVERY_FREE_TRIES):
+            with self.c:
+                self.c.execute('UPDATE deliveries SET tries=?', (tries,))
+            self.assertFalse(bus.delivery_backoff_skip(self.c, self.row(), 1001.0), tries)
+
+    def test_row_with_no_place_keeps_stepping_and_never_stops(self):
+        with self.c:
+            self.c.execute("UPDATE deliveries SET place=NULL")
+            self.c.execute("UPDATE sessions SET tmux=NULL")
+        d, t = self.row(), 1000.0
+        for _ in range(len(bus.DELIVERY_BACKOFF) + 4):
+            bus.delivery_backoff_note(self.c, d, False, t)
+            self.assertTrue(bus.delivery_backoff_skip(self.c, d, t + 10))
+            t += bus.DELIVERY_BACKOFF[-1] + 1
+            self.assertFalse(bus.delivery_backoff_skip(self.c, d, t))  # the last wait is over: a new try
+        self.assertEqual(self.alarms, [])
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='delivery-stopped'").fetchone()[0], 0)
+
+    def test_lease_conflict_is_not_a_failure(self):
+        d = self.row()
+        for _ in range(10):
+            bus.delivery_backoff_note(self.c, d, False, 1000.0, line='queued 5: ' + bus.LEASE_BUSY)
+        self.assertFalse(bus.delivery_backoff_skip(self.c, d, 1001.0))
+
+    def bo(self, st=None):
+        path = os.path.join(self.tmp.name, 'delivery-backoff.json')
+        if st is not None:
+            Path(path).write_text(json.dumps(st))
+        return json.loads(Path(path).read_text())
+
+    def test_prune_drops_rows_that_are_no_longer_open(self):
+        d = self.row()
+        bus.delivery_backoff_note(self.c, d, False, 1000.0)
+        st = self.bo()
+        st['99999'] = {'n': 1, 'at': 1.0}
+        self.bo(st)
+        bus.delivery_backoff_prune(self.c)
+        self.assertEqual(set(self.bo()), {str(d['id'])})
+        with self.c:
+            self.c.execute('UPDATE deliveries SET done_at=?', (bus.now(),))
+        bus.delivery_backoff_prune(self.c)
+        self.assertEqual(self.bo(), {})
+        self.assertEqual([f for f in os.listdir(self.tmp.name) if '.tmp' in f or f.startswith('.delivery')], [])
 
     def test_done_row_is_forgotten(self):
         d = self.row()
