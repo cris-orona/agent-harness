@@ -8491,3 +8491,178 @@ class InitiativeProgressHardeningTest(ProgressBase):
         self.assertNotIn('Traceback', r.stderr)
         n = sqlite3.connect(p).execute('SELECT COUNT(*) FROM initiative_notes').fetchone()[0]
         self.assertEqual(n, 1)  # the note is saved, and the flag run above saved nothing
+
+
+BG_EXIT_MENU = """  Background work is running
+  The following will stop when you exit:
+
+  shell · Wait up to one hour for both PRs to reach main
+  shell · tail -f build.log
+
+  ❯ 1. Exit and stop tasks
+    2. Move to background and exit
+    3. Stay
+
+  Enter to confirm · Esc to cancel
+"""
+BG_EXIT_CURSOR_3 = BG_EXIT_MENU.replace('❯ 1.', '  1.').replace('  3. Stay', '❯ 3. Stay')
+
+
+class BackgroundExitMenuTest(DeliverBase):
+    """Claude Code answers /exit with a menu when a background shell runs (a session sat there for hours)."""
+    PATCHED = DeliverBase.PATCHED + ('place_screen', 'press_key', 'deliver', 'last_start')
+
+    def setUp(self):
+        super().setUp()
+        self.keys, self.texts = [], []
+        self.screen = [BG_EXIT_MENU]
+        bus.place_screen = lambda host, place: self.screen[-1]
+        bus.press_key = lambda host, place, key: self.keys.append(key) or True
+        bus.deliver = lambda c, sid, text, **kw: self.texts.append(text) or 'ok: delivered'
+        self.set_session(host='server', tmux='task-wa')
+        self.t_r = bus.ago_s(1000)
+        self.add_event('refused', {'error': 'old_account_limit'}, at=self.t_r)
+        self.add_event('refused-exit', {'refused_at': self.t_r, 'place': 'task-wa', 'rc': 0}, at=bus.ago_s(30))
+
+    def add_event(self, typ, data, at=None, sid=A):
+        with self.c:
+            self.c.execute('INSERT INTO events VALUES(?,?,?,?)', (at or bus.now(), sid, typ, json.dumps(data)))
+
+    def events(self, typ):
+        return [json.loads(r['data']) for r in self.c.execute('SELECT data FROM events WHERE type=?', (typ,))]
+
+    def test_detector(self):
+        self.assertTrue(bus.background_exit_menu(BG_EXIT_MENU))
+        self.assertTrue(bus.background_exit_menu(BG_EXIT_CURSOR_3))
+        self.assertTrue(bus.background_exit_menu(BG_EXIT_MENU.replace('1. Exit', '1.   Exit')))
+        self.assertFalse(bus.background_exit_menu(BG_EXIT_MENU.replace('Esc to cancel', '')))
+        self.assertFalse(bus.background_exit_menu(BG_EXIT_MENU.replace('Background work is running', 'Other')))
+        self.assertFalse(bus.background_exit_menu(BG_EXIT_MENU.replace('Exit and stop tasks', 'Quit')))
+        self.assertFalse(bus.background_exit_menu(LIMIT_MENU))
+        self.assertFalse(bus.background_exit_menu(None))
+        self.assertFalse(bus.background_exit_menu(BG_EXIT_MENU + LIMIT_MENU_GONE))  # quoted above a live box
+
+    def test_tasks_are_the_lines_before_the_options(self):
+        self.assertEqual(bus.background_exit_tasks(BG_EXIT_MENU),
+                         ['shell · Wait up to one hour for both PRs to reach main', 'shell · tail -f build.log'])
+
+    def test_sweep_picks_row_one_then_enter_once_and_records_the_tasks(self):
+        bus.refused_restart_sweep(self.c)
+        self.assertEqual(self.keys, ['Enter'])  # the cursor is on row 1
+        ev = self.events('refused-exit-menu')
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(ev[0]['place'], 'task-wa')
+        self.assertIn('shell · tail -f build.log', ev[0]['tasks'])
+        bus.refused_restart_sweep(self.c)  # the menu is still there: no second answer
+        self.assertEqual(self.keys, ['Enter'])
+        self.assertEqual(len(self.events('refused-exit-menu')), 1)
+
+    def test_sweep_moves_the_cursor_to_row_one_first(self):
+        self.screen = [BG_EXIT_CURSOR_3]
+        bus.refused_restart_sweep(self.c)
+        self.assertEqual(self.keys, ['Up', 'Up', 'Enter'])
+
+    def test_sweep_presses_nothing_when_no_cursor_is_visible(self):
+        self.screen = [BG_EXIT_MENU.replace('❯ 1.', '  1.')]
+        bus.refused_restart_sweep(self.c)
+        self.assertEqual(self.keys, [])
+
+    def test_sweep_presses_nothing_without_the_menu(self):
+        self.screen = [LIMIT_MENU_GONE]
+        bus.refused_restart_sweep(self.c)
+        self.assertEqual(self.keys, [])
+
+    def test_menu_still_there_after_the_wait_is_the_no_close_skip(self):
+        with self.c:
+            self.c.execute("UPDATE events SET at=? WHERE type='refused-exit'", (bus.ago_s(bus.REFUSED_EXIT_WAIT + 60),))
+        self.add_event('refused-exit-menu', {'refused_at': self.t_r, 'place': 'task-wa', 'tasks': []})
+        bus.refused_restart_sweep(self.c)
+        self.assertEqual(self.keys, [])
+        self.assertEqual(self.events('refused-skip')[0]['why'], 'no-close')
+
+    def test_restart_text_names_the_stopped_shells(self):
+        bus.refused_restart_sweep(self.c)  # answers the menu
+        self.set_session(ended_at=bus.now())
+        bus.ssh = lambda cmd, timeout=40: (1, '')  # the tmux is gone
+        self.screen = [LIMIT_MENU_GONE]
+        bus.refused_restart_sweep(self.c)
+        self.assertEqual(len(self.texts), 1)
+        self.assertIn('Wait up to one hour for both PRs to reach main', self.texts[0])
+        self.assertIn('detuvo', self.texts[0])
+
+    def test_restart_text_is_unchanged_without_a_menu(self):
+        self.set_session(ended_at=bus.now())
+        bus.ssh = lambda cmd, timeout=40: (1, '')
+        bus.refused_restart_sweep(self.c)
+        self.assertEqual(self.texts, [bus.OLD_LIMIT_WAKE_TEXT])
+
+    def test_question_kind_names_the_menu(self):
+        self.assertEqual(bus.question_on_place(self.c, A, 'server', 'task-wa', 'x'), ('exit-menu', ''))
+        self.assertEqual(bus.QUESTION_WORDS['exit-menu'], 'the exit menu (background work)')
+
+    def test_delivery_cancels_an_unplanned_menu_once_then_falls_back(self):
+        self.c.execute('DELETE FROM events')
+        self.c.commit()
+        self.rc_tmux = 5
+        out = self.saved['deliver'](self.c, A, 'hello')
+        self.assertEqual(self.keys, ['Escape'])
+        self.assertEqual(len(self.events('exit-menu-cancelled')), 1)
+        self.assertTrue(out.startswith('queued'), out)
+        out = self.saved['deliver'](self.c, A, 'again')
+        self.assertEqual(self.keys, ['Escape'])  # not twice
+        self.assertIn('the exit menu (background work) holds it', out)
+
+    def test_delivery_leaves_the_menu_of_a_planned_exit_to_the_sweep(self):
+        self.rc_tmux = 5
+        out = self.saved['deliver'](self.c, A, 'hello')
+        self.assertEqual(self.keys, [])
+        self.assertIn('the exit menu (background work) holds it', out)
+
+
+class WakeNoBoxScreenTest(DeliverBase):
+    """The first «resume text was not typed» of a session records the end of its screen."""
+    PATCHED = DeliverBase.PATCHED + ('place_screen', 'open_cloud_tab', 'mark_woken', 'wake_no_box_note', 'time',
+                                     'log_change')
+
+    def setUp(self):
+        super().setUp()
+        bus.wake_remote = self.saved['wake_remote']
+        bus.open_cloud_tab = lambda label, name, poll=2: ('t1', 'p1')
+        bus.mark_woken = lambda *a, **k: None
+        bus.wake_no_box_note = lambda *a, **k: None
+        self.logged = []
+        bus.log_change = lambda key, msg: self.logged.append(msg)
+        clock = [1000.0]
+        class T:
+            @staticmethod
+            def time():
+                clock[0] += 1
+                return clock[0]
+            @staticmethod
+            def sleep(s):
+                clock[0] += s
+        bus.time = T
+        self.screen = '\n'.join(f'line {i}   ' if i % 2 else '' for i in range(60)) + '\nChrome blocks start\n'
+        bus.place_screen = lambda host, place: self.screen
+        self.rc_tmux = 5
+        self.s = {'cwd': None, 'title': 'x'}
+        self.w = [{'id': 1, 'about': 'a', 'kind': 'time', 'key': 'k'}]
+
+    def test_first_failure_adds_the_last_15_lines(self):
+        ok, line = bus.wake_remote(self.c, A, self.s, self.w, poll=0)
+        self.assertFalse(ok)
+        ev = [json.loads(r['data']) for r in self.c.execute("SELECT data FROM events WHERE type='wake-nobox-screen'")]
+        self.assertEqual(len(ev), 1)
+        lines = ev[0]['screen'].splitlines()
+        self.assertEqual(len(lines), 15)
+        self.assertEqual(lines[-1], 'Chrome blocks start')
+        self.assertTrue(lines[-2].startswith('line 59'))
+        self.assertIn('Chrome blocks start', self.logged[0])
+        self.assertLessEqual(len(ev[0]['screen']), 1500)
+
+    def test_second_failure_adds_nothing(self):
+        bus.wake_remote(self.c, A, self.s, self.w, poll=0)
+        self.logged.clear()
+        bus.wake_remote(self.c, A, self.s, self.w, poll=0)
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='wake-nobox-screen'").fetchone()[0], 1)
+        self.assertNotIn('Chrome blocks start', self.logged[0])

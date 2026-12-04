@@ -4298,7 +4298,15 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
         log_line(f"{sid[:8]}: {why}")
         return False, f"{sid}: {why} ({name} is gone)"
     if rc not in (0, 4, 7):  # the session still counts as parked; its tmux stays for the next wake
-        log_change(f"wake-nobox:{sid}", f"started {sid[:8]} in {name}, but the resume text was not typed (herdr-deliver {rc}); next wake")
+        shown = ""
+        if not c.execute("SELECT 1 FROM events WHERE session_id=? AND type='wake-nobox-screen'", (sid,)).fetchone():
+            # first time: keep the end of the blocking screen, to read it later (2026-12-03)
+            tail = [l.rstrip() for l in place_screen(SERVER_LABEL, name).splitlines() if l.strip()][-15:]
+            shown = "\n".join(tail)[-1500:]
+            with c:
+                event(c, sid, "wake-nobox-screen", {"place": name, "rc": rc, "screen": shown})
+        log_change(f"wake-nobox:{sid}", f"started {sid[:8]} in {name}, but the resume text was not typed (herdr-deliver {rc}); next wake"
+                                       + (f"; screen:\n{shown}" if shown else ""))
         wake_no_box_note(c, sid, name, rows)
         return False, f"{sid} runs in {name} on {SERVER_LABEL}, but its box is not free (herdr-deliver {rc}); next wake types it"
     label = "☁️"  # herdr-renumber adds the position number
@@ -4861,7 +4869,8 @@ QUESTION_LABELS = ("Resume from summary", "Resume full session as-is", "Start a 
 START_QUESTION_CARD_S = 6 * 3600  # s: at most one Polar card per session and question in this time (told_at)
 CARD_RETRY_S = 600                # s before a card that Polar did not take is tried again
 QUESTION_OPTION = re.compile(r"^[\s│|]*(❯)?\s*(?:\d+\.\s+)?(.*?)[\s│|]*$")
-QUESTION_WORDS = {"trust": "the folder trust question", "question": "a start question"}
+QUESTION_WORDS = {"trust": "the folder trust question", "question": "a start question",
+                  "exit-menu": "the exit menu (background work)"}
 
 
 def question_kind(out):
@@ -4902,6 +4911,63 @@ def limit_menu(out):
     if not rows or rows[0].group(2) != LIMIT_MENU_FIRST or not any(m.group(1) for m in rows):
         return False
     return any("esc to cancel" in l.lower() for l in lines[at[-1] + 2:at[-1] + 7])
+
+
+# /exit in a session with a background shell opens a third menu («Background work is running»). A session
+# sat at it for hours after a quota restart, until a person pressed Escape. Escape = «Stay»: nothing stops.
+BG_EXIT_TITLE = "Background work is running"
+BG_EXIT_STOP = "Exit and stop tasks"
+BG_EXIT_LIST = "The following will stop when you exit:"
+
+
+def _bg_exit_lines(out):
+    """(lines, at, options): the non-empty rows, the index of the last title row, the QUESTION_OPTION matches of the
+    rows after the list. (None, None, None) when the menu is not on this screen."""
+    out = out or ""
+    if BG_EXIT_TITLE not in out or BG_EXIT_STOP not in out or has_input_box(out):
+        return None, None, None
+    lines = [l for l in out.splitlines() if l.strip()]
+    at = [i for i, l in enumerate(lines) if " ".join(l.strip(" │|").split()) == BG_EXIT_TITLE]
+    if not at:
+        return None, None, None
+    rest = lines[at[-1] + 1:at[-1] + 16]
+    hint = next((i for i, l in enumerate(rest) if "esc to cancel" in l.lower()), None)
+    if hint is None:
+        return None, None, None
+    rows = [QUESTION_OPTION.match(l) for l in rest[:hint]]
+    if not any(re.match(r"^\d+\.\s+Exit and stop tasks\b", (m.group(0).strip(" │|❯").strip())) for m in rows if m):
+        return None, None, None
+    return lines, at[-1], rest[:hint]
+
+
+def background_exit_menu(out):
+    """Claude Code's «Background work is running» menu (after /exit) is open on this screen: no input box, the title
+    row, an «Exit and stop tasks» option row and the «Esc to cancel» hint. The cursor «❯» may be on any row."""
+    return _bg_exit_lines(out)[0] is not None
+
+
+def background_exit_tasks(out):
+    """The background task lines of the menu (between «The following will stop when you exit:» and the options)."""
+    _, _, rest = _bg_exit_lines(out)
+    tasks = []
+    for l in rest or []:
+        t = " ".join(l.strip(" │|").split())
+        if t == BG_EXIT_LIST:
+            continue
+        if re.match(r"^(?:❯\s*)?\d+\.\s", t):
+            break
+        tasks.append(t)
+    return tasks
+
+
+def background_exit_cursor(out):
+    """The number of the option row that has the cursor «❯» in the menu, or None (no menu, or no cursor visible)."""
+    _, _, rest = _bg_exit_lines(out)
+    for l in rest or []:
+        m = re.match(r"^[\s│|]*❯\s*(\d+)\.", l)
+        if m:
+            return int(m.group(1))
+    return None
 
 
 # «You've reached your Fable limit» (weekly limit of one model) opens another menu: «❯ Switch to Opus 5.5 and continue»
@@ -5049,7 +5115,7 @@ def refused_marks(c, sid):
     """{refused_at: {type: at}} of the sweep's own events for `sid` (refused-exit, refused-restart, refused-skip)."""
     out = {}
     for r in c.execute("SELECT at, type, data FROM events WHERE session_id=? AND type IN "
-                       "('refused-exit', 'refused-restart', 'refused-skip') AND at>=?",
+                       "('refused-exit', 'refused-exit-menu', 'refused-restart', 'refused-skip') AND at>=?",
                        (sid, ago_s(2 * REFUSED_MAX_AGE))):
         try:
             key = (json.loads(r["data"] or "{}") or {}).get("refused_at")
@@ -5100,6 +5166,38 @@ def restart_desk(c, sid, s, t_r, mark):
     return rc == 0
 
 
+def answer_exit_menu(c, sid, place, t_r):
+    """The planned /exit of a refused session met «Background work is running»: choose «1. Exit and stop tasks» (the
+    session restarts at once, and a background shell cannot follow it; option 2 would leave a second copy alive).
+    The cursor is moved to row 1 with Up, then Enter. No key when the menu is not on the screen or shows no cursor.
+    Records refused-exit-menu with the task lines. True when the key went out."""
+    out = place_screen(SERVER_LABEL, place)
+    row = background_exit_cursor(out)
+    if row is None:
+        return False
+    keys = ["Up"] * (row - 1) + ["Enter"]
+    if not all(press_key(SERVER_LABEL, place, k) for k in keys):
+        return False
+    tasks = background_exit_tasks(out)
+    with c:
+        event(c, sid, "refused-exit-menu", {"refused_at": t_r, "place": place, "tasks": tasks})
+    log_line(f"{sid[:8]} ({place}): exit menu (background work); chose «Exit and stop tasks»: {'; '.join(tasks)[:300]}")
+    return True
+
+
+def stopped_shells_text(c, sid, t_r):
+    """One Spanish sentence for the restart text: the background shells that the restart stopped. '' when none."""
+    for r in c.execute("SELECT data FROM events WHERE session_id=? AND type='refused-exit-menu' ORDER BY at DESC", (sid,)):
+        try:
+            d = json.loads(r["data"] or "{}") or {}
+        except ValueError:
+            continue
+        if d.get("refused_at") == t_r and d.get("tasks"):
+            return (" El reinicio detuvo los procesos en segundo plano de la sesión: " + "; ".join(d["tasks"])[:500] +
+                    ". Si todavía los necesitas, vuelve a iniciarlos.")
+    return ""
+
+
 def refused_restart_sweep(c):
     """server: restart the live sessions that Anthropic refused, after the router switched the account. A
     session is a candidate only when ALL hold: a «refused» event (StopFailure hook) newer than its process start;
@@ -5146,11 +5244,13 @@ def refused_restart_sweep(c):
             if resumed >= REFUSED_RESUMES_PER_PULL or (budget and recent_resumes(c) >= budget):
                 pending += 1  # the next pull resumes it
                 continue
-            out = deliver(c, sid, OLD_LIMIT_WAKE_TEXT if refused_error(s) == "old_account_limit" else REFUSED_WAKE_TEXT,
-                          ref=f"refused-restart:{t_r}", source="agent-bus")
+            wake = OLD_LIMIT_WAKE_TEXT if refused_error(s) == "old_account_limit" else REFUSED_WAKE_TEXT
+            out = deliver(c, sid, wake + stopped_shells_text(c, sid, t_r), ref=f"refused-restart:{t_r}", source="agent-bus")
             resumed += 1
             mark(sid, "refused-restart", t_r, outcome=out[:300])
             done.append(label(sid, s) + ("" if "ok: " in out else " (reanudación en cola)"))
+        elif "refused-exit-menu" not in m and not closed and answer_exit_menu(c, sid, row_text(s, "tmux") or "", t_r):
+            pending += 1  # the exit menu got its one answer: the next pull looks for the end
         elif older_than(exit_at, REFUSED_EXIT_WAIT):
             mark(sid, "refused-skip", t_r, why="no-close")
             notdone.append(f"{label(sid, s)}: no se cerró {REFUSED_EXIT_WAIT // 60} min después de /exit")
@@ -5463,6 +5563,8 @@ def question_on_place(c, sid, host, place, about):
     out = place_screen(host, place)
     kind = question_kind(out)
     server = (host or "local") == SERVER_LABEL
+    if not kind and background_exit_menu(out):
+        return "exit-menu", ""  # no start-question card: the delivery path presses Escape, the stuck card follows
     if not kind or (not server and pane_claude(place) is False):
         return None, ""
     where = f"la sesión «{clip_text(about, 60)}»"
@@ -5474,6 +5576,35 @@ def question_on_place(c, sid, host, place, about):
     if card == "new":
         log_line(f"{QUESTION_WORDS[kind]} of {sid[:8]} in {place}: the owner has a card")
     return kind, card
+
+
+EXIT_MENU_RETRY_S = 1800  # s: a second exit menu this soon after our Escape is not cancelled again (stuck card instead)
+
+
+def exit_planned(c, sid):
+    """The refused-restart sweep has a /exit of this session that is not closed out yet (no restart, no skip)."""
+    for t_r, m in refused_marks(c, sid).items():
+        if "refused-exit" in m and not ({"refused-restart", "refused-skip"} & set(m)):
+            return True
+    return False
+
+
+def cancel_exit_menu(c, sid, host, place, did):
+    """«Background work is running» holds a place and no /exit of ours is pending: press Escape once («Stay»: nothing
+    stops) and record exit-menu-cancelled. False when no such menu is on the screen, the sweep owns it, Escape was
+    pressed for it in the last EXIT_MENU_RETRY_S (the stuck card follows), or the key failed."""
+    if not background_exit_menu(place_screen(host, place)) or exit_planned(c, sid):
+        return False
+    last = c.execute("SELECT at FROM events WHERE session_id=? AND type='exit-menu-cancelled' ORDER BY at DESC LIMIT 1",
+                     (sid,)).fetchone()
+    if last and not older_than(last["at"], EXIT_MENU_RETRY_S):
+        return False
+    if not press_key(host, place, "Escape"):
+        return False
+    with c:
+        event(c, sid, "exit-menu-cancelled", {"delivery": did, "place": place})
+    log_line(f"{sid[:8]}: exit menu (background work) in {place}; Escape (Stay)")
+    return True
 
 
 def note_question_after_deliver(c, sid, host, place):
@@ -6941,6 +7072,8 @@ def _delivery_try(c, d, again=False):
     # 5 (or any other code): no Claude Code input box on screen. A menu or a question goes away; a gone place does not.
     alive = place_alive(host, place)
     key = answer_limit_screen(host, place) if alive else ""
+    if alive and not key:
+        cancel_exit_menu(c, sid, host, place, did)  # Escape once; the code below runs as before
     if key == "model":
         card = tell_model_limit(c, sid, s["title"] or sid[:8], place, host)
         return False, (f"queued {did}: «You've reached your … limit» holds {place}; no key; " +
