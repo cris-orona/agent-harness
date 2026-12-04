@@ -133,7 +133,8 @@ class LimitMenuStrictTest(MenuTest):
         self.keys.clear()
         self.assertEqual(self.answer(MODEL), 'opus')
         self.assertEqual(self.keys, ['Enter'])
-        self.assertTrue(bus.limit_menu(LIMIT + '[task-wa:0.0] 0:claude*  "server" 10:02 30-Nov-26\n'))
+        # capture-pane -p has no status bar: any line after the hint, a tmux-bar look-alike too, is not the menu
+        self.assertFalse(bus.limit_menu(LIMIT + '[task-wa:0.0] 0:claude*  "server" 10:02 30-Nov-26\n'))
 
     def test_quoted_model_limit_menu_above_a_permission_prompt(self):
         self.no_key(MODEL + PERMISSION)

@@ -1688,7 +1688,7 @@ class LimitMenuTest(DeliverBase):
 
     def test_the_real_screen_is_the_menu_and_a_quote_or_another_menu_is_not(self):
         self.assertTrue(bus.limit_menu(LIMIT_MENU))
-        self.assertTrue(bus.limit_menu(LIMIT_MENU + '[task-59d20:2.1.331*            "x" 17:31 23-Nov-26\n'))  # tmux bar
+        self.assertFalse(bus.limit_menu(LIMIT_MENU + '[task-59d20:2.1.331*            "x" 17:31 23-Nov-26\n'))  # no bar in -p
         self.assertFalse(bus.limit_menu(LIMIT_MENU_GONE))
         self.assertFalse(bus.limit_menu(''))
         self.assertFalse(bus.limit_menu(None))

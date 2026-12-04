@@ -5298,21 +5298,18 @@ def limit_menu(out):
     return limit_menu_rows(out) is not None
 
 
-# A tmux status bar line (when a capture has one) may follow a menu's hint: «[task-59d20:2.1.331*  "x" 17:31 23-Nov-26».
-TMUX_BAR = re.compile(r"^\[[\w.-]+:[\d.]+\S*\s.*\d{1,2}:\d{2} \d{1,2}-[A-Za-z]{3}-\d{2}\s*$")
 MENU_ROW = re.compile(r"^[\s│|]*(❯)?\s*(\d+)\.\s+(\S.*?)[\s│|]*$")  # a numbered option row, cursor or not
 
 
 def _menu_tail(out):
-    """The non-blank lines of `out` when it has no input box and its last non-blank line (a tmux bar not counted)
-    is the hint «Enter to confirm · Esc to cancel». Else None. The hint as the LAST line is what ties a menu to the
-    bottom of the screen: a quoted menu has other lines (the live prompt, a box) after its hint."""
+    """The non-blank lines of `out` when it has no input box and its last non-blank line is the hint «Enter to
+    confirm · Esc to cancel». Else None. The hint as the LAST line is what ties a menu to the bottom of the screen: a
+    quoted menu has other lines (the live prompt, a box) after its hint. `tmux capture-pane -p` gives no status bar,
+    so no line of any kind may follow the hint."""
     out = out or ""
     if has_input_box(out):
         return None
     lines = [l for l in out.splitlines() if l.strip()]
-    if lines and TMUX_BAR.match(lines[-1].strip()):
-        lines = lines[:-1]
     if not lines:
         return None
     hint = lines[-1].strip(MENU_GLYPHS).lower()
@@ -5324,7 +5321,7 @@ def _menu_tail(out):
 def limit_menu_rows(out):
     """The option rows [(cursor?, label)] of the «What do you want to do?» limit menu when it is the open menu at the
     bottom of the screen, else None. Strict, like chrome_menu_cursor:
-    - no input box; the last non-blank line is the hint «Enter to confirm · Esc to cancel» (a tmux bar may follow);
+    - no input box; the last non-blank line is the hint «Enter to confirm · Esc to cancel»;
     - the line just before the rows is the last line whose text IS the title «What do you want to do?»;
     - every line between the title and the hint is a numbered option row (2 to 4 rows; the 2nd and 3rd row texts
       change with the reset time and the plan), and row 1 is «Stop and wait for limit to reset»;
@@ -5424,7 +5421,7 @@ def model_limit_rows(out):
     """The option rows [(cursor?, label)] of the «You've reached your <model> limit» menu when it is the open menu at
     the bottom of the screen, else None. Strict, like chrome_menu_cursor (review 2026-12-03: a quoted menu above an
     open «Do you want to proceed? ❯ 1. Yes» got Enter, which approved the permission):
-    - no input box; the last non-blank line is the hint «Enter to confirm · Esc to cancel» (a tmux bar may follow);
+    - no input box; the last non-blank line is the hint «Enter to confirm · Esc to cancel»;
     - the title is the last line whose text IS «You've reached your <model> limit»;
     - between the title and the hint: at most MODEL_LIMIT_BODY_MAX text lines (no cursor, no numbered row), then
       only option rows up to the hint, at least 2, each of a known form («Switch to <model> and continue», «Continue
