@@ -3231,7 +3231,7 @@ def ci_status(repo, n):
     return None
 
 
-POLAR_OPEN = ("pending", "shown")
+POLAR_OPEN = ("pending", "shown", "sending")  # Polar states of a card with no answer yet ("sending": on its way)
 
 
 def polar_state_known(st):

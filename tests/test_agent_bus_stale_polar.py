@@ -185,6 +185,16 @@ class LongWaitCard(StalePolarWaits):
                                           discard_fn=lambda pid: None), 0, bad)
             self.assertEqual(self.state("a", "task"), (None, None), bad)
 
+    def test_card_still_sending_keeps_the_wait(self):
+        self.wait("a", "time", "2099-01-01T00:00:00Z")
+        self.wait("a", "task", "longwait:aaaaaaaaaaaa")
+        self.wait("s", "polar", "bbbbbbbbbbbb")
+        table = {"aaaaaaaaaaaa": ("sending", None, None), "bbbbbbbbbbbb": ("sending", "2026-11-23T09:00:00Z", None)}
+        self.assertEqual(self.bus.due(self.c, followups="", polar_fn=self.cards(table), discard_fn=lambda pid: None), 0)
+        self.assertEqual(self.state("a", "task"), (None, None))  # not cancelled while Polar still sends the card
+        self.assertEqual(self.state("s", "polar"), (None, None))
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='wait-cancel'").fetchone()[0], 0)
+
     def test_open_card_of_an_ended_park_is_withdrawn(self):
         from datetime import datetime, timezone
         with self.c:
