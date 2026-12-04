@@ -1098,7 +1098,13 @@ class TextTableTest(unittest.TestCase):
 
     def test_unknown_language_is_english(self):
         bus.LANG = 'fr'
-        self.assertEqual(bus.txt('two_copies_title'), 'Two copies of one session: ')
+        self.assertEqual(bus.txt('copy_closed_title'), 'Laptop copy closed: ')
+
+    def test_copy_closed_body_names_the_folder(self):
+        bus.LANG = 'es'
+        body = bus.txt('copy_closed_body', where='~/work/x')
+        self.assertIn('~/work/x', body)
+        self.assertIn(bus.SERVER_LABEL, body)
 
     def test_every_language_has_every_key(self):
         self.assertEqual(set(bus.TEXTS['en']), set(bus.TEXTS['es']))
@@ -4059,6 +4065,31 @@ class ClientHookStageTest(BusBase):
         os.utime(stamp, (old, old))
         self.assertEqual(self.run_hook(p), [(A, {'wait_close': 0, 'live': True})])
 
+    def test_taken_over_copy_stops_its_turn(self):
+        os.environ['AGENT_BUS_CLIENT_DIR'] = os.path.join(self.tmp.name, 'client')
+        self.addCleanup(os.environ.pop, 'AGENT_BUS_CLIENT_DIR', None)
+        bus.mark_taken_over(A, 'w1:p1')
+        out = io.StringIO()
+        with mock.patch.object(bus, 'laptop_fields', lambda p: {'pane': 'w1:p1'}), \
+                mock.patch.object(sys, 'stdout', out):
+            calls = self.run_hook_raw({'hook_event_name': 'PostToolUse', 'session_id': A})
+        self.assertEqual(json.loads(out.getvalue())['continue'], False)
+        self.assertEqual(calls, [])  # no stage of a copy that stops
+        out = io.StringIO()
+        with mock.patch.object(bus, 'laptop_fields', lambda p: {'pane': 'w2:p2'}), \
+                mock.patch.object(sys, 'stdout', out):
+            self.run_hook_raw({'hook_event_name': 'Stop', 'session_id': A})  # a later resume in another pane
+        self.assertEqual(out.getvalue(), '')
+
+    def run_hook_raw(self, payload):
+        calls = []
+        with mock.patch.object(bus, 'spawn_stage', lambda sid, **k: calls.append((sid, k))), \
+                mock.patch.object(bus, 'outbox_append', lambda rec: None), \
+                mock.patch.object(bus, 'kick_flush', lambda: None), \
+                mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(payload))):
+            bus.client_hook([])
+        return calls
+
     def test_replayed_server_line_does_not(self):
         self.assertEqual(self.run_hook({'hook_event_name': 'SessionEnd', 'session_id': A}, ['--host', 'server']), [])
         self.assertEqual(self.run_hook({'hook_event_name': 'Stop', 'session_id': A}, ['--host', 'server']), [])
@@ -4385,6 +4416,9 @@ class ReapTakenOverTest(BusBase):
             p.start()
             self.addCleanup(p.stop)
         self.f = os.path.join(self.tmp.name, 't.jsonl')
+        p = mock.patch.dict(os.environ, {'AGENT_BUS_CLIENT_DIR': os.path.join(self.tmp.name, 'client')})
+        p.start()
+        self.addCleanup(p.stop)
 
     def tfile(self):
         if self.tsize is None:
@@ -4441,32 +4475,46 @@ class ReapTakenOverTest(BusBase):
         self.assertEqual(bus.reap_taken_over(self.c, agents=[self.ag('z' * 8)]), [])
         self.assertEqual((self.closed, self.notices), ([], []))
 
-    def test_working_copy_gives_two_copies_and_one_notice(self):
+    def test_working_copy_is_stopped_with_one_card_that_names_the_folder(self):
+        # race 3: server could not reach the laptop, the laptop was fine and went on; at reconnect the bus has
+        # a taken-over event: the laptop copy stops, also mid-turn, and its folder stays as it is
         self.taken()
-        self.assertEqual(bus.reap_taken_over(self.c, agents=[self.ag(status='working')]), [])
-        self.assertEqual(self.closed, [])
-        self.assertEqual(len(self.events('two-copies')), 1)
+        with self.c:
+            self.c.execute("UPDATE sessions SET cwd=?, title='Mi tarea' WHERE session_id=?", ('/w/demo', A))
+        self.assertEqual(bus.reap_taken_over(self.c, agents=[self.ag(status='working')]), [A])
+        self.assertEqual(self.closed, [('tab', 'close', 't-w1:p1')])
         self.assertEqual(len(self.notices), 1)
         self.assertEqual(self.notices[0][1], A)
+        ev = json.loads(self.events('laptop-copy-closed')[0]['data'])
+        self.assertTrue(ev['used'])
+        self.assertTrue(bus.taken_over_here(A, 'w1:p1'))
+        self.assertFalse(bus.taken_over_here(A, 'w9:p9'))
         bus.reap_taken_over(self.c, agents=[self.ag(status='working')])
-        self.assertEqual(len(self.notices), 1)
-        self.assertEqual(len(self.events('two-copies')), 1)
+        self.assertEqual((len(self.notices), len(self.closed)), (1, 1))
 
-    def test_size_differs_gives_two_copies(self):
+    def test_card_names_the_laptop_folder(self):
+        self.taken()
+        bodies = []
+        with mock.patch.object(bus, 'laptop_polar_notice', lambda t, b, sid: bodies.append(b) or True), \
+                mock.patch.object(bus, 'stage_of', lambda s: {'size': self.SIZE, 'cwd': '/w/demo'}):
+            bus.reap_taken_over(self.c, agents=[self.ag(status='working')])
+        self.assertIn('/w/demo', bodies[0])
+
+    def test_size_differs_is_stopped_with_one_card(self):
         self.taken()
         self.tsize = self.SIZE + 5
-        self.assertEqual(bus.reap_taken_over(self.c, agents=[self.ag()]), [])
-        self.assertEqual(self.closed, [])
+        self.assertEqual(bus.reap_taken_over(self.c, agents=[self.ag()]), [A])
+        self.assertEqual(len(self.closed), 1)
         self.assertEqual(len(self.notices), 1)
         bus.reap_taken_over(self.c, agents=[self.ag()])
         self.assertEqual(len(self.notices), 1)
 
-    def test_missing_transcript_gives_two_copies(self):
+    def test_missing_transcript_is_stopped_with_one_card(self):
         self.taken()
         self.tsize = None
         bus.reap_taken_over(self.c, agents=[self.ag()])
         self.assertEqual(len(self.notices), 1)
-        self.assertEqual(self.closed, [])
+        self.assertEqual(len(self.closed), 1)
 
     def test_no_tab_found_still_logs_event(self):
         self.taken()
@@ -4519,6 +4567,215 @@ class TakeOverTest(BusBase):
         self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='taken-over'").fetchone()[0], 0)
 
 
+class LostTakeoverTest(DeliverBase):
+    """Slice 3: with no laptop heartbeat for laptop_lost_s(), server takes over the working staged laptop sessions."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ['AGENT_BUS_ROLE'] = 'server'
+        self.cards = []
+        p = mock.patch.object(bus, 'polar_notice', lambda t, b, sid, silent=True: self.cards.append((t, b, sid)) or True)
+        p.start()
+        self.addCleanup(p.stop)
+        self.tfile = os.path.join(self.tmp.name, 't.jsonl')
+        Path(self.tfile).write_text('{"type":"user"}\n')
+        self.stage = {'ok': True, 'seen': minutes_ago(25), 'cwd': '/w/demo', 'path': self.tfile,
+                      'size': os.path.getsize(self.tfile), 'repos': []}
+        self.set_session(A, host='local', pane='w4:p1', title='Tarea A', stage=json.dumps(self.stage),
+                         last_seen=minutes_ago(20), last_event='PostToolUse', ended_at=None, parked_at=None)
+        self.set_session(B, host='server')
+        self.moves = True
+        self.during_wake = None
+
+        def wake(c, n=2, only=None, **kw):
+            if self.during_wake:
+                self.during_wake()
+            res = self.fake_wake(c, n, only, **kw)
+            if self.moves:
+                self.set_session(only, host='server')
+            return res
+        bus.wake = wake
+        self.lost()
+
+    def lost(self, minutes=20):
+        with self.c:
+            self.c.execute("DELETE FROM machines")
+            self.c.execute("INSERT INTO machines(name, seen) VALUES('laptop', ?)", (minutes_ago(minutes),))
+
+    def s(self, sid=A):
+        return self.c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
+
+    def evs(self, typ, sid=A):
+        return [json.loads(r['data'] or '{}') for r in
+                self.c.execute("SELECT data FROM events WHERE session_id=? AND type=?", (sid, typ))]
+
+    def assertStaysValid(self):
+        s = self.s()
+        self.assertEqual((s['host'], s['ended_at'], s['parked_at']), ('local', None, None))
+        self.assertEqual(json.loads(s['stage'])['seen'], self.stage['seen'])
+        self.assertEqual(self.c.execute("SELECT count(*) FROM waits WHERE session_id=? AND cancelled_at IS NULL",
+                                        (A,)).fetchone()[0], 0)
+
+    def test_lost_s_default_env_and_floor(self):
+        with mock.patch.dict(os.environ, {'AGENT_BUS_LAPTOP_LOST_S': ''}):
+            self.assertEqual(bus.laptop_lost_s(), 900)
+        with mock.patch.dict(os.environ, {'AGENT_BUS_LAPTOP_LOST_S': '1200'}):
+            self.assertEqual(bus.laptop_lost_s(), 1200)
+        with mock.patch.dict(os.environ, {'AGENT_BUS_LAPTOP_LOST_S': '60'}):
+            self.assertEqual(bus.laptop_lost_s(), bus.LAPTOP_AWAY_S)
+        with mock.patch.dict(os.environ, {'AGENT_BUS_LAPTOP_LOST_S': 'x'}):
+            self.assertEqual(bus.laptop_lost_s(), 900)
+
+    def test_mid_turn_session_moves_with_one_card(self):
+        out = bus.take_over_lost(self.c)
+        self.assertEqual(len(out), 1, out)
+        self.assertTrue(out[0].startswith('moved: '), out)
+        self.assertEqual(self.s()['host'], 'server')
+        self.assertEqual(self.wake_calls, [(1, A)])
+        ev = self.evs('taken-over')
+        self.assertEqual((ev[0]['reason'], ev[0]['work'], ev[0]['pane']), ('laptop-lost', 'mid-turn', 'w4:p1'))
+        w = self.c.execute("SELECT * FROM waits WHERE session_id=?", (A,)).fetchone()
+        text = json.loads(w['met_by'])['summary']
+        for part in ('The laptop went away at', 'last turn was cut', 'agent-bus note', 'git status', 'polar handoff'):
+            self.assertIn(part, text)
+        self.assertEqual(len(self.cards), 1)
+        self.assertIn('Tarea A', self.cards[0][1])
+        self.assertIn('/w/demo', self.cards[0][1])
+        self.assertEqual(bus.take_over_lost(self.c), [])
+        self.assertEqual(len(self.cards), 1)
+
+    def test_uses_the_real_wake_path(self):
+        bus.wake = self.saved['wake']
+        moved = []
+
+        def wake_one(c, sid, s, ws, *a, **k):
+            self.assertTrue(bus.staged_ok(s))  # the takeover made its stage the last activity
+            moved.append(sid)
+            self.set_session(sid, host='server')
+            return True, 'x'
+        bus._wake_one = wake_one
+        bus.take_over_lost(self.c)
+        self.assertEqual(moved, [A])
+        self.assertEqual(self.s()['host'], 'server')
+
+    def test_idle_session_stays(self):
+        self.set_session(A, last_event='Stop')
+        self.assertEqual(bus.take_over_lost(self.c), [])
+        self.assertEqual((self.wake_calls, self.cards), ([], []))
+        self.assertIsNone(self.s()['ended_at'])
+
+    def test_met_wait_or_queued_message_is_work(self):
+        self.set_session(A, last_event='Stop')
+        self.add_wait(A, 'task', 't1', met=True)
+        bus.take_over_lost(self.c)
+        self.assertEqual(self.evs('taken-over')[0]['work'], 'a met wait')
+        self.set_session(B, host='local', last_event='Stop', stage=json.dumps(self.stage), last_seen=minutes_ago(20),
+                         ended_at=None, parked_at=None)
+        bus.delivery_add(self.c, B, 'hello')
+        self.lost(21)  # a new loss
+        bus.take_over_lost(self.c)
+        self.assertEqual(self.evs('taken-over', B)[0]['work'], 'a queued message')
+
+    def test_not_staged_stays_and_the_card_says_why(self):
+        self.set_session(A, stage=json.dumps({'ok': False, 'why': 'browser use'}))
+        out = bus.take_over_lost(self.c)
+        self.assertIn('stays on the laptop', out[0])
+        self.assertEqual(self.wake_calls, [])
+        self.assertEqual(len(self.cards), 1)
+        self.assertIn('browser use', self.cards[0][1])
+        self.assertEqual(self.s()['host'], 'local')
+
+    def test_old_sessions_and_server_sessions_are_not_candidates(self):
+        self.set_session(A, last_seen=minutes_ago(9 * 60))
+        self.assertEqual(bus.take_over_lost(self.c), [])
+        self.assertEqual(self.wake_calls, [])
+
+    def test_race1_laptop_back_just_before_lost_time(self):
+        self.lost(14)  # away, not lost
+        self.assertEqual(bus.take_over_lost(self.c), [])
+        self.assertEqual((self.wake_calls, self.cards), ([], []))
+
+    def test_race1_laptop_back_while_the_tick_runs(self):
+        real = bus.lost_work
+
+        def back(c, s):
+            self.lost(0)  # the heartbeat comes between the read and the write
+            return real(c, s)
+        with mock.patch.object(bus, 'lost_work', back):
+            out = bus.take_over_lost(self.c)
+        self.assertIn('the laptop is back', out[0])
+        self.assertStaysValid()
+        self.assertEqual(self.wake_calls, [])
+
+    def test_race2_laptop_back_while_move_staged_runs(self):
+        bus.wake = self.saved['wake']
+        bus._wake_one = self.saved['_wake_one']
+
+        def prepare(repos, before_each=None):
+            # the laptop returns: its hook touches the row (last_seen up, ended_at cleared) during the prepare
+            bus.touch(self.c, A, bus.now())
+            return True, None
+        with mock.patch.object(bus, 'prepare_repos', prepare):
+            out = bus.take_over_lost(self.c)
+        self.assertTrue(out[0].startswith('failed: '), out)
+        s = self.s()
+        self.assertEqual((s['host'], s['ended_at'], s['parked_at']), ('local', None, None))
+        self.assertEqual(self.tmux_calls, [])
+        self.assertEqual(len(self.evs('lost-takeover-failed')), 1)
+        self.assertEqual(len(self.cards), 1)
+        self.assertIn('No pasaron', self.cards[0][1])
+
+    def test_race4_failed_takeover_keeps_the_session_valid(self):
+        self.moves = False
+        self.wake_res = ['failed: ssh/tmux failed on server']
+        out = bus.take_over_lost(self.c)
+        self.assertIn('ssh/tmux failed', out[0])
+        self.assertStaysValid()
+        self.assertEqual(len(self.evs('lost-takeover-failed')), 1)
+        self.assertEqual(len(self.cards), 1)
+        self.assertIn('ssh/tmux failed', self.cards[0][1])
+        self.assertIn('0 de 1', self.cards[0][0])
+        # the laptop copy goes on normally when the laptop returns
+        bus.hook(json.dumps({'hook_event_name': 'UserPromptSubmit', 'session_id': A}), pre={'pane': 'w4:p1'}, c=self.c)
+        s = self.s()
+        self.assertEqual((s['host'], s['ended_at'], s['last_event']), ('local', None, 'UserPromptSubmit'))
+        self.assertEqual(bus.take_over_lost(self.c), [])  # one try per loss
+
+    def test_race4_exception_in_the_wake_goes_back(self):
+        def boom():
+            raise RuntimeError('disk full')
+        self.during_wake = boom
+        out = bus.take_over_lost(self.c)
+        self.assertIn('disk full', out[0])
+        self.assertStaysValid()
+
+    def test_budget_full_waits_for_the_next_tick_and_one_card(self):
+        os.environ['AGENT_BUS_RESUME_BUDGET'] = '1'
+        self.addCleanup(os.environ.__setitem__, 'AGENT_BUS_RESUME_BUDGET', '0')
+        with self.c:
+            self.c.execute("INSERT INTO events VALUES(?,?,?,?)", (bus.now(), B, 'wake', '{}'))
+        out = bus.take_over_lost(self.c)
+        self.assertIn('later:', out[0])
+        self.assertEqual((self.wake_calls, self.cards), ([], []))
+        self.assertIsNone(self.s()['ended_at'])
+        with self.c:
+            self.c.execute("DELETE FROM events WHERE type='wake'")
+        bus.take_over_lost(self.c)
+        self.assertEqual(self.s()['host'], 'server')
+        self.assertEqual(len(self.cards), 1)
+
+    def test_hook_records_the_last_turn_event(self):
+        for ev in ('UserPromptSubmit', 'PostToolUse', 'Stop'):
+            bus.hook(json.dumps({'hook_event_name': ev, 'session_id': B, 'tool_name': 'Read'}), host='server',
+                     c=self.c)
+            self.assertEqual(self.s(B)['last_event'], ev)
+
+    def test_pull_runs_it_on_the_server(self):
+        out = bus.pull(self.c)
+        self.assertTrue(any(x.startswith('moved: ') for x in out), out)
+        self.assertEqual(self.s()['host'], 'server')
+
+
 class TakeoverDeliveryTest(DeliverBase):
     STAGE = json.dumps({'ok': True, 'seen': '9999', 'cwd': '/w', 'path': '/p', 'size': 1, 'repos': []})
 
@@ -4544,7 +4801,7 @@ class TakeoverDeliveryTest(DeliverBase):
         with self.c:
             self.c.execute("DELETE FROM machines")
             self.c.execute("INSERT INTO machines(name, seen) VALUES('laptop', ?)",
-                           (minutes_ago(30 if on else 0),))
+                           (minutes_ago(12 if on else 0),))  # away (10 min), not lost (15 min)
 
     def queue(self, age_s=300, **kw):
         did, _ = bus.delivery_add(self.c, A, 'hello', **kw)

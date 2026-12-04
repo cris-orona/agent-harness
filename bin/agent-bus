@@ -514,6 +514,7 @@ def connect():
                        ("deliveries", "place TEXT"), ("deliveries", "live_only INTEGER DEFAULT 0"),
                        ("deliveries", "channel TEXT"), ("deliveries", "kind TEXT"),
                        ("sessions", "stage TEXT"),
+                       ("sessions", "last_event TEXT"),
                        ("initiatives", "progress_done INTEGER"), ("initiatives", "progress_doing INTEGER"),
                        ("initiatives", "progress_total INTEGER"), ("initiatives", "progress_at TEXT"),
                        ("initiatives", "progress_by TEXT")):
@@ -1034,6 +1035,12 @@ def client_hook(argv):
         pre = laptop_fields(p) if not flag(argv, "--host") else None  # --host: a replayed server line
     outbox_append({"kind": "hook", "raw": raw, "pre": pre, "args": argv})
     kick_flush()
+    if not label and pre is not None and isinstance(p, dict) and taken_over_here(p.get("session_id"), pre.get("pane")):
+        # the server runs this session now: this laptop copy stops (never two copies at work)
+        sys.stdout.write(json.dumps({"continue": False, "stopReason": f"This session runs on {SERVER_LABEL} now (taken over "
+                                     "while the laptop was away). This laptop copy stops; its folder stays as it is."}))
+        sys.stdout.flush()
+        return
     if not label and pre is not None and isinstance(p, dict):
         ev, sid = p.get("hook_event_name"), p.get("session_id")
         if ev == "SessionEnd":
@@ -2002,6 +2009,10 @@ def move_cleared(c, sid, p, host, place, t):
     return o
 
 
+TURN_EVENTS = ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "StopFailure")
+MID_TURN_EVENTS = ("UserPromptSubmit", "PostToolUse")
+
+
 def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
     """Handle one Claude hook payload. host set and not this machine = replayed from server: cwd and
     transcript_path are server paths, so nothing is read from this disk. pre: laptop_fields() of a laptop
@@ -2035,6 +2046,8 @@ def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
         except Exception as e:
             log_line(f"overlap resolve: {e}")
     with c:
+        if ev in TURN_EVENTS:  # mid-turn = the last one is UserPromptSubmit or PostToolUse (a lost laptop, slice 3)
+            c.execute("UPDATE sessions SET last_event=? WHERE session_id=?", (ev, sid))
         if ev == "StopFailure":  # a refused login: refused_restart_sweep restarts the process after a switch
             if p.get("error") in REFUSED_ERRORS:
                 c.execute("INSERT INTO events VALUES(?,?,?,?)",
@@ -5649,10 +5662,11 @@ LANG = (os.environ.get("AGENT_BUS_LANG") or "en").strip().lower()
 TEXTS = {
     "en": {
         "attach_line": "- Where: its ☁️ tab, if your laptop opened it. Or run `ssh -t {host} tmux attach -t {place}`.",
-        "two_copies_title": "Two copies of one session: ",
-        "two_copies_body": "The server took this session while the laptop did not answer, but its laptop copy "
-                           "was used afterwards. I did not close the laptop tab. Decide which one stays and close "
-                           "the other.",
+        "copy_closed_title": "Laptop copy closed: ",
+        "copy_closed_body": "The server took this session while the laptop did not answer, and its laptop copy "
+                            "kept working. So that there are never two copies, I closed the laptop one. What it did "
+                            "after the last saved point is in the laptop folder {where} (I did not touch it) and in "
+                            "its laptop history. The session goes on on the server.",
         "took_over_title": "Continues on the server: ",
         "took_over_body": "The laptop did not answer (lid closed or asleep) and a message arrived for this session. "
                           "It continues on the server with its history and the message.\n\nWhen the laptop opens, its "
@@ -5661,10 +5675,11 @@ TEXTS = {
     },
     "es": {
         "attach_line": "- Dónde: su pestaña ☁️, si tu laptop la abrió. O entra con `ssh -t {host} tmux attach -t {place}`.",
-        "two_copies_title": "Dos copias de una sesión: ",
-        "two_copies_body": "{server} tomó esta sesión mientras la laptop no respondía, pero su copia en la "
-                           "laptop se usó después. No cerré la pestaña de la laptop. Decide cuál sigue y cierra "
-                           "la otra.",
+        "copy_closed_title": "Copia de laptop cerrada: ",
+        "copy_closed_body": "{server} tomó esta sesión mientras la laptop no respondía, y su copia en la laptop "
+                            "siguió trabajando. Para que no haya dos copias, cerré la de la laptop. Lo que hizo "
+                            "después del último punto guardado está en la carpeta de la laptop {where} (no la "
+                            "toqué) y en su historial de la laptop. La sesión sigue en {server}.",
         "took_over_title": "Sigue en {server}: ",
         "took_over_body": "La laptop no respondía (tapa cerrada o dormida) y llegó un mensaje para esta sesión. "
                           "Sigue en {server} con su historial y el mensaje.\n\nAl abrir la laptop, su pestaña "
@@ -6655,15 +6670,31 @@ def laptop_heartbeat(c):
                   (now(),))
 
 
-def laptop_away(c):
-    """True when the laptop heartbeat is older than LAPTOP_AWAY_S. No row yet (old laptop code) = not away."""
+def laptop_away(c, after=None):
+    """True when the laptop heartbeat is older than `after` s (LAPTOP_AWAY_S). No row yet (old laptop code) = not
+    away."""
+    return bool(laptop_seen_before(c, LAPTOP_AWAY_S if after is None else after))
+
+
+def laptop_seen_before(c, after):
+    """The last laptop heartbeat when it is older than `after` s, else None."""
     try:
         r = c.execute("SELECT seen FROM machines WHERE name='laptop'").fetchone()
     except BusOffline:
         raise
     except Exception:
-        return False
-    return bool(r and r["seen"] and r["seen"] < ago_s(LAPTOP_AWAY_S))
+        return None
+    return r["seen"] if r and r["seen"] and r["seen"] < ago_s(after) else None
+
+
+def laptop_lost_s():
+    """s with no laptop heartbeat before the server takes over its working sessions (env AGENT_BUS_LAPTOP_LOST_S,
+    default 900, never less than LAPTOP_AWAY_S)."""
+    try:
+        v = int(os.environ.get("AGENT_BUS_LAPTOP_LOST_S") or 900)
+    except ValueError:
+        v = 900
+    return max(LAPTOP_AWAY_S, v)
 
 
 def stage_idle(c, panes=None, agents=None):
@@ -6688,9 +6719,10 @@ def stage_idle(c, panes=None, agents=None):
 
 
 def reap_taken_over(c, panes=None, agents=None):
-    """Laptop: close the Herdr tab of a session that server took over while the laptop was away. Returns sids.
-    Only the pane of the takeover, only once, only an idle copy whose transcript did not grow since the stage.
-    A copy used on the laptop since then (offline work) stays open: one Polar card says there are two copies."""
+    """Laptop: stop the laptop copy of a session that the server took over while the laptop was away or lost (never
+    two copies at work). Only the pane of the takeover, only once; also a copy that works now. Its tab closes and a
+    marker makes its next hook stop the turn. A copy used after the stage (offline work) gets one Polar card that
+    names the laptop folder: it stays as it is. Returns sids."""
     agents = herdr_json("agent", "list").get("agents", []) if agents is None else agents
     out = []
     for a in agents:
@@ -6698,7 +6730,7 @@ def reap_taken_over(c, panes=None, agents=None):
         pane = a.get("pane_id")
         if not sid or not pane or (panes is not None and panes.get(sid) != pane):
             continue
-        s = c.execute("SELECT host, stage FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        s = c.execute("SELECT host, stage, cwd, title FROM sessions WHERE session_id=?", (sid,)).fetchone()
         if not s or (s["host"] or "local") != SERVER_LABEL:
             continue
         ev = c.execute("SELECT at, data FROM events WHERE session_id=? AND type='taken-over' ORDER BY at DESC LIMIT 1",
@@ -6716,20 +6748,46 @@ def reap_taken_over(c, panes=None, agents=None):
             continue
         f = transcript_file(sid)
         size = os.path.getsize(f) if f else None
-        if a.get("agent_status") not in ("idle", "done") or size != stage_of(s).get("size"):
-            with c:
-                event(c, sid, "two-copies", {"pane": pane, "status": a.get("agent_status"), "size": size})
-            laptop_polar_notice(txt("two_copies_title") + clip_text(a.get("terminal_title_stripped") or sid[:8], 50),
-                                txt("two_copies_body"), sid)
-            continue
+        st = stage_of(s)
+        used = a.get("agent_status") not in ("idle", "done") or size != st.get("size")
+        mark_taken_over(sid, pane)
         tab = tab_of_pane(pane)
         if tab:
             herdr("tab", "close", tab)
         with c:
-            event(c, sid, "laptop-copy-closed", {"pane": pane, "tab": tab})
-        log_line(f"closed the laptop copy of {sid[:8]} ({pane}): {SERVER_LABEL} took it over")
+            event(c, sid, "laptop-copy-closed", {"pane": pane, "tab": tab, **({"used": True, "status": a.get(
+                "agent_status"), "size": size} if used else {})})
+        if used:
+            where = (st.get("cwd") or s["cwd"] or "").replace(os.path.expanduser("~"), "~")
+            laptop_polar_notice(txt("copy_closed_title") + clip_text(s["title"] or a.get("terminal_title_stripped")
+                                                                     or sid[:8], 50),
+                                txt("copy_closed_body", where=where), sid)
+        log_line(f"closed the laptop copy of {sid[:8]} ({pane}): {SERVER_LABEL} took it over" + (" (used)" if used else ""))
         out.append(sid)
     return out
+
+
+def taken_over_marker(sid):
+    return os.path.join(client_dir(), "taken-over", re.sub(r"[^\w-]", "", sid or "")[:64])
+
+
+def mark_taken_over(sid, pane):
+    """Laptop: the next hook of `sid` in `pane` stops its turn (the tab close may fail, or come late)."""
+    try:
+        os.makedirs(os.path.dirname(taken_over_marker(sid)), exist_ok=True)
+        with open(taken_over_marker(sid), "w") as fh:
+            fh.write(pane)
+    except OSError:
+        pass
+
+
+def taken_over_here(sid, pane):
+    """True when a hook of `sid` in `pane` comes from a laptop copy that the server took over."""
+    try:
+        with open(taken_over_marker(sid)) as fh:
+            return bool(pane) and fh.read().strip() == pane
+    except OSError:
+        return False
 
 
 DEAD_QUIET_S = 1800     # s: a row must be silent this long before the dead sweep closes it
@@ -6988,6 +7046,161 @@ def tell_taken_over(c, sid):
     ok = polar_notice(txt("took_over_title") + label, txt("took_over_body"), sid, silent=True)  # information only
     with c:
         event(c, sid, "taken-over-told", {"sent": ok, **({} if ok else {"error": polar_notice.last_error})})
+    return ok
+
+
+# ---- a lost laptop: the server takes over its working sessions (slice 3) ------------------------------------------
+# The laptop stages each live session at every turn end (and every 2 min in a long turn). With no laptop heartbeat
+# for laptop_lost_s(), each live laptop session with an ok stage and work (mid-turn, a met wait, a queued message)
+# resumes here from that stage. An idle session that waits for the owner stays. Never two copies at work: a laptop
+# hook raises last_seen, so the move refuses (move_staged) and the takeover goes back; when the laptop returns,
+# reap_taken_over stops its copy.
+LOST_RECENT_S = 6 * 3600  # s: only sessions active this long before now are candidates
+LOST_WAIT_KEY = "laptop-lost"
+LOST_WAKE = ("The laptop went away at {at} UTC. You were moved to {server} and your last turn was cut. Read "
+             "`agent-bus note` and the end of your transcript, check `git status`, then continue the task. Chrome and "
+             "the laptop files are not here: for a laptop-only step use `polar handoff`.")
+
+
+def lost_work(c, s):
+    """Why a live laptop session must go on when the laptop is lost, or None (an idle session stays)."""
+    sid = s["session_id"]
+    if s["last_event"] in MID_TURN_EVENTS:
+        return "mid-turn"
+    if c.execute("SELECT 1 FROM waits WHERE session_id=? AND met_at IS NOT NULL AND woken_at IS NULL AND "
+                 "cancelled_at IS NULL", (sid,)).fetchone():
+        return "a met wait"
+    if c.execute("SELECT 1 FROM deliveries WHERE session_id=? AND done_at IS NULL", (sid,)).fetchone():
+        return "a queued message"
+    return None
+
+
+def take_over_lost(c):
+    """Server tick: with the laptop lost, take over its working staged sessions. Returns lines. A full resume
+    budget stops the run (the next tick goes on); the one Polar card goes out when no candidate is left."""
+    lost = laptop_seen_before(c, laptop_lost_s())
+    if not lost:
+        return []
+    out, later = [], False
+    rows = c.execute("SELECT * FROM sessions WHERE COALESCE(host, 'local')='local' AND ended_at IS NULL AND "
+                     "parked_at IS NULL AND last_seen>=? ORDER BY last_seen DESC",
+                     (ago_s(laptop_lost_s() + LOST_RECENT_S),)).fetchall()
+    for s in rows:
+        sid = s["session_id"]
+        if c.execute("SELECT 1 FROM events WHERE session_id=? AND type IN ('taken-over', 'lost-stay', "
+                     "'lost-takeover-failed') AND at>=?", (sid, lost)).fetchone():
+            continue  # this loss is handled for it
+        work = lost_work(c, s)
+        if not work:
+            continue
+        st = stage_of(s)
+        if not st.get("ok") or (st.get("retry_after") or "") > now():
+            with c:
+                event(c, sid, "lost-stay", {"lost": lost, "work": work,
+                                            "why": st.get("why") or st.get("last_error") or "no stage yet"})
+            out.append(f"stays on the laptop: {sid[:8]} ({st.get('why') or 'no stage'})")
+            continue
+        budget = resume_budget()
+        if budget and recent_resumes(c) >= budget:
+            out.append(f"later: {sid[:8]}: the resume budget is full; the next tick takes it over")
+            later = True
+            break
+        ok, msg = take_over_lost_one(c, s, lost, work)
+        out.append(("moved: " if ok else "failed: ") + msg)
+    if not later:
+        tell_laptop_lost(c, lost)
+    return out
+
+
+def take_over_lost_one(c, s, lost, work):
+    """Take one live laptop session over (see take_over_lost). (True, msg) when it runs on the server now. Else
+    everything goes back: the session stays valid on the laptop (not ended, not parked, its stage as before)."""
+    sid, seen, st, t = s["session_id"], s["last_seen"] or "", stage_of(s), now()
+    with c:
+        # In the write: the laptop may be back, or the session may have run since it was read.
+        if laptop_seen_before(c, laptop_lost_s()) != lost:
+            return False, f"{sid[:8]}: the laptop is back"
+        # The stage is older than the last activity (a cut turn): the server goes on from the stage, so its time
+        # becomes the last activity. A later laptop hook still makes the move refuse.
+        st2 = dict(st, seen=max(st.get("seen") or "", seen), lost=lost)
+        n = c.execute("UPDATE sessions SET ended_at=?, stage=? WHERE session_id=? AND ended_at IS NULL AND parked_at "
+                      "IS NULL AND COALESCE(host, 'local')='local' AND COALESCE(last_seen, '')=?",
+                      (t, json.dumps(st2), sid, seen)).rowcount
+        if n:
+            event(c, sid, "taken-over", {"reason": "laptop-lost", "lost": lost, "work": work, "pane": s["pane"],
+                                         "cwd": st.get("cwd")})
+    if not n:
+        return False, f"{sid[:8]}: it ran meanwhile"
+    why = None
+    try:
+        meet(c, "task", LOST_WAIT_KEY, LOST_WAKE.format(at=lost.replace("T", " ").rstrip("Z"), server=SERVER_LABEL), sid, add=True,
+             resume=True)
+        res = wake(c, 1, sid)
+        why = "; ".join(res) or "no wake ran"
+    except BusOffline:
+        raise
+    except Exception as e:
+        why = f"{type(e).__name__}: {e}"
+    r = c.execute("SELECT host, parked_at FROM sessions WHERE session_id=?", (sid,)).fetchone()
+    if r and r["host"] == SERVER_LABEL:
+        log_line(f"took over {sid[:8]}: the laptop is lost since {lost} ({work})")
+        return True, f"{sid[:8]} -> {SERVER_LABEL} task-w{sid[:8]}"
+    with c:  # back to a valid laptop session
+        c.execute("UPDATE waits SET cancelled_at=? WHERE session_id=? AND kind='task' AND key=? AND woken_at IS NULL "
+                  "AND cancelled_at IS NULL", (now(), sid, LOST_WAIT_KEY))
+        cur = c.execute("SELECT stage FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        st3 = stage_of(cur)
+        st3.pop("lost", None)
+        st3["seen"] = st.get("seen")
+        c.execute("UPDATE sessions SET stage=? WHERE session_id=? AND COALESCE(host, 'local')='local'",
+                  (json.dumps(st3), sid))
+        if r and r["parked_at"]:
+            c.execute("UPDATE sessions SET parked_at=NULL WHERE session_id=? AND COALESCE(host, 'local')='local' AND "
+                      "parked_at=?", (sid, r["parked_at"]))
+        c.execute("UPDATE sessions SET ended_at=NULL WHERE session_id=? AND COALESCE(host, 'local')='local' AND "
+                  "ended_at=?", (sid, t))
+        event(c, sid, "lost-takeover-failed", {"lost": lost, "why": clip_text(why or "", 300)})
+    log_line(f"takeover of {sid[:8]} failed, it stays on the laptop: {why}")
+    return False, f"{sid[:8]}: {why}"
+
+
+def tell_laptop_lost(c, lost):
+    """One Polar card for one laptop loss: what moved, what could not move and why. Once (an event on 'laptop')."""
+    if c.execute("SELECT 1 FROM events WHERE session_id='laptop' AND type='laptop-lost-told' AND at>=?",
+                 (lost,)).fetchone():
+        return False
+    evs = c.execute("SELECT e.session_id, e.type, e.data, s.title, s.cwd FROM events e LEFT JOIN sessions s ON "
+                    "s.session_id=e.session_id WHERE e.at>=? AND e.type IN ('taken-over', 'lost-stay', "
+                    "'lost-takeover-failed') ORDER BY e.at", (lost,)).fetchall()
+    last = {}  # session -> its last event of this loss (a failed takeover follows its taken-over event)
+    for e in evs:
+        try:
+            d = json.loads(e["data"] or "{}")
+        except ValueError:
+            d = {}
+        if d.get("lost") == lost:
+            last[e["session_id"]] = (e, d)
+    moved, stay = [], []
+    for e, d in last.values():
+        label = clip_text(e["title"] or e["session_id"][:8], 60)
+        if e["type"] == "taken-over":
+            where = (d.get("cwd") or e["cwd"] or "").replace(os.path.expanduser("~"), "~")
+            moved.append(f"- {label}: sigue en {SERVER_LABEL} (task-w{e['session_id'][:8]}), carpeta {where}")
+        else:
+            stay.append(f"- {label}: se queda en la laptop. Motivo: {d.get('why') or 'sin motivo'}")
+    if not moved and not stay:
+        return False
+    at = lost.replace("T", " ").rstrip("Z")
+    body = (f"La laptop dejó de responder a las {at} UTC. Las sesiones que trabajaban siguen en {SERVER_LABEL} desde su "
+            "último punto guardado; su último turno quedó cortado.\n\n"
+            + (f"Pasaron a {SERVER_LABEL}:\n" + "\n".join(moved) + "\n\n" if moved else "")
+            + ("No pasaron:\n" + "\n".join(stay) + "\n\n" if stay else "")
+            + "Al volver la laptop, su copia de cada sesión movida se cierra sola. Su carpeta en la laptop queda "
+              "como está.")
+    ok = polar_notice(f"Laptop sin respuesta: {len(moved)} de {len(last)} sesiones a {SERVER_LABEL}", body, next(iter(last)),
+                      silent=True)
+    with c:
+        event(c, "laptop", "laptop-lost-told", {"lost": lost, "moved": len(moved), "stay": len(stay), "sent": ok})
     return ok
 
 
@@ -7548,6 +7761,13 @@ def pull(c, max_n=5, budget=60.0):
             raise
         except Exception as e:
             log_line(f"dead sweep: {e}")
+    if role == "server":  # slice 3: the laptop is lost; its working sessions go on here
+        try:
+            out += take_over_lost(c)
+        except BusOffline:
+            raise
+        except Exception as e:
+            log_line(f"lost-laptop takeover: {e}")
     if role in ("server", "local"):  # bus data only: the machine that owns bus.db runs it
         try:
             parked_empty_sweep(c)
