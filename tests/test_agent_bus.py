@@ -3609,6 +3609,8 @@ class StageBase(BusBase):
         self.addCleanup(restore)
         bus.ssh = lambda cmd, timeout=40: self.ssh_calls.append(cmd) or self.ssh_rc
         bus.copy_transcript = lambda sid: self.copy_ok
+        self.addCleanup(setattr, bus, 'stage_transcript', bus.stage_transcript)
+        bus.stage_transcript = lambda sid, f: os.path.getsize(f) if self.copy_ok else None
         self.bundle_ok, self.bundles = True, []
         self.addCleanup(setattr, bus, 'copy_bundle', bus.copy_bundle)
         bus.copy_bundle = lambda path: self.bundles.append(path) or self.bundle_ok
@@ -3732,6 +3734,123 @@ class StageSessionTest(StageBase):
         self.assertTrue(any('READY' in c for c in self.ssh_calls))
 
 
+class StageTranscriptTest(unittest.TestCase):
+    """S1: the laptop copies the transcript to a stage file on server (append-style, cut at the last newline);
+    move_staged copies the staged size to the live path."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.srv = os.path.join(self.tmp.name, 'srv')  # the home of server
+        os.makedirs(self.srv)
+        self.f = os.path.join(self.tmp.name, 'laptop', 'p', A + '.jsonl')
+        os.makedirs(os.path.dirname(self.f))
+        self.cmds, self.sent = [], []
+
+        def ssh(cmd, timeout=40):
+            self.cmds.append(cmd)
+            p = subprocess.run(['/bin/sh', '-c', cmd], cwd=self.srv, capture_output=True, text=True)
+            return p.returncode, p.stdout
+
+        def ssh_stream(cmd, path, start, end):
+            with open(path, 'rb') as fh:
+                fh.seek(start)
+                data = fh.read(end - start)
+            self.sent.append((start, end))
+            p = subprocess.run(['/bin/sh', '-c', cmd], cwd=self.srv, input=data, capture_output=True)
+            return int(p.stdout.split()[0]) if p.returncode == 0 else None
+        for k, v in (('ssh', ssh), ('ssh_stream', ssh_stream)):
+            p = mock.patch.object(bus, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def staged(self):
+        return Path(self.srv, bus.stage_rel(A)).read_bytes()
+
+    def test_append_only_the_new_lines_and_cut_at_the_last_newline(self):
+        Path(self.f).write_bytes(b'{"a":1}\n{"b":2}\n{"c":')  # the writer is in the middle of a line
+        self.assertEqual(bus.stage_transcript(A, self.f), 16)
+        self.assertEqual(self.staged(), b'{"a":1}\n{"b":2}\n')
+        with open(self.f, 'ab') as fh:
+            fh.write(b'3}\n{"d":4}\n')
+        self.assertEqual(bus.stage_transcript(A, self.f), 32)
+        self.assertEqual(self.sent, [(0, 16), (16, 32)])  # the second copy sends only the tail
+        self.assertEqual(self.staged(), Path(self.f).read_bytes())
+        self.assertEqual(bus.stage_transcript(A, self.f), 32)
+        self.assertEqual(len(self.sent), 2)  # nothing new: nothing sent
+
+    def test_a_rewritten_file_goes_again_whole(self):
+        Path(self.f).write_bytes(b'{"a":1}\n{"b":2}\n')
+        bus.stage_transcript(A, self.f)
+        Path(self.f).write_bytes(b'{"x":9}\n{"b":2}\n{"c":3}\n')  # same size prefix, other bytes
+        self.assertEqual(bus.stage_transcript(A, self.f), 24)
+        self.assertEqual(self.sent[-1], (0, 24))
+        self.assertEqual(self.staged(), Path(self.f).read_bytes())
+        Path(self.f).write_bytes(b'{"y":1}\n')  # shorter
+        self.assertEqual(bus.stage_transcript(A, self.f), 8)
+        self.assertEqual(self.staged(), b'{"y":1}\n')
+
+    def test_the_transcript_grows_during_the_stage_and_the_takeover_still_works(self):
+        Path(self.f).write_bytes(b'{"a":1}\n')
+        size = bus.stage_transcript(A, self.f)
+        with open(self.f, 'ab') as fh:  # the turn goes on; a later stage appends more to the stage file
+            fh.write(b'{"b":2}\n{"c":')
+        bus.stage_transcript(A, self.f)
+        live = os.path.join(self.srv, 'live', A + '.jsonl')
+        Path(live).parent.mkdir()
+        Path(live).write_bytes(b'old server copy\n')
+        st = {'path': live, 'size': size, 'stage_path': bus.stage_rel(A)}
+        with mock.patch.dict(os.environ, {'HOME': self.srv}):
+            self.assertIsNone(bus.install_staged_transcript(st))
+            self.assertEqual(Path(live).read_bytes(), b'{"a":1}\n')  # exactly the staged size
+            self.assertIn('shorter', bus.install_staged_transcript(dict(st, size=10 ** 6)))
+            self.assertIn('no staged transcript', bus.install_staged_transcript(dict(st, stage_path='x/none.jsonl')))
+
+    def test_the_copy_is_refused_when_the_size_on_the_server_differs(self):
+        Path(self.f).write_bytes(b'{"a":1}\n')
+        with mock.patch.object(bus, 'ssh_stream', lambda cmd, path, start, end: 3):
+            self.assertIsNone(bus.stage_transcript(A, self.f))
+
+
+class TranscriptScanTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        home = os.path.realpath(self.tmp.name)
+        for k, v in (('HOME', home), ('AGENT_BUS_CLIENT_DIR', os.path.join(home, 'client'))):
+            p = mock.patch.dict(os.environ, {k: v})
+            p.start()
+            self.addCleanup(p.stop)
+        os.makedirs(os.path.join(home, '.claude', 'projects', 'p'))
+        os.makedirs(os.path.join(home, 'demo', '.git'))
+        self.home, self.f = home, os.path.join(home, '.claude', 'projects', 'p', A + '.jsonl')
+
+    def line(self, text):
+        with open(self.f, 'a') as fh:
+            fh.write(json.dumps({'type': 'tool_use', 'input': text}) + '\n')
+
+    def test_scans_only_the_new_tail(self):
+        self.line(f'ls {self.home}/demo/src')
+        self.assertEqual((bus.laptop_only_use(A), bus.used_repo_dirs(A)), ('', [f'{self.home}/demo']))
+        reads = []
+        real = open
+
+        def counting_open(path, *a, **k):
+            fh = real(path, *a, **k)
+            if path == self.f:
+                reads.append(fh)
+            return fh
+        self.line(f'cat {self.home}/Downloads/x.pdf')
+        with mock.patch('builtins.open', counting_open):
+            self.assertEqual(bus.laptop_only_use(A), 'it used files in ~/Downloads')
+        self.assertEqual(len(reads), 1)
+        cache = json.load(open(os.path.join(self.home, 'client', 'scan-cache', A + '.json')))
+        self.assertEqual(cache['offset'], os.path.getsize(self.f))
+        Path(self.f).write_text('')  # rewritten shorter: a full scan
+        self.line('nothing')
+        self.assertEqual((bus.laptop_only_use(A), bus.used_repo_dirs(A)), ('', []))
+
+
 class SnapshotTest(StageBase):
     """Slice 2: a dirty or unpushed laptop tree moves as a WIP commit in a git bundle; the laptop tree stays as it is."""
 
@@ -3831,21 +3950,59 @@ class SnapshotTest(StageBase):
         p = subprocess.run(['bash', '-c', bus.PREPARE_SH % q], capture_output=True, text=True)
         self.assertNotIn('READY', p.stdout)
 
-    def test_move_staged_refuses_a_snapshot_of_another_head(self):
+    def prepare(self, r, srv, **kw):
+        q = {k: shlex.quote(v) for k, v in bus.prepare_vars(dict(r, main=srv, top=srv, **kw)).items()}
+        return subprocess.run(['bash', '-c', bus.PREPARE_SH % q], capture_output=True, text=True)
+
+    def test_prepare_refuses_a_wip_of_another_head(self):
+        self.dirty()
+        ok, why = bus.stage_session(self.c, A)
+        self.assertTrue(ok, why)
+        r = self.stage()['repos'][0]
+        srv = os.path.join(self.root, 'srv')
+        self.g('clone', '-q', self.origin, srv)
+        Path(self.repo, 'x.txt').write_text('x')
+        self.g('add', 'x.txt', cwd=self.repo); self.g('commit', '-qm', 'x', cwd=self.repo)
+        other = self.out('rev-parse', 'HEAD')  # not the WIP parent
+        self.g('push', '-q', 'origin', f'HEAD:refs/heads/other', cwd=self.repo)
+        p = self.prepare(r, srv, sha=other)
+        self.assertNotIn('READY', p.stdout)
+
+    def test_prepare_refuses_when_the_server_branch_has_its_own_commits(self):
+        self.dirty()
+        ok, why = bus.stage_session(self.c, A)
+        self.assertTrue(ok, why)
+        r = self.stage()['repos'][0]
+        srv = os.path.join(self.root, 'srv')
+        self.g('clone', '-q', self.origin, srv)
+        self.g('checkout', '-qB', r['branch'], r['sha'], cwd=srv)
+        Path(srv, 's.txt').write_text('server work')
+        self.g('add', 's.txt', cwd=srv); self.g('commit', '-qm', 'server only', cwd=srv)
+        self.g('checkout', '-q', '--detach', cwd=srv)
+        p = self.prepare(r, srv)
+        self.assertNotIn('READY', p.stdout)
+        self.assertIn('has its own commits', p.stderr)
+        self.assertEqual(self.out('log', '-1', '--format=%s', r['branch'], cwd=srv), 'server only')
+
+    def test_bundle_name_is_new_per_stage_and_old_ones_go(self):
         self.dirty()
         bus.stage_session(self.c, A)
-        st = self.stage()
-        st['repos'][0]['snap']['head'] = '0' * 40
-        with self.c:
-            self.c.execute("UPDATE sessions SET stage=? WHERE session_id=?", (json.dumps(st), A))
-        os.environ['AGENT_BUS_ROLE'] = 'server'
-        ok, why = bus.move_staged(self.c, A, self.srow())
-        self.assertEqual((ok, why), (False, 'the snapshot does not match the staged HEAD'))
-        self.assertFalse(self.stage()['ok'])
-        self.assertEqual(self.srow()['host'], 'local')
+        first = self.stage()['repos'][0]['snap']['bundle']
+        bus.stage_session(self.c, A)
+        second = self.stage()['repos'][0]['snap']['bundle']
+        self.assertNotEqual(first, second)
+        self.assertFalse(os.path.exists(first))
+        self.assertTrue(os.path.exists(second))
 
+    def test_secret_name_list(self):
+        for name in ('.env', '.env.local', '.env.production', 'id_rsa', 'id_ed25519', 'id_ed25519.pub', 'id_ecdsa',
+                     'a.pem', 'a.key', 'a.p12', 'a.pfx', 'a.keystore', 'prod.tfvars', '.npmrc', '.netrc',
+                     'credentials', 'credentials.json', 'service-account.json', 'service-account-prod.json'):
+            self.assertTrue(bus.SECRET_NAME_RE.match(name), name)
+        for name in ('.env.example', '.env.sample', '.env.template', 'credentials.ts', 'credentials.py',
+                     'keys.ts', 'README.md', 'service-account.ts'):
+            self.assertFalse(bus.SECRET_NAME_RE.match(name), name)
 
-class StagedOkTest(BusBase):
     def row(self, stage, last_seen):
         with self.c:
             self.c.execute("UPDATE sessions SET stage=?, last_seen=? WHERE session_id=?",
@@ -4053,17 +4210,9 @@ class ClientHookStageTest(BusBase):
     def test_stop_stages_live_without_wait(self):
         self.assertEqual(self.run_hook({'hook_event_name': 'Stop', 'session_id': A}), [(A, {'wait_close': 0, 'live': True})])
 
-    def test_post_tool_use_stages_at_most_once_in_two_minutes(self):
-        os.environ['AGENT_BUS_CLIENT_DIR'] = os.path.join(self.tmp.name, 'client')
-        self.addCleanup(os.environ.pop, 'AGENT_BUS_CLIENT_DIR', None)
+    def test_post_tool_use_does_not_stage(self):  # the laptop pull stages a working session every 2 min
         p = {'hook_event_name': 'PostToolUse', 'session_id': A, 'tool_name': 'Bash'}
-        self.assertEqual(self.run_hook(p), [(A, {'wait_close': 0, 'live': True})])
         self.assertEqual(self.run_hook(p), [])
-        self.assertEqual(self.run_hook(dict(p, session_id=B)), [(B, {'wait_close': 0, 'live': True})])
-        stamp = os.path.join(os.environ['AGENT_BUS_CLIENT_DIR'], 'stage-stamps', A)
-        old = bus.time.time() - bus.STAGE_TURN_EVERY_S - 1
-        os.utime(stamp, (old, old))
-        self.assertEqual(self.run_hook(p), [(A, {'wait_close': 0, 'live': True})])
 
     def test_taken_over_copy_stops_its_turn(self):
         os.environ['AGENT_BUS_CLIENT_DIR'] = os.path.join(self.tmp.name, 'client')
@@ -4079,6 +4228,22 @@ class ClientHookStageTest(BusBase):
         with mock.patch.object(bus, 'laptop_fields', lambda p: {'pane': 'w2:p2'}), \
                 mock.patch.object(sys, 'stdout', out):
             self.run_hook_raw({'hook_event_name': 'Stop', 'session_id': A})  # a later resume in another pane
+        self.assertEqual(out.getvalue(), '')
+
+    def test_marker_cleared_on_a_laptop_resume(self):
+        os.environ['AGENT_BUS_CLIENT_DIR'] = os.path.join(self.tmp.name, 'client')
+        self.addCleanup(os.environ.pop, 'AGENT_BUS_CLIENT_DIR', None)
+        bus.mark_taken_over(A, 'w1:p1')
+        for source, stops in (('compact', True), ('resume', False)):
+            out = io.StringIO()
+            with mock.patch.object(bus, 'laptop_fields', lambda p: {'pane': 'w1:p1'}), \
+                    mock.patch.object(sys, 'stdout', out):
+                self.run_hook_raw({'hook_event_name': 'SessionStart', 'session_id': A, 'source': source})
+            self.assertEqual(bool(out.getvalue()), stops, source)
+        self.assertFalse(os.path.exists(bus.taken_over_marker(A)))
+        out = io.StringIO()
+        with mock.patch.object(bus, 'laptop_fields', lambda p: {'pane': 'w1:p1'}), mock.patch.object(sys, 'stdout', out):
+            self.run_hook_raw({'hook_event_name': 'Stop', 'session_id': A})  # the resumed copy works
         self.assertEqual(out.getvalue(), '')
 
     def run_hook_raw(self, payload):
@@ -4327,8 +4492,15 @@ class StageIdleTest(BusBase):
         self.sess(A)
         self.assertEqual(bus.stage_idle(self.c, agents=[self.ag(A, 'done')]), [A])
 
+    def test_working_session_every_two_minutes(self):
+        self.sess(A, last_seen=bus.now(), stage=json.dumps({'ok': True, 'at': bus.ago_s(30)}))
+        self.assertEqual(bus.stage_idle(self.c, agents=[self.ag(A, 'working')]), [])
+        self.sess(A, stage=json.dumps({'ok': True, 'at': bus.ago_s(bus.STAGE_TURN_EVERY_S + 5)}))
+        self.assertEqual(bus.stage_idle(self.c, agents=[self.ag(A, 'working')]), [A])
+
     def test_skips(self):
-        for sid, cols, ag in ((A, {}, self.ag(A, 'working')), (B, {}, self.ag(B, agent='codex'))):
+        for sid, cols, ag in ((A, {'stage': json.dumps({'at': bus.now()})}, self.ag(A, 'working')),
+                              (B, {}, self.ag(B, agent='codex'))):
             self.sess(sid, **cols)
             self.assertEqual(bus.stage_idle(self.c, agents=[ag]), [], sid)
         self.sess(A, parked_at=self.old)
@@ -4423,9 +4595,19 @@ class ReapTakenOverTest(BusBase):
     def tfile(self):
         if self.tsize is None:
             return None
-        with open(self.f, 'w') as fh:
-            fh.write('x' * self.tsize)
+        with open(self.f, 'w') as fh:  # full lines: the stage size is cut at the last newline
+            fh.write('x' * (self.tsize - 1) + '\n' if self.tsize else '')
         return self.f
+
+    def test_pull_clears_the_marker_of_a_session_back_on_the_laptop(self):
+        bus.mark_taken_over(A, 'w1:p1')
+        bus.mark_taken_over(B, 'w1:p2')
+        with self.c:
+            self.c.execute("UPDATE sessions SET host='local' WHERE session_id=?", (A,))
+            self.c.execute("UPDATE sessions SET host='server' WHERE session_id=?", (B,))
+        bus.clear_taken_over_markers(self.c)
+        self.assertFalse(os.path.exists(bus.taken_over_marker(A)))
+        self.assertTrue(os.path.exists(bus.taken_over_marker(B)))
 
     def taken(self, sid=A, pane='w1:p1', host='server', size=SIZE):
         with self.c:
@@ -4582,8 +4764,12 @@ class LostTakeoverTest(DeliverBase):
         self.stage = {'ok': True, 'seen': minutes_ago(25), 'cwd': '/w/demo', 'path': self.tfile,
                       'size': os.path.getsize(self.tfile), 'repos': []}
         self.set_session(A, host='local', pane='w4:p1', title='Tarea A', stage=json.dumps(self.stage),
-                         last_seen=minutes_ago(20), last_event='PostToolUse', ended_at=None, parked_at=None)
+                         last_seen=minutes_ago(20), ended_at=None, parked_at=None)
         self.set_session(B, host='server')
+        self.online = True
+        p = mock.patch.object(bus, 'server_online', lambda timeout=5: self.online)
+        p.start()
+        self.addCleanup(p.stop)
         self.moves = True
         self.during_wake = None
 
@@ -4597,10 +4783,16 @@ class LostTakeoverTest(DeliverBase):
         bus.wake = wake
         self.lost()
 
-    def lost(self, minutes=20):
+    def lost(self, minutes=20, status=None, up=60):
+        """The last laptop heartbeat `minutes` ago with Herdr status `status` ({sid: status}; default A working),
+        server up for `up` minutes."""
+        st = {A: 'working'} if status is None else status
         with self.c:
             self.c.execute("DELETE FROM machines")
-            self.c.execute("INSERT INTO machines(name, seen) VALUES('laptop', ?)", (minutes_ago(minutes),))
+            self.c.execute("INSERT INTO machines(name, seen, data) VALUES('laptop', ?, ?)",
+                           (minutes_ago(minutes), json.dumps({'at': minutes_ago(minutes), 'status': st})))
+            self.c.execute("INSERT INTO machines(name, seen, data) VALUES(?, ?, ?)",
+                           (bus.SERVER_TICK_NAME, bus.now(), json.dumps({'up_since': minutes_ago(up)})))
 
     def s(self, sid=A):
         return self.c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
@@ -4659,20 +4851,27 @@ class LostTakeoverTest(DeliverBase):
         self.assertEqual(self.s()['host'], 'server')
 
     def test_idle_session_stays(self):
-        self.set_session(A, last_event='Stop')
+        for status in ({A: 'idle'}, {A: 'done'}, {A: 'blocked'}, {}):  # done: a mid-turn hook came before it
+            self.lost(status=status)
+            self.assertEqual(bus.take_over_lost(self.c), [], status)
+            self.assertEqual((self.wake_calls, self.cards), ([], []))
+            self.assertIsNone(self.s()['ended_at'])
+
+    def test_no_status_stays(self):
+        with self.c:  # a heartbeat of an older laptop agent-bus: no data
+            self.c.execute("UPDATE machines SET data=NULL WHERE name='laptop'")
         self.assertEqual(bus.take_over_lost(self.c), [])
-        self.assertEqual((self.wake_calls, self.cards), ([], []))
-        self.assertIsNone(self.s()['ended_at'])
+        self.assertEqual(self.wake_calls, [])
 
     def test_met_wait_or_queued_message_is_work(self):
-        self.set_session(A, last_event='Stop')
+        self.lost(status={})
         self.add_wait(A, 'task', 't1', met=True)
         bus.take_over_lost(self.c)
         self.assertEqual(self.evs('taken-over')[0]['work'], 'a met wait')
-        self.set_session(B, host='local', last_event='Stop', stage=json.dumps(self.stage), last_seen=minutes_ago(20),
+        self.set_session(B, host='local', stage=json.dumps(self.stage), last_seen=minutes_ago(20),
                          ended_at=None, parked_at=None)
         bus.delivery_add(self.c, B, 'hello')
-        self.lost(21)  # a new loss
+        self.lost(21, status={})  # a new loss
         bus.take_over_lost(self.c)
         self.assertEqual(self.evs('taken-over', B)[0]['work'], 'a queued message')
 
@@ -4698,9 +4897,9 @@ class LostTakeoverTest(DeliverBase):
     def test_race1_laptop_back_while_the_tick_runs(self):
         real = bus.lost_work
 
-        def back(c, s):
+        def back(c, s, status=None):
             self.lost(0)  # the heartbeat comes between the read and the write
-            return real(c, s)
+            return real(c, s, status)
         with mock.patch.object(bus, 'lost_work', back):
             out = bus.take_over_lost(self.c)
         self.assertIn('the laptop is back', out[0])
@@ -4738,7 +4937,8 @@ class LostTakeoverTest(DeliverBase):
         # the laptop copy goes on normally when the laptop returns
         bus.hook(json.dumps({'hook_event_name': 'UserPromptSubmit', 'session_id': A}), pre={'pane': 'w4:p1'}, c=self.c)
         s = self.s()
-        self.assertEqual((s['host'], s['ended_at'], s['last_event']), ('local', None, 'UserPromptSubmit'))
+        self.assertEqual((s['host'], s['ended_at']), ('local', None))
+        self.assertIsNotNone(s['last_prompt_at'])
         self.assertEqual(bus.take_over_lost(self.c), [])  # one try per loss
 
     def test_race4_exception_in_the_wake_goes_back(self):
@@ -4764,11 +4964,134 @@ class LostTakeoverTest(DeliverBase):
         self.assertEqual(self.s()['host'], 'server')
         self.assertEqual(len(self.cards), 1)
 
-    def test_hook_records_the_last_turn_event(self):
-        for ev in ('UserPromptSubmit', 'PostToolUse', 'Stop'):
-            bus.hook(json.dumps({'hook_event_name': ev, 'session_id': B, 'tool_name': 'Read'}), host='server',
-                     c=self.c)
-            self.assertEqual(self.s(B)['last_event'], ev)
+    def test_hook_records_the_last_prompt(self):
+        bus.hook(json.dumps({'hook_event_name': 'Stop', 'session_id': B}), host='server', c=self.c)
+        self.assertIsNone(self.s(B)['last_prompt_at'])
+        bus.hook(json.dumps({'hook_event_name': 'UserPromptSubmit', 'session_id': B}), host='server', c=self.c)
+        at = self.s(B)['last_prompt_at']
+        self.assertIsNotNone(at)
+        bus.hook(json.dumps({'hook_event_name': 'Stop', 'session_id': B}), host='server', c=self.c)
+        self.assertEqual(self.s(B)['last_prompt_at'], at)
+
+    def test_server_restart_with_an_old_heartbeat_waits_for_lost_s_of_uptime(self):
+        self.lost(20, up=5)  # server was down: it saw the laptop for 5 min only
+        self.assertEqual(bus.take_over_lost(self.c), [])
+        self.assertEqual((self.wake_calls, self.cards), ([], []))
+        self.lost(20, up=16)
+        self.assertTrue(bus.take_over_lost(self.c)[0].startswith('moved: '))
+
+    def test_server_tick_resets_up_since_after_a_gap(self):
+        with self.c:
+            self.c.execute("DELETE FROM machines WHERE name=?", (bus.SERVER_TICK_NAME,))
+        bus.server_tick(self.c)
+        up = json.loads(self.c.execute("SELECT data FROM machines WHERE name=?",
+                                       (bus.SERVER_TICK_NAME,)).fetchone()['data'])['up_since']
+        with self.c:  # a normal tick keeps it
+            self.c.execute("UPDATE machines SET seen=?, data=? WHERE name=?",
+                           (minutes_ago(1), json.dumps({'up_since': minutes_ago(30)}), bus.SERVER_TICK_NAME))
+        bus.server_tick(self.c)
+        data = lambda: json.loads(self.c.execute("SELECT data FROM machines WHERE name=?",
+                                                 (bus.SERVER_TICK_NAME,)).fetchone()['data'])['up_since']
+        self.assertLess(data(), minutes_ago(29))
+        with self.c:  # no tick for 10 min (server slept or was down): a new start
+            self.c.execute("UPDATE machines SET seen=? WHERE name=?", (minutes_ago(10), bus.SERVER_TICK_NAME))
+        bus.server_tick(self.c)
+        self.assertGreaterEqual(data(), up)
+
+    def test_a_laptop_hook_inside_the_window_is_not_lost(self):
+        self.set_session(B, host='local', last_seen=minutes_ago(3), ended_at=minutes_ago(3))
+        self.assertEqual(bus.take_over_lost(self.c), [])
+        self.assertEqual(self.wake_calls, [])
+
+    def test_offline_server_does_nothing(self):
+        self.online = False
+        self.assertEqual(bus.take_over_lost(self.c), [])
+        self.assertEqual((self.wake_calls, self.cards), ([], []))
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE session_id=?", (A,)).fetchone()[0],
+                         self.c.execute("SELECT count(*) FROM events WHERE session_id=? AND type NOT IN "
+                                        "('taken-over', 'lost-stay', 'lost-takeover-failed')", (A,)).fetchone()[0])
+        self.online = True
+        self.assertTrue(bus.take_over_lost(self.c)[0].startswith('moved: '))
+
+    def test_stage_older_than_the_last_prompt_stays(self):
+        self.set_session(A, last_prompt_at=minutes_ago(22))  # the stage is 25 min old
+        out = bus.take_over_lost(self.c)
+        self.assertIn('stays on the laptop', out[0])
+        self.assertEqual(self.wake_calls, [])
+        self.assertIn('new message after its last saved point', self.evs('lost-stay')[0]['why'])
+        self.assertEqual(len(self.cards), 1)
+        self.assertIn('new message after its last saved point', self.cards[0][1])
+        self.set_session(A, last_prompt_at=minutes_ago(30))  # older than the stage: it goes
+        with self.c:
+            self.c.execute("DELETE FROM events WHERE type='lost-stay'")
+        self.assertTrue(bus.take_over_lost(self.c)[0].startswith('moved: '))
+
+    def test_one_takeover_per_tick(self):
+        C = 'c' * 8 + '-0000-0000-0000-' + '0' * 12
+        bus.touch(self.c, C)
+        self.set_session(C, host='local', pane='w4:p3', title='Tarea C', stage=json.dumps(self.stage),
+                         last_seen=minutes_ago(21), ended_at=None, parked_at=None)
+        self.lost(status={A: 'working', C: 'working'})
+        out = bus.take_over_lost(self.c)
+        self.assertEqual([x.split(':')[0] for x in out], ['moved'], out)
+        self.assertEqual(self.wake_calls, [(1, A)])
+        self.assertEqual(self.cards, [])  # C is left: no card yet
+        out = bus.take_over_lost(self.c)
+        self.assertEqual(self.wake_calls, [(1, A), (1, C)])
+        self.assertEqual(len(self.cards), 1)
+        self.assertEqual(bus.take_over_lost(self.c), [])
+
+    def test_a_stage_that_ends_after_the_takeover_changes_nothing(self):
+        st = dict(self.stage, taking=bus.now())
+        self.set_session(A, stage=json.dumps(st))
+        os.environ['AGENT_BUS_ROLE'] = 'local'
+        with mock.patch.object(bus, 'move_checks', lambda cwd, sid, snap=False: ({'cwd': '/w/demo'}, [], None)), \
+                mock.patch.object(bus, 'transcript_file', lambda sid: self.tfile), \
+                mock.patch.object(bus, 'stage_transcript', lambda sid, f: os.path.getsize(f)), \
+                mock.patch.object(bus, '_lock', lambda name, wait=None: 1), \
+                mock.patch.object(bus.os, 'close', lambda fd: None):
+            self.assertEqual(bus._stage_session(self.c, A, 0, 0, live=True), (False, 'not a laptop session'))
+        self.assertEqual(json.loads(self.s()['stage']), st)
+
+    def test_snapshot_moves_through_take_over_lost(self):
+        """A real temp repo: dirty laptop tree -> snapshot bundle -> takeover -> the same tree at the same path."""
+        root = os.path.realpath(self.tmp.name)
+        env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@t', GIT_COMMITTER_NAME='t',
+                   GIT_COMMITTER_EMAIL='t@t', GIT_CONFIG_GLOBAL='/dev/null')
+
+        def g(*a, cwd=root):
+            return subprocess.run(['git', '-c', 'init.defaultBranch=main', *a], cwd=cwd, env=env, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        origin, top = os.path.join(root, 'gh', 'demo.git'), os.path.join(root, 'work', 'demo')
+        os.makedirs(os.path.dirname(origin))
+        g('init', '-q', '--bare', origin)
+        g('clone', '-q', origin, top)
+        Path(top, 'a.txt').write_text('a')
+        g('add', '.', cwd=top); g('commit', '-qm', 'a', cwd=top); g('push', '-q', 'origin', 'HEAD:main', cwd=top)
+        Path(top, 'a.txt').write_text('a2')  # dirty
+        Path(top, 'n.txt').write_text('new')  # untracked
+        r = {'main': top, 'top': top, 'slug': 'server:gh/demo.git', 'branch': 'main', 'sha': g('rev-parse', 'HEAD', cwd=top)}
+        with mock.patch.dict(os.environ, {'AGENT_BUS_CLIENT_DIR': os.path.join(root, 'client')}):
+            snap, why = bus.snapshot_repo(A, r, 0)
+        self.assertIsNotNone(snap, why)
+        os.rename(top, top + '.laptop')  # server has no copy at this path yet
+        self.set_session(A, stage=json.dumps(dict(self.stage, cwd=top, repos=[dict(r, snap=snap)])))
+        bus.wake, bus._wake_one = self.saved['wake'], self.saved['_wake_one']
+
+        def ssh(cmd, timeout=40):  # server is this machine: the prepare runs for real, tmux is a stub
+            self.ssh_calls.append(cmd)
+            if cmd.startswith('bash -c'):
+                p = subprocess.run(['/bin/sh', '-c', cmd], capture_output=True, text=True, timeout=timeout,
+                                   env=dict(env, HOME=root))
+                return p.returncode, p.stdout
+            return 0, self.tmux_alive
+        bus.ssh = ssh
+        with mock.patch.object(bus, 'claude_bin', lambda: 'claude', create=True):
+            out = bus.take_over_lost(self.c)
+        self.assertTrue(out[0].startswith('moved: '), (out, self.evs('stage-failed')))
+        self.assertEqual(self.s()['host'], 'server')
+        self.assertEqual((Path(top, 'a.txt').read_text(), Path(top, 'n.txt').read_text()), ('a2', 'new'))
+        self.assertEqual(g('rev-parse', 'HEAD', cwd=top), r['sha'])
 
     def test_pull_runs_it_on_the_server(self):
         out = bus.pull(self.c)
@@ -4787,8 +5110,7 @@ class MoveAllTest(DeliverBase):
                       'size': os.path.getsize(self.tfile), 'repos': []}
         for sid, title in ((A, 'Tarea A'), (B, 'Tarea B')):
             self.set_session(sid, host='local', pane='w4:p1' if sid == A else 'w4:p2', title=title,
-                             stage=json.dumps(self.stage), last_seen=bus.now(), last_event='PostToolUse',
-                             ended_at=None, parked_at=None)
+                             stage=json.dumps(self.stage), last_seen=bus.now(), ended_at=None, parked_at=None)
 
         def wake(c, n=2, only=None, **kw):
             self.wake_kw = kw
@@ -5055,7 +5377,7 @@ class PullClientRoleStepsTest(BusBase):
         os.environ['AGENT_BUS_ROLE'] = 'client'
         self.addCleanup(os.environ.__setitem__, 'AGENT_BUS_ROLE', 'local')
         self.calls = []
-        for name, f in (('laptop_heartbeat', lambda c: self.calls.append('heartbeat')),
+        for name, f in (('laptop_heartbeat', lambda c, *a: self.calls.append('heartbeat')),
                         ('reap_taken_over', lambda c, *a, **k: self.calls.append('reap') or [A]),
                         ('stage_idle', lambda c, *a, **k: self.calls.append('idle') or []),
                         ('apply_done_journal', lambda c: set())):

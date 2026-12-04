@@ -518,7 +518,7 @@ def connect():
                        ("deliveries", "place TEXT"), ("deliveries", "live_only INTEGER DEFAULT 0"),
                        ("deliveries", "channel TEXT"), ("deliveries", "kind TEXT"),
                        ("sessions", "stage TEXT"),
-                       ("sessions", "last_event TEXT"),
+                       ("sessions", "last_prompt_at TEXT"),
                        ("initiatives", "progress_done INTEGER"), ("initiatives", "progress_doing INTEGER"),
                        ("initiatives", "progress_total INTEGER"), ("initiatives", "progress_at TEXT"),
                        ("initiatives", "progress_by TEXT")):
@@ -1039,7 +1039,10 @@ def client_hook(argv):
         pre = laptop_fields(p) if not flag(argv, "--host") else None  # --host: a replayed server line
     outbox_append({"kind": "hook", "raw": raw, "pre": pre, "args": argv})
     kick_flush()
-    if not label and pre is not None and isinstance(p, dict) and taken_over_here(p.get("session_id"), pre.get("pane")):
+    if not label and pre is not None and isinstance(p, dict) and p.get("hook_event_name") == "SessionStart" and \
+            p.get("source") in ("startup", "resume"):
+        clear_taken_over(p.get("session_id"))  # a new process in this pane: the stopped copy is gone
+    elif not label and pre is not None and isinstance(p, dict) and taken_over_here(p.get("session_id"), pre.get("pane")):
         # the server runs this session now: this laptop copy stops (never two copies at work)
         sys.stdout.write(json.dumps({"continue": False, "stopReason": f"This session runs on {SERVER_LABEL} now (taken over "
                                      "while the laptop was away). This laptop copy stops; its folder stays as it is."}))
@@ -1049,37 +1052,14 @@ def client_hook(argv):
         ev, sid = p.get("hook_event_name"), p.get("session_id")
         if ev == "SessionEnd":
             spawn_stage(sid, wait_close=30)
-        elif ev == "Stop" or (ev == "PostToolUse" and turn_stage_due(sid)):
-            # a fresh stage at each turn end (and during a long turn): if the laptop is lost, the server can go on
+        elif ev == "Stop":
+            # a fresh stage at each turn end: if the laptop is lost, the server can go on (the laptop pull stages a
+            # working session every STAGE_TURN_EVERY_S)
             spawn_stage(sid, wait_close=0, live=True)
 
 
-STAGE_TURN_EVERY_S = 120  # s: during a turn, PostToolUse starts at most one live stage of a session in this time
-
-
-def turn_stage_due(sid):
-    """True (and the stamp renewed) when the last PostToolUse stage of `sid` is older than STAGE_TURN_EVERY_S."""
-    if not sid:
-        return False
-    d = os.path.join(client_dir(), "stage-stamps")
-    f = os.path.join(d, re.sub(r"[^\w-]", "", sid)[:64])
-    try:
-        if time.time() - os.path.getmtime(f) < STAGE_TURN_EVERY_S:
-            return False
-    except OSError:
-        pass
-    try:
-        os.makedirs(d, exist_ok=True)
-        with open(f, "w"):
-            pass
-        os.utime(f, None)
-    except OSError:
-        return False
-    return True
-
-
 def client_cli(argv):
-    """A command in client role: send what is queued (briefly), then run it against server. When server
+    """A command in client role: send what is queued (briefly), then run it against the server. When the server
     is away: queue the writes, give empty answers to the soft reads, refuse the rest (exit 3)."""
     cmd, args = argv[0], argv[1:]
     if cmd == "flush":
@@ -2013,10 +1993,6 @@ def move_cleared(c, sid, p, host, place, t):
     return o
 
 
-TURN_EVENTS = ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "StopFailure")
-MID_TURN_EVENTS = ("UserPromptSubmit", "PostToolUse")
-
-
 def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
     """Handle one Claude hook payload. host set and not this machine = replayed from server: cwd and
     transcript_path are server paths, so nothing is read from this disk. pre: laptop_fields() of a laptop
@@ -2050,8 +2026,8 @@ def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
         except Exception as e:
             log_line(f"overlap resolve: {e}")
     with c:
-        if ev in TURN_EVENTS:  # mid-turn = the last one is UserPromptSubmit or PostToolUse (a lost laptop, slice 3)
-            c.execute("UPDATE sessions SET last_event=? WHERE session_id=?", (ev, sid))
+        if ev == "UserPromptSubmit":  # a lost-laptop takeover needs a stage after the owner's last prompt
+            c.execute("UPDATE sessions SET last_prompt_at=? WHERE session_id=?", (t, sid))
         if ev == "StopFailure":  # a refused login: refused_restart_sweep restarts the process after a switch
             if p.get("error") in REFUSED_ERRORS:
                 c.execute("INSERT INTO events VALUES(?,?,?,?)",
@@ -4461,6 +4437,10 @@ if [ ! -d "$main/.git" ] && [ ! -f "$main/.git" ]; then
 fi
 git -C "$main" fetch -q origin
 [ -z "$bundle" ] || git -C "$main" fetch -q "$bundle" "+$sref:$sref"
+# -B below resets the server branch: never over commits that only the server branch has
+[ -z "$br" ] || ! git -C "$main" rev-parse -q --verify "refs/heads/$br" >/dev/null || \
+  [ -z "$(git -C "$main" rev-list -n1 "refs/heads/$br" --not "$sha" --remotes)" ] || \
+  { echo "the server branch $br has its own commits" >&2; exit 1; }
 if [ "$top" != "$main" ]; then
   if [ ! -e "$top" ]; then
     if [ -n "$br" ] && git -C "$main" rev-parse -q --verify "origin/$br" >/dev/null; then
@@ -4493,50 +4473,196 @@ git -C "$top" merge-base --is-ancestor "$sha" HEAD && echo READY
 LAPTOP_ONLY_DIRS = ("Downloads", "Desktop", "Documents", "Pictures", "Movies", "Library", "Docs")
 
 
-def laptop_only_use(sid):
-    """Why the session's history ties it to the laptop (browser tools, files in Downloads…), or ""."""
+def transcript_scan(sid):
+    """What the session's tool calls used: {"tied": why it is tied to the laptop or "", "dirs": [repo-looking folders
+    under ~]}. The transcript only grows, so a cache (client_dir()/scan-cache) keeps the result and the offset read;
+    the next call reads only the new tail. A different path or a shorter file: a full scan."""
     import glob
     files = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{sid}.jsonl"))
     if not files:
-        return ""
-    home = re.escape(os.path.expanduser("~"))
-    pat = re.compile(home + r"/(" + "|".join(LAPTOP_ONLY_DIRS) + r")/")
+        return {"tied": "", "dirs": []}
+    path = files[0]
+    cache = os.path.join(client_dir(), "scan-cache", f"{sid}.json")
     try:
-        for line in open(files[0], errors="replace"):
-            if '"tool_use"' not in line:
-                continue
-            if "mcp__claude-in-chrome__" in line or "mcp__computer-use__" in line:
-                return "it used the browser or the desktop"
-            m = pat.search(line)
-            if m and ".claude/" not in line[max(0, m.start() - 10):m.end()]:
-                return f"it used files in ~/{m.group(1)}"
+        res = json.load(open(cache))
+        if res.get("path") != path or os.path.getsize(path) < res.get("offset", 0):
+            res = None
+    except (OSError, ValueError):
+        res = None
+    res = res or {"path": path, "offset": 0, "tied": "", "dirs": []}
+    home = re.escape(os.path.expanduser("~"))
+    tie = re.compile(home + r"/(" + "|".join(LAPTOP_ONLY_DIRS) + r")/")
+    repo = re.compile(home + r"/([\w.-]+)(/\.worktrees/[\w.-]+)?")
+    dirs = set(res["dirs"])
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(res["offset"])
+            for raw in fh:
+                if not raw.endswith(b"\n"):
+                    break  # a line the writer has not finished: the next scan reads it
+                res["offset"] += len(raw)
+                line = raw.decode("utf-8", "replace")
+                if '"tool_use"' not in line:
+                    continue
+                if not res["tied"]:
+                    if "mcp__claude-in-chrome__" in line or "mcp__computer-use__" in line:
+                        res["tied"] = "it used the browser or the desktop"
+                    else:
+                        m = tie.search(line)
+                        if m and ".claude/" not in line[max(0, m.start() - 10):m.end()]:
+                            res["tied"] = f"it used files in ~/{m.group(1)}"
+                for m in repo.finditer(line):
+                    dirs.add(os.path.expanduser("~/" + m.group(1) + (m.group(2) or "")))
     except OSError:
-        return ""
-    return ""
+        return {"tied": "", "dirs": []}
+    res["dirs"] = sorted(dirs)
+    try:
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        tmp = f"{cache}.{os.getpid()}"
+        with open(tmp, "w") as fh:
+            json.dump(res, fh)
+        os.replace(tmp, cache)
+    except OSError:
+        pass
+    return res
+
+
+def laptop_only_use(sid):
+    """Why the session's history ties it to the laptop (browser tools, files in Downloads…), or ""."""
+    return transcript_scan(sid)["tied"]
 
 
 def used_repo_dirs(sid):
     """Repo folders (main clones and worktrees under ~) that the session's tool calls used and that still exist."""
-    import glob
-    files = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{sid}.jsonl"))
-    if not files:
-        return []
-    home = re.escape(os.path.expanduser("~"))
-    pat = re.compile(home + r"/([\w.-]+)(/\.worktrees/[\w.-]+)?")
-    seen = set()
+    return [d for d in transcript_scan(sid)["dirs"]
+            if os.path.isdir(d) and os.path.exists(os.path.join(d, ".git"))]
+
+
+STAGE_DIR = ".local/state/agent-bus/stage"  # on the server, under its home: the staged transcripts
+STAGE_HASH_TAIL = 65536
+
+
+def stage_rel(sid):
+    return f"{STAGE_DIR}/{sid}.jsonl"
+
+
+def transcript_cut(f):
+    """The size of transcript `f` up to its last newline (a line the writer has not finished is left out)."""
+    size = os.path.getsize(f)
+    with open(f, "rb") as fh:
+        pos = size
+        while pos > 0:
+            n = min(pos, 65536)
+            fh.seek(pos - n)
+            i = fh.read(n).rfind(b"\n")
+            if i >= 0:
+                return pos - n + i + 1
+            pos -= n
+    return 0
+
+
+def stage_transcript(sid, f):
+    """Laptop: copy transcript `f`, cut at its last newline, to the stage file on the server (stage_rel), not to the
+    live path: a server copy of the session is never touched (move_staged copies the stage there at takeover).
+    Append-style: only the bytes after the stage file's size go. Safe when the laptop file was rewritten (a JSONL
+    transcript only grows; a rewrite changes or shortens the bytes the stage already has): the hash of the stage
+    tail must match the same bytes here, else the whole file goes again. Returns the size on the server (verified),
+    or None. The subagent folder goes with rsync to stage/<sid>/."""
     try:
-        for line in open(files[0], errors="replace"):
-            if '"tool_use"' not in line:
-                continue
-            for m in pat.finditer(line):
-                seen.add(os.path.expanduser("~/" + m.group(1) + (m.group(2) or "")))
+        cut = transcript_cut(f)
     except OSError:
-        return []
-    out = []
-    for d in sorted(seen):
-        if os.path.isdir(d) and os.path.exists(os.path.join(d, ".git")):
-            out.append(d)
-    return out
+        return None
+    rel = stage_rel(sid)
+    rc, out = ssh(f'f={shlex_quote(rel)}; mkdir -p "${{f%/*}}" || exit 1; s=$(wc -c <"$f" 2>/dev/null | tr -d " "); '
+                  f's=${{s:-0}}; k=$((s<{STAGE_HASH_TAIL}?s:{STAGE_HASH_TAIL})); echo "$s"; '
+                  f'tail -c "$k" "$f" 2>/dev/null | shasum -a 256 | cut -d" " -f1')
+    if rc != 0:
+        return None
+    try:
+        lines = out.split()
+        have, digest = int(lines[0]), lines[1]
+    except (ValueError, IndexError):
+        return None
+    start = 0
+    if 0 < have <= cut:
+        k = min(have, STAGE_HASH_TAIL)
+        with open(f, "rb") as fh:
+            fh.seek(have - k)
+            if hashlib.sha256(fh.read(k)).hexdigest() == digest:
+                start = have
+    if start == cut and have == cut:
+        size = cut
+    else:
+        q = shlex_quote(rel)
+        cmd = (f'cat >> {q} && wc -c <{q}' if start else f'cat > {q}.tmp && mv {q}.tmp {q} && wc -c <{q}')
+        size = ssh_stream(cmd, f, start, cut)
+    if size != cut:
+        return None
+    d = os.path.join(os.path.dirname(f), sid)
+    if os.path.isdir(d):
+        try:
+            p = subprocess.run(["rsync", "-a", "--delete", d + "/", f"{SERVER_HOST}:{STAGE_DIR}/{sid}/"],
+                               capture_output=True, timeout=120)
+            if p.returncode != 0:
+                return None
+        except Exception:
+            return None
+    return size
+
+
+def ssh_stream(cmd, f, start, end):
+    """Run `cmd` on the server with bytes [start, end) of local file `f` on its stdin. Returns the integer it prints,
+    or None. Tests replace this."""
+    try:
+        p = subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", SERVER_HOST, cmd],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        with open(f, "rb") as fh:
+            fh.seek(start)
+            left = end - start
+            while left > 0:
+                b = fh.read(min(left, 1 << 20))
+                if not b:
+                    break
+                p.stdin.write(b)
+                left -= len(b)
+        p.stdin.close()
+        out = p.stdout.read()
+        if p.wait(timeout=300) != 0:
+            return None
+        return int(out.split()[0])
+    except Exception:
+        return None
+
+
+def install_staged_transcript(st):
+    """Server: copy the first st.size bytes of the stage file to the live transcript path (temp file, then
+    rename) and the staged subagent folder next to it. Returns None, or why not."""
+    path, size = st.get("path") or "", st.get("size")
+    src = os.path.expanduser("~/" + st["stage_path"])
+    try:
+        if os.path.getsize(src) < (size or 0):
+            return f"the staged transcript on {SERVER_LABEL} is shorter than the laptop one"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.stage-{os.getpid()}"
+        with open(src, "rb") as a, open(tmp, "wb") as b:
+            left = size
+            while left > 0:
+                x = a.read(min(left, 1 << 20))
+                if not x:
+                    break
+                b.write(x)
+                left -= len(x)
+        if os.path.getsize(tmp) != size:
+            os.remove(tmp)
+            return "the staged transcript copy is short"
+        os.replace(tmp, path)
+        sub = os.path.splitext(src)[0]
+        if os.path.isdir(sub):
+            dst = os.path.join(os.path.dirname(path), os.path.basename(sub))
+            shutil.copytree(sub, dst, dirs_exist_ok=True)
+    except (OSError, TypeError) as e:
+        return f"no staged transcript on {SERVER_LABEL} ({e.__class__.__name__})"
+    return None
 
 
 def copy_transcript(sid):
@@ -4599,10 +4725,10 @@ def prepare_repos(repos, before_each=None):
     return True, None
 
 
-# ---- stage: a laptop session that parks or ends gets ready to resume on server (slice 5) ----------------
+# ---- stage: a laptop session that parks or ends gets ready to resume on the server (slice 5) ----------------
 # The laptop writes sessions.stage (JSON) after the session closes: ok + the repo plans + the transcript size
-# (the transcript is copied to the same path on server), or ok=false + why (browser use, files in
-# ~/Downloads, a dirty repo…). server then wakes the session itself, also with the laptop closed.
+# (the transcript goes to a stage file on the server, stage_transcript), or ok=false + why (browser use, files in
+# ~/Downloads, a dirty repo…). the server then wakes the session itself, also with the laptop closed.
 STAGE_CLOSE_WAIT = 180  # s: park closes the tab in 15 s; a turn may still end after that
 
 
@@ -4657,18 +4783,21 @@ def _stage_session(c, sid, wait_close, poll, live=False):
     s2 = c.execute("SELECT host FROM sessions WHERE session_id=?", (sid,)).fetchone()
     if s2 is None or (s2["host"] or "local") != "local":
         return False, "not a laptop session"
-    if plan and not copy_transcript(sid):
+    size = stage_transcript(sid, f) if plan else None
+    if plan and size is None:
         plan, why = None, "the transcript copy failed"
     if plan:
         keys = ("main", "top", "slug", "branch", "sha")
         st.update(ok=True, cwd=plan["cwd"], repos=[{**{k: r.get(k) for k in keys}, **({"snap": r["snap"]} if r.get("snap") else {})}
-                                                   for r in repos], path=f,
-                  size=os.path.getsize(f))
+                                                   for r in repos], path=f, size=size,
+                  stage_path=stage_rel(sid))
     else:
         st.update(ok=False, why=why)
     with c:
-        n = c.execute("UPDATE sessions SET stage=? WHERE session_id=? AND COALESCE(host, 'local')='local'",
-                      (json.dumps(st), sid)).rowcount
+        # Not when the session left the laptop meanwhile, or the server takes it over now (taking): a late stage
+        # must not replace the stage that the takeover uses.
+        n = c.execute("UPDATE sessions SET stage=? WHERE session_id=? AND COALESCE(host, 'local')='local' AND "
+                      "json_extract(COALESCE(stage, '{}'), '$.taking') IS NULL", (json.dumps(st), sid)).rowcount
         if n:
             event(c, sid, "stage", {k: st.get(k) for k in ("ok", "why", "cwd", "size")})
     if not n:
@@ -4680,7 +4809,9 @@ def _stage_session(c, sid, wait_close, poll, live=False):
 # ---- snapshot: a dirty or unpushed laptop tree moves without a push to GitHub (slice 2) -------------------------
 SNAP_MAX_FILES = 500                 # untracked files (not ignored) in one repo
 SNAP_MAX_BYTES = 20 * 1024 * 1024    # their total size
-SECRET_NAME_RE = re.compile(r"^(\.env.*|.*\.pem|.*\.key|id_rsa.*|credentials.*|.*\.p12)$")
+SECRET_NAME_RE = re.compile(r"^(\.env(?!\.(example|sample|template)$).*|.*\.pem|.*\.key|id_rsa.*|id_ed25519.*|"
+                            r"id_ecdsa.*|credentials(\.json|\.ya?ml|\.csv|\.ini)?|\.npmrc|\.netrc|.*\.tfvars|.*\.p12|"
+                            r".*\.pfx|.*\.keystore|service-account.*\.json)$")
 
 
 def snapshot_repo(sid, r, n):
@@ -4710,7 +4841,9 @@ def snapshot_repo(sid, r, n):
     safe = re.sub(r"[^\w-]", "", sid)[:64]
     d = os.path.join(client_dir(), "snapshots", safe)
     os.makedirs(d, exist_ok=True)
-    idx, bundle, ref = os.path.join(d, f"{n}.index"), os.path.join(d, f"{n}.bundle"), f"refs/agent-bus/snap-{safe[:8]}-{n}"
+    # One bundle name per stage: a takeover that reads the last stage never meets a bundle the next stage rewrites.
+    idx, ref = os.path.join(d, f"{n}.index"), f"refs/agent-bus/snap-{safe[:8]}-{n}"
+    bundle = os.path.join(d, f"{n}-{time.time_ns()}.bundle")
     env = dict(os.environ, GIT_INDEX_FILE=idx, GIT_AUTHOR_NAME="agent-bus", GIT_AUTHOR_EMAIL="agent-bus@localhost",
                GIT_COMMITTER_NAME="agent-bus", GIT_COMMITTER_EMAIL="agent-bus@localhost")
 
@@ -4748,12 +4881,17 @@ def snapshot_repo(sid, r, n):
         g("update-ref", "-d", ref)
     if rc != 0:
         return None, "git cannot write the snapshot bundle"
+    for x in os.listdir(d):  # the older bundles of this repo (the server drops its copies in copy_bundle)
+        if x.endswith(".bundle") and (x == f"{n}.bundle" or x.startswith(f"{n}-")) and x != os.path.basename(bundle):
+            _rm(os.path.join(d, x))
     return {"head": sha, "wip": wip, "ref": ref, "bundle": bundle}, None
 
 
 def copy_bundle(path):
-    """Copy a snapshot bundle to the same path on the server. Tests replace this."""
-    rc, _ = ssh(f"mkdir -p {shlex_quote(os.path.dirname(path))}")
+    """Copy a snapshot bundle to the same path on the server, and drop the bundles there older than one hour (a
+    takeover in progress still has the one it read). Tests replace this."""
+    d = shlex_quote(os.path.dirname(path))
+    rc, _ = ssh(f"mkdir -p {d} && find {d} -name '*.bundle' -mmin +60 -delete")
     if rc != 0:
         return False
     try:
@@ -4798,19 +4936,20 @@ STAGE_RETRY_S = 600      # s between two tries
 
 
 def move_staged(c, sid, s):
-    """server: move a staged laptop session here (repos at the same path, transcript already copied).
+    """Server: move a staged laptop session here (repos at the same path; the staged transcript goes to its live path).
     A transcript problem, or STAGE_TRIES failed prepares (STAGE_RETRY_S apart), mark the stage not ok: no retry
     loop; the laptop can still wake the session."""
     st = stage_of(s)
     why = None
     path = st.get("path") or ""
-    try:
-        if os.path.getsize(path) != st.get("size"):
-            why = f"the transcript on {SERVER_LABEL} differs from the laptop one"
-    except (OSError, TypeError):
-        why = f"no transcript on {SERVER_LABEL}"
-    if not why and any((r.get("snap") or {}).get("head", r.get("sha")) != r.get("sha") for r in st.get("repos") or []):
-        why = "the snapshot does not match the staged HEAD"
+    if st.get("stage_path"):
+        why = install_staged_transcript(st)
+    else:  # a stage of an older agent-bus: the transcript is at its live path
+        try:
+            if os.path.getsize(path) != st.get("size"):
+                why = f"the transcript on {SERVER_LABEL} differs from the laptop one"
+        except (OSError, TypeError):
+            why = f"no transcript on {SERVER_LABEL}"
     final = bool(why)  # a transcript problem stays; a prepare failure (network, GitHub) may pass on a later try
     if not why:
         def renew():
@@ -6668,10 +6807,50 @@ IDLE_STAGE_S = 60          # s with no activity before an idle live laptop sessi
 IDLE_STAGE_MAX = 2         # stages started in one pull
 
 
-def laptop_heartbeat(c):
+HERDR_WORKING = "working"  # `herdr agent list` agent_status of a turn that runs (others: idle, done, blocked, unknown)
+
+
+def laptop_heartbeat(c, agents=None):
+    """Laptop pull: the heartbeat, with the Herdr status of each Claude session at this time (data: {at, status}).
+    A lost-laptop takeover moves only a session that was working at the last heartbeat."""
+    st = {(a.get("agent_session") or {}).get("value"): a.get("agent_status") for a in agents or []
+          if a.get("agent") == "claude" and (a.get("agent_session") or {}).get("value")}
+    t = now()
+    with c:  # no agent list (a heartbeat during a long wake): the last status stays
+        c.execute("INSERT INTO machines(name, seen, data) VALUES('laptop', ?, ?) ON CONFLICT(name) DO UPDATE SET "
+                  "seen=excluded.seen, data=COALESCE(excluded.data, machines.data)",
+                  (t, json.dumps({"at": t, "status": st}) if agents is not None else None))
+
+
+def laptop_status(c):
+    """{sid: Herdr status} of the last laptop heartbeat ({} with old laptop code or a Herdr failure)."""
+    try:
+        r = c.execute("SELECT data FROM machines WHERE name='laptop'").fetchone()
+        return (json.loads(r["data"] or "{}").get("status") or {}) if r else {}
+    except BusOffline:
+        raise
+    except Exception:
+        return {}
+
+
+SERVER_TICK_NAME = SERVER_LABEL
+SERVER_GAP_S = 300  # s: a longer gap between two server ticks (restart, outage, sleep) starts a new watch
+
+
+def server_tick(c, busy=False):
+    """Server pull: record this tick. up_since resets after a gap: the server did not watch the laptop then.
+    busy: a tick after a long step of this run (a takeover): no reset."""
+    t = now()
+    r = c.execute("SELECT seen, data FROM machines WHERE name=?", (SERVER_TICK_NAME,)).fetchone()
+    try:
+        up = json.loads(r["data"] or "{}").get("up_since") if r else None
+    except ValueError:
+        up = None
+    if not r or not up or (not busy and (r["seen"] or "") < ago_s(SERVER_GAP_S)):
+        up = t
     with c:
-        c.execute("INSERT INTO machines(name, seen) VALUES('laptop', ?) ON CONFLICT(name) DO UPDATE SET seen=excluded.seen",
-                  (now(),))
+        c.execute("INSERT INTO machines(name, seen, data) VALUES(?, ?, ?) ON CONFLICT(name) DO UPDATE SET "
+                  "seen=excluded.seen, data=excluded.data", (SERVER_TICK_NAME, t, json.dumps({"up_since": up})))
 
 
 def laptop_away(c, after=None):
@@ -6701,19 +6880,27 @@ def laptop_lost_s():
     return max(LAPTOP_AWAY_S, v)
 
 
+STAGE_TURN_EVERY_S = 120  # s: a working laptop session gets a live stage at least this often (lost-laptop takeover)
+
+
 def stage_idle(c, panes=None, agents=None):
-    """Laptop: start a live stage for idle laptop sessions with activity since their last stage. Returns sids."""
+    """Laptop: start a live stage for idle laptop sessions with activity since their last stage, and for working
+    ones every STAGE_TURN_EVERY_S (a turn of only Read or MCP tools fires no hook). Returns sids."""
     agents = herdr_json("agent", "list").get("agents", []) if agents is None else agents
     out = []
     for a in agents:
         sid = (a.get("agent_session") or {}).get("value")
-        if not sid or a.get("agent") != "claude" or a.get("agent_status") not in ("idle", "done"):
+        working = a.get("agent_status") == HERDR_WORKING
+        if not sid or a.get("agent") != "claude" or (a.get("agent_status") not in ("idle", "done") and not working):
             continue
         s = c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
         if s is None or (s["host"] or "local") != "local" or s["parked_at"] or s["ended_at"]:
             continue
-        seen = s["last_seen"] or ""
-        if not seen or seen > ago_s(IDLE_STAGE_S) or (stage_of(s).get("seen") or "") >= seen:
+        seen, st = s["last_seen"] or "", stage_of(s)
+        if working:
+            if (st.get("at") or "") > ago_s(STAGE_TURN_EVERY_S):
+                continue
+        elif not seen or seen > ago_s(IDLE_STAGE_S) or (st.get("seen") or "") >= seen:
             continue
         spawn_stage(sid, wait_close=0, live=True)
         out.append(sid)
@@ -6751,7 +6938,10 @@ def reap_taken_over(c, panes=None, agents=None):
                      "AND at>=?", (sid, ev["at"])).fetchone():
             continue
         f = transcript_file(sid)
-        size = os.path.getsize(f) if f else None
+        try:
+            size = transcript_cut(f) if f else None  # the stage size is cut at the last newline too
+        except OSError:
+            size = None
         st = stage_of(s)
         used = a.get("agent_status") not in ("idle", "done") or size != st.get("size")
         mark_taken_over(sid, pane)
@@ -6783,6 +6973,26 @@ def mark_taken_over(sid, pane):
             fh.write(pane)
     except OSError:
         pass
+
+
+def clear_taken_over(sid):
+    try:
+        os.remove(taken_over_marker(sid))
+    except OSError:
+        pass
+
+
+def clear_taken_over_markers(c):
+    """Laptop pull: drop the marker of a session that runs on the laptop again (a later laptop resume)."""
+    d = os.path.dirname(taken_over_marker("x"))
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return
+    for sid in names:
+        r = c.execute("SELECT host FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        if r is None or (r["host"] or "local") == "local":
+            clear_taken_over(sid)
 
 
 def taken_over_here(sid, pane):
@@ -7054,10 +7264,11 @@ def tell_taken_over(c, sid):
 
 
 # ---- a lost laptop: the server takes over its working sessions (slice 3) ------------------------------------------
-# The laptop stages each live session at every turn end (and every 2 min in a long turn). With no laptop heartbeat
-# for laptop_lost_s(), each live laptop session with an ok stage and work (mid-turn, a met wait, a queued message)
-# resumes here from that stage. An idle session that waits for the owner stays. Never two copies at work: a laptop
-# hook raises last_seen, so the move refuses (move_staged) and the takeover goes back; when the laptop returns,
+# The laptop stages each live session at every turn end (and every 2 min while it works, from its pull). The laptop
+# is lost when the server watched it for laptop_lost_s() with no heartbeat and no laptop hook. Then each live laptop
+# session with an ok stage and work (working at the last heartbeat, a met wait, a queued message) resumes here from
+# that stage, one per tick. An idle session that waits for the owner stays. Never two copies at work: a laptop hook
+# raises last_seen, so the move refuses (move_staged) and the takeover goes back; when the laptop returns,
 # reap_taken_over stops its copy.
 LOST_RECENT_S = 6 * 3600  # s: only sessions active this long before now are candidates
 LOST_WAIT_KEY = "laptop-lost"
@@ -7066,10 +7277,42 @@ LOST_WAKE = ("The laptop went away at {at} UTC. You were moved to {server} and y
              "the laptop files are not here: for a laptop-only step use `polar handoff`.")
 
 
-def lost_work(c, s):
-    """Why a live laptop session must go on when the laptop is lost, or None (an idle session stays)."""
+def laptop_lost_since(c):
+    """Server: the last sign of life of a lost laptop, or None. Lost: no heartbeat and no laptop hook (newest
+    last_seen of a laptop session) for laptop_lost_s(), and the server ticked all that time (server_tick): after a
+    the server restart or outage an old heartbeat is not a lost laptop."""
+    lost_s = laptop_lost_s()
+    seen = laptop_seen_before(c, lost_s)
+    if not seen:
+        return None
+    r = c.execute("SELECT data FROM machines WHERE name=?", (SERVER_TICK_NAME,)).fetchone()
+    try:
+        up = json.loads(r["data"] or "{}").get("up_since") if r else None
+    except ValueError:
+        up = None
+    if not up or up > ago_s(lost_s):
+        return None
+    hook = c.execute("SELECT MAX(last_seen) FROM sessions WHERE COALESCE(host, 'local')='local'").fetchone()[0] or ""
+    if hook >= ago_s(lost_s):
+        return None
+    return max(seen, hook)
+
+
+def server_online(timeout=5):
+    """Server reaches the Anthropic API host (one TCP connect). Offline: a takeover here could not run."""
+    import socket
+    try:
+        socket.create_connection(("api.anthropic.com", 443), timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
+def lost_work(c, s, status=None):
+    """Why a live laptop session must go on when the laptop is lost, or None (an idle session stays). status: the
+    Herdr status of the last heartbeat; only «working» counts (idle, done, a prompt on screen, no status: it stays)."""
     sid = s["session_id"]
-    if s["last_event"] in MID_TURN_EVENTS:
+    if (laptop_status(c) if status is None else status).get(sid) == HERDR_WORKING:
         return "mid-turn"
     if c.execute("SELECT 1 FROM waits WHERE session_id=? AND met_at IS NOT NULL AND woken_at IS NULL AND "
                  "cancelled_at IS NULL", (sid,)).fetchone():
@@ -7082,38 +7325,56 @@ def lost_work(c, s):
 def take_over_lost(c):
     """Server tick: with the laptop lost, take over its working staged sessions. Returns lines. A full resume
     budget stops the run (the next tick goes on); the one Polar card goes out when no candidate is left."""
-    lost = laptop_seen_before(c, laptop_lost_s())
+    lost = laptop_lost_since(c)
     if not lost:
         return []
-    out, later = [], False
+    status = laptop_status(c)
     rows = c.execute("SELECT * FROM sessions WHERE COALESCE(host, 'local')='local' AND ended_at IS NULL AND "
                      "parked_at IS NULL AND last_seen>=? ORDER BY last_seen DESC",
                      (ago_s(laptop_lost_s() + LOST_RECENT_S),)).fetchall()
+    todo = []
     for s in rows:
-        sid = s["session_id"]
-        if c.execute("SELECT 1 FROM events WHERE session_id=? AND type IN ('taken-over', 'lost-stay', "
-                     "'lost-takeover-failed') AND at>=?", (sid, lost)).fetchone():
+        if lost_handled(c, s["session_id"], lost):
             continue  # this loss is handled for it
-        work = lost_work(c, s)
-        if not work:
-            continue
-        st = stage_of(s)
+        work = lost_work(c, s, status)
+        if work:
+            todo.append((s, work))
+    if todo and not server_online():
+        log_change("lost-offline", f"the laptop looks lost, but {SERVER_LABEL} is offline too: no takeover")
+        return []
+    out, later = [], False
+    for s, work in todo:
+        sid, st = s["session_id"], stage_of(s)
+        why = None
         if not st.get("ok") or (st.get("retry_after") or "") > now():
+            why = st.get("why") or st.get("last_error") or "no stage yet"
+        elif s["last_prompt_at"] and (st.get("seen") or "") < s["last_prompt_at"]:
+            why = "the owner wrote a new message after its last saved point"
+        if why:
             with c:
-                event(c, sid, "lost-stay", {"lost": lost, "work": work,
-                                            "why": st.get("why") or st.get("last_error") or "no stage yet"})
-            out.append(f"stays on the laptop: {sid[:8]} ({st.get('why') or 'no stage'})")
+                event(c, sid, "lost-stay", {"lost": lost, "work": work, "why": why})
+            out.append(f"stays on the laptop: {sid[:8]} ({why})")
             continue
+        if later:
+            break  # one takeover per tick (a prepare can take minutes); the next tick goes on
         budget = resume_budget()
         if budget and recent_resumes(c) >= budget:
             out.append(f"later: {sid[:8]}: the resume budget is full; the next tick takes it over")
             later = True
             break
         ok, msg = take_over_lost_one(c, s, lost, work)
+        server_tick(c, busy=True)  # the takeover took long: the server did not miss the laptop meanwhile
         out.append(("moved: " if ok else "failed: ") + msg)
-    if not later:
-        tell_laptop_lost(c, lost)
+        later = True
+    if not any(lost_handled(c, s["session_id"], lost) is None for s, _ in todo):
+        tell_laptop_lost(c, lost)  # one card, when no candidate of this loss is left
     return out
+
+
+def lost_handled(c, sid, lost):
+    """The takeover event of `sid` for this loss (taken-over, lost-stay, lost-takeover-failed), or None."""
+    return c.execute("SELECT type FROM events WHERE session_id=? AND type IN ('taken-over', 'lost-stay', "
+                     "'lost-takeover-failed') AND at>=?", (sid, lost)).fetchone()
 
 
 def take_over_lost_one(c, s, lost, work, asked=False):
@@ -7123,11 +7384,11 @@ def take_over_lost_one(c, s, lost, work, asked=False):
     sid, seen, st, t = s["session_id"], s["last_seen"] or "", stage_of(s), now()
     with c:
         # In the write: the laptop may be back, or the session may have run since it was read.
-        if not asked and laptop_seen_before(c, laptop_lost_s()) != lost:
+        if not asked and laptop_lost_since(c) != lost:
             return False, f"{sid[:8]}: the laptop is back"
         # The stage is older than the last activity (a cut turn): the server goes on from the stage, so its time
         # becomes the last activity. A later laptop hook still makes the move refuse.
-        st2 = dict(st, seen=max(st.get("seen") or "", seen), lost=lost)
+        st2 = dict(st, seen=max(st.get("seen") or "", seen), lost=lost, taking=t)
         n = c.execute("UPDATE sessions SET ended_at=?, stage=? WHERE session_id=? AND ended_at IS NULL AND parked_at "
                       "IS NULL AND COALESCE(host, 'local')='local' AND COALESCE(last_seen, '')=?",
                       (t, json.dumps(st2), sid, seen)).rowcount
@@ -7157,6 +7418,7 @@ def take_over_lost_one(c, s, lost, work, asked=False):
         cur = c.execute("SELECT stage FROM sessions WHERE session_id=?", (sid,)).fetchone()
         st3 = stage_of(cur)
         st3.pop("lost", None)
+        st3.pop("taking", None)
         st3["seen"] = st.get("seen")
         c.execute("UPDATE sessions SET stage=? WHERE session_id=? AND COALESCE(host, 'local')='local'",
                   (json.dumps(st3), sid))
@@ -7842,16 +8104,20 @@ def pull(c, max_n=5, budget=60.0):
     # server job is down, or rolled back to the laptop); the lease keeps the two tries apart. Local role: all rows.
     # Router inbox lines (session_id '') go to the machine where the router runs now, whatever their host.
     role = bus_role()
-    if role == "client":  # the laptop (slice 5b): heartbeat, close copies server took over, stage idle sessions
-        try:
-            laptop_heartbeat(c)
-            for sid in reap_taken_over(c):
+    if role == "client":  # the laptop (slice 5b): heartbeat, close copies the server took over, stage idle sessions
+        agents = herdr_json("agent", "list").get("agents", [])  # {} on a Herdr failure: no session is working
+
+        def reap():
+            clear_taken_over_markers(c)
+            for sid in reap_taken_over(c, agents=agents):
                 out.append(f"closed laptop copy of {sid[:8]}: {SERVER_LABEL} took it over")
-            stage_idle(c)
-        except BusOffline:
-            raise
-        except Exception as e:
-            log_line(f"pull laptop steps: {e}")
+        for step in (lambda: laptop_heartbeat(c, agents), reap, lambda: stage_idle(c, agents=agents)):
+            try:  # one failing step does not stop the others
+                step()
+            except BusOffline:
+                raise
+            except Exception as e:
+                log_line(f"pull laptop steps: {e}")
     if role in ("client", "server"):
         try:
             dead_sweep(c)
@@ -7861,6 +8127,7 @@ def pull(c, max_n=5, budget=60.0):
             log_line(f"dead sweep: {e}")
     if role == "server":  # slice 3: the laptop is lost; its working sessions go on here
         try:
+            server_tick(c)
             out += take_over_lost(c)
         except BusOffline:
             raise
