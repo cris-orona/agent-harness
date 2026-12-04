@@ -3837,11 +3837,24 @@ class ClientHookStageTest(BusBase):
     def test_session_end_stages(self):
         self.assertEqual(self.run_hook({'hook_event_name': 'SessionEnd', 'session_id': A}), [(A, {'wait_close': 30})])
 
-    def test_stop_does_not(self):
-        self.assertEqual(self.run_hook({'hook_event_name': 'Stop', 'session_id': A}), [])
+    def test_stop_stages_live_without_wait(self):
+        self.assertEqual(self.run_hook({'hook_event_name': 'Stop', 'session_id': A}), [(A, {'wait_close': 0, 'live': True})])
+
+    def test_post_tool_use_stages_at_most_once_in_two_minutes(self):
+        os.environ['AGENT_BUS_CLIENT_DIR'] = os.path.join(self.tmp.name, 'client')
+        self.addCleanup(os.environ.pop, 'AGENT_BUS_CLIENT_DIR', None)
+        p = {'hook_event_name': 'PostToolUse', 'session_id': A, 'tool_name': 'Bash'}
+        self.assertEqual(self.run_hook(p), [(A, {'wait_close': 0, 'live': True})])
+        self.assertEqual(self.run_hook(p), [])
+        self.assertEqual(self.run_hook(dict(p, session_id=B)), [(B, {'wait_close': 0, 'live': True})])
+        stamp = os.path.join(os.environ['AGENT_BUS_CLIENT_DIR'], 'stage-stamps', A)
+        old = bus.time.time() - bus.STAGE_TURN_EVERY_S - 1
+        os.utime(stamp, (old, old))
+        self.assertEqual(self.run_hook(p), [(A, {'wait_close': 0, 'live': True})])
 
     def test_replayed_server_line_does_not(self):
         self.assertEqual(self.run_hook({'hook_event_name': 'SessionEnd', 'session_id': A}, ['--host', 'server']), [])
+        self.assertEqual(self.run_hook({'hook_event_name': 'Stop', 'session_id': A}, ['--host', 'server']), [])
 
     def test_agent_machine_does_not_and_sends_its_name(self):
         recs = []

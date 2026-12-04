@@ -1034,8 +1034,37 @@ def client_hook(argv):
         pre = laptop_fields(p) if not flag(argv, "--host") else None  # --host: a replayed server line
     outbox_append({"kind": "hook", "raw": raw, "pre": pre, "args": argv})
     kick_flush()
-    if not label and pre is not None and isinstance(p, dict) and p.get("hook_event_name") == "SessionEnd":
-        spawn_stage(p.get("session_id"), wait_close=30)
+    if not label and pre is not None and isinstance(p, dict):
+        ev, sid = p.get("hook_event_name"), p.get("session_id")
+        if ev == "SessionEnd":
+            spawn_stage(sid, wait_close=30)
+        elif ev == "Stop" or (ev == "PostToolUse" and turn_stage_due(sid)):
+            # a fresh stage at each turn end (and during a long turn): if the laptop is lost, the server can go on
+            spawn_stage(sid, wait_close=0, live=True)
+
+
+STAGE_TURN_EVERY_S = 120  # s: during a turn, PostToolUse starts at most one live stage of a session in this time
+
+
+def turn_stage_due(sid):
+    """True (and the stamp renewed) when the last PostToolUse stage of `sid` is older than STAGE_TURN_EVERY_S."""
+    if not sid:
+        return False
+    d = os.path.join(client_dir(), "stage-stamps")
+    f = os.path.join(d, re.sub(r"[^\w-]", "", sid)[:64])
+    try:
+        if time.time() - os.path.getmtime(f) < STAGE_TURN_EVERY_S:
+            return False
+    except OSError:
+        pass
+    try:
+        os.makedirs(d, exist_ok=True)
+        with open(f, "w"):
+            pass
+        os.utime(f, None)
+    except OSError:
+        return False
+    return True
 
 
 def client_cli(argv):
