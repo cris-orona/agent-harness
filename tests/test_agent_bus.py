@@ -1196,8 +1196,8 @@ class MoveToServerTest(BusBase):
         self.g('clone', '-q', '--bare', self.origin, bare)
         sha = subprocess.run(['git', '-C', self.repo, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
         main = os.path.join(fake_home, 'tool')
-        q = {k: bus.shlex_quote(v) for k, v in (('main', main), ('top', main), ('slug', 'server:git/tool.git'),
-                                                  ('branch', 'main'), ('sha', sha))}
+        q = {k: bus.shlex_quote(v) for k, v in bus.prepare_vars({
+            'main': main, 'top': main, 'slug': 'server:git/tool.git', 'branch': 'main', 'sha': sha}).items()}
         env = {**os.environ, 'HOME': fake_home, 'GIT_CONFIG_NOSYSTEM': '1'}
         p = subprocess.run(['bash', '-c', bus.PREPARE_SH % q], capture_output=True, text=True, env=env, timeout=60)
         self.assertIn('READY', p.stdout, p.stderr)
@@ -3603,6 +3603,9 @@ class StageBase(BusBase):
         self.addCleanup(restore)
         bus.ssh = lambda cmd, timeout=40: self.ssh_calls.append(cmd) or self.ssh_rc
         bus.copy_transcript = lambda sid: self.copy_ok
+        self.bundle_ok, self.bundles = True, []
+        self.addCleanup(setattr, bus, 'copy_bundle', bus.copy_bundle)
+        bus.copy_bundle = lambda path: self.bundles.append(path) or self.bundle_ok
         bus.live_agent_sessions = lambda: self.live.pop(0) if len(self.live) > 1 else self.live[0]
         bus.time.sleep = lambda s: self.sleeps.append(s)
         os.environ['HOME'] = self.home
@@ -3637,13 +3640,12 @@ class StageSessionTest(StageBase):
         self.assertEqual(r['slug'], 'your-org/demo')
         self.assertEqual(len(self.events('stage')), 1)
 
-    def test_dirty_repo(self):
+    def test_dirty_repo_gets_a_snapshot(self):
         Path(self.repo, 'b.txt').write_text('b')
         ok, why = bus.stage_session(self.c, A)
-        self.assertEqual((ok, why), (False, 'uncommitted changes'))
-        st = self.stage()
-        self.assertFalse(st['ok'])
-        self.assertEqual(st['why'], 'uncommitted changes')
+        self.assertTrue(ok, why)
+        snap = self.stage()['repos'][0]['snap']
+        self.assertTrue(snap['wip'] and snap['bundle'])
 
     def test_browser_use(self):
         Path(self.transcript).write_text('{"type":"assistant","x":"tool_use","name":"mcp__claude-in-chrome__navigate"}\n')
@@ -3722,6 +3724,119 @@ class StageSessionTest(StageBase):
         self.assertTrue(ok, cwd)
         self.assertEqual(self.srow()['host'], bus.SERVER_HOST)
         self.assertTrue(any('READY' in c for c in self.ssh_calls))
+
+
+class SnapshotTest(StageBase):
+    """Slice 2: a dirty or unpushed laptop tree moves as a WIP commit in a git bundle; the laptop tree stays as it is."""
+
+    def out(self, *a, cwd=None):
+        return self.g(*a, cwd=cwd or self.repo).stdout.decode().strip()
+
+    def laptop_state(self):
+        idx = Path(self.out('rev-parse', '--path-format=absolute', '--git-path', 'index')).read_bytes()
+        return (self.out('status', '--porcelain'), self.out('rev-parse', 'HEAD'), idx, self.out('stash', 'list'),
+                self.out('for-each-ref', 'refs/agent-bus'))
+
+    def dirty(self):
+        Path(self.repo, 'a.txt').write_text('a2')               # tracked, changed
+        Path(self.repo, 'c.txt').write_text('c')                # untracked
+        Path(self.repo, 'd.txt').write_text('d')
+        self.g('add', 'd.txt', cwd=self.repo)                   # staged in the real index
+
+    def test_dirty_tree_snapshot_leaves_the_laptop_tree_as_it_is(self):
+        self.dirty()
+        before = self.laptop_state()
+        ok, why = bus.stage_session(self.c, A, live=True)
+        self.assertTrue(ok, why)
+        self.assertEqual(self.laptop_state(), before)
+        r = self.stage()['repos'][0]
+        snap = r['snap']
+        self.assertEqual(snap['head'], r['sha'])
+        self.assertEqual(self.out('rev-parse', snap['wip'] + '^'), r['sha'])
+        files = self.out('ls-tree', '--name-only', snap['wip']).split()
+        self.assertEqual(sorted(files), ['a.txt', 'c.txt', 'd.txt'])
+        self.assertEqual(self.out('show', snap['wip'] + ':a.txt'), 'a2')
+        self.assertEqual(self.bundles, [snap['bundle']])
+        self.g('bundle', 'verify', snap['bundle'], cwd=self.repo)
+
+    def test_unpushed_commits_only_bundle_the_head(self):
+        Path(self.repo, 'e.txt').write_text('e')
+        self.g('add', '.', cwd=self.repo); self.g('commit', '-qm', 'e', cwd=self.repo)
+        ok, why = bus.stage_session(self.c, A)
+        self.assertTrue(ok, why)
+        r = self.stage()['repos'][0]
+        self.assertEqual((r['snap']['head'], r['snap']['wip']), (r['sha'], ''))
+        self.assertEqual(r['sha'], self.out('rev-parse', 'HEAD'))
+
+    def test_untracked_secret_is_refused_unless_ignored(self):
+        Path(self.repo, '.env.local').write_text('TOKEN=x')
+        ok, why = bus.stage_session(self.c, A)
+        self.assertFalse(ok)
+        self.assertIn('.env.local', why)
+        self.assertIn('.env.local', self.stage()['why'])
+        Path(self.repo, '.gitignore').write_text('.env*\n')
+        ok, why = bus.stage_session(self.c, A)
+        self.assertTrue(ok, why)
+        self.assertNotIn('.env.local', self.out('ls-tree', '--name-only', self.stage()['repos'][0]['snap']['wip']))
+
+    def test_other_secret_names(self):
+        for name in ('server.pem', 'tls.key', 'id_rsa', 'credentials.json', 'cert.p12'):
+            self.assertTrue(bus.SECRET_NAME_RE.match(name), name)
+        for name in ('keys.md', 'notes.txt', 'environment.ts'):
+            self.assertFalse(bus.SECRET_NAME_RE.match(name), name)
+
+    def test_too_many_or_too_big_untracked_is_refused(self):
+        for i in range(3):
+            Path(self.repo, f'u{i}.txt').write_text('x' * 10)
+        with mock.patch.object(bus, 'SNAP_MAX_FILES', 2):
+            ok, why = bus.stage_session(self.c, A)
+        self.assertFalse(ok)
+        self.assertIn('3 untracked files', why)
+        with mock.patch.object(bus, 'SNAP_MAX_BYTES', 20):
+            ok, why = bus.stage_session(self.c, A)
+        self.assertFalse(ok)
+        self.assertIn('untracked files of', why)
+
+    def test_bundle_copy_failure_is_refused(self):
+        self.dirty()
+        self.bundle_ok = False
+        self.assertEqual(bus.stage_session(self.c, A), (False, 'the snapshot copy failed'))
+
+    def test_prepare_script_restores_the_tree_on_the_server(self):
+        self.dirty()
+        Path(self.repo, 'f.txt').write_text('f')
+        self.g('add', 'f.txt', cwd=self.repo); self.g('commit', '-qm', 'f', cwd=self.repo)  # unpushed
+        ok, why = bus.stage_session(self.c, A)
+        self.assertTrue(ok, why)
+        r = self.stage()['repos'][0]
+        srv = os.path.join(self.root, 'srv')
+        self.g('clone', '-q', self.origin, srv)
+        q = {k: shlex.quote(v) for k, v in bus.prepare_vars(dict(r, main=srv, top=srv)).items()}
+        p = subprocess.run(['bash', '-c', bus.PREPARE_SH % q], capture_output=True, text=True)
+        self.assertIn('READY', p.stdout, p.stderr)
+        self.assertEqual(self.out('rev-parse', 'HEAD', cwd=srv), r['sha'])
+        self.assertEqual(self.out('branch', '--show-current', cwd=srv), r['branch'])
+        status = {x.strip() for x in self.out('status', '--porcelain', cwd=srv).splitlines()}
+        self.assertEqual(status, {'M a.txt', '?? c.txt'})  # d.txt was staged, so the unpushed commit holds it
+        self.assertEqual(Path(srv, 'f.txt').read_text(), 'f')
+        self.assertEqual(Path(srv, 'a.txt').read_text(), 'a2')
+        self.assertEqual(self.out('for-each-ref', 'refs/agent-bus', cwd=srv), '')
+        # a second run on a server copy with changes refuses (it never overwrites work there)
+        p = subprocess.run(['bash', '-c', bus.PREPARE_SH % q], capture_output=True, text=True)
+        self.assertNotIn('READY', p.stdout)
+
+    def test_move_staged_refuses_a_snapshot_of_another_head(self):
+        self.dirty()
+        bus.stage_session(self.c, A)
+        st = self.stage()
+        st['repos'][0]['snap']['head'] = '0' * 40
+        with self.c:
+            self.c.execute("UPDATE sessions SET stage=? WHERE session_id=?", (json.dumps(st), A))
+        os.environ['AGENT_BUS_ROLE'] = 'server'
+        ok, why = bus.move_staged(self.c, A, self.srow())
+        self.assertEqual((ok, why), (False, 'the snapshot does not match the staged HEAD'))
+        self.assertFalse(self.stage()['ok'])
+        self.assertEqual(self.srow()['host'], 'local')
 
 
 class StagedOkTest(BusBase):

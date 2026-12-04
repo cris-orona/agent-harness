@@ -4391,9 +4391,11 @@ def git_out(cwd, *a, timeout=20):
         return 1, ""
 
 
-def move_plan(cwd):
+def move_plan(cwd, snap=False):
     """Can a closed laptop session in `cwd` continue on server? Returns (plan dict, None) or (None, reason).
-    Plan: cwd, top (git toplevel), main (main clone path), slug (Org/repo or server:git/<name>.git), branch, sha."""
+    Plan: cwd, top (git toplevel), main (main clone path), slug (Org/repo or server:git/<name>.git), branch, sha.
+    snap (a stage): uncommitted changes or commits not pushed do not refuse; the plan gets local=True and the stage
+    moves the tree as a snapshot (snapshot_repo)."""
     home = os.path.expanduser("~")
     work = os.path.join(home, "work")
     if not cwd or os.path.realpath(cwd) in (os.path.realpath(home), os.path.realpath(work)):
@@ -4408,11 +4410,12 @@ def move_plan(cwd):
     if not slug:
         return None, "not a product repo"
     rc, status = git_out(top, "status", "--porcelain")
-    if rc != 0 or status:
+    if rc != 0 or (status and not snap):
         return None, "uncommitted changes"
     rc, unpushed = git_out(top, "rev-list", "HEAD", "--not", "--remotes", "-n", "1")
-    if rc != 0 or unpushed:
+    if rc != 0 or (unpushed and not snap):
         return None, "commits not pushed"
+    local = bool(status or unpushed)
     _, common = git_out(top, "rev-parse", "--path-format=absolute", "--git-common-dir")
     main = os.path.dirname(common) if common.endswith("/.git") else top
     if slug.startswith("server:") and os.path.realpath(top) == os.path.realpath(main):
@@ -4420,12 +4423,16 @@ def move_plan(cwd):
         return None, "works in the main checkout of a server repo (use a worktree)"
     _, branch = git_out(top, "rev-parse", "--abbrev-ref", "HEAD")
     _, sha = git_out(top, "rev-parse", "HEAD")
-    return {"cwd": cwd, "top": top, "main": main, "slug": slug, "branch": "" if branch == "HEAD" else branch,
-            "sha": sha}, None
+    plan = {"cwd": cwd, "top": top, "main": main, "slug": slug, "branch": "" if branch == "HEAD" else branch,
+            "sha": sha}
+    if local:
+        plan["local"] = True
+    return plan, None
 
 
 PREPARE_SH = r"""set -e
 main=%(main)s; top=%(top)s; slug=%(slug)s; br=%(branch)s; sha=%(sha)s
+bundle=%(bundle)s; wip=%(wip)s; sref=%(sref)s
 name=$(basename "$main")
 if [ ! -d "$main/.git" ] && [ ! -f "$main/.git" ]; then
   case "$slug" in
@@ -4436,6 +4443,7 @@ if [ ! -d "$main/.git" ] && [ ! -f "$main/.git" ]; then
   mkdir -p "$(dirname "$main")"; git clone -q $ref "$url" "$main"
 fi
 git -C "$main" fetch -q origin
+[ -z "$bundle" ] || git -C "$main" fetch -q "$bundle" "+$sref:$sref"
 if [ "$top" != "$main" ]; then
   if [ ! -e "$top" ]; then
     if [ -n "$br" ] && git -C "$main" rev-parse -q --verify "origin/$br" >/dev/null; then
@@ -4450,6 +4458,16 @@ if [ "$top" != "$main" ]; then
 elif [ -z "$(git -C "$main" status --porcelain)" ]; then
   if [ -n "$br" ] && git -C "$main" rev-parse -q --verify "origin/$br" >/dev/null; then
     git -C "$main" checkout -q -B "$br" "origin/$br"; else git -C "$main" checkout -q --detach "$sha"; fi
+fi
+if [ -n "$bundle" ]; then
+  [ -z "$(git -C "$top" status --porcelain)" ] || { echo "the server copy has changes" >&2; exit 1; }
+  if [ -n "$br" ]; then git -C "$top" checkout -q -B "$br" "$sha"; else git -C "$top" checkout -q --detach "$sha"; fi
+  if [ -n "$wip" ]; then
+    [ "$(git -C "$top" rev-parse "$wip^")" = "$sha" ]
+    git -C "$top" read-tree -u --reset "$wip"
+    git -C "$top" reset -q
+  fi
+  git -C "$main" update-ref -d "$sref"
 fi
 git -C "$top" merge-base --is-ancestor "$sha" HEAD && echo READY
 """
@@ -4523,10 +4541,10 @@ def copy_transcript(sid):
         return False
 
 
-def move_checks(cwd, hist_sid):
+def move_checks(cwd, hist_sid, snap=False):
     """(plan, repos, None) when a laptop session in `cwd` whose history is `hist_sid` may continue on server,
-    else (None, None, reason). Reads the laptop disk (repos, transcript)."""
-    plan, why = move_plan(cwd)
+    else (None, None, reason). Reads the laptop disk (repos, transcript). snap: see move_plan."""
+    plan, why = move_plan(cwd, snap)
     if not plan:
         return None, None, why
     tied = laptop_only_use(hist_sid)
@@ -4534,12 +4552,20 @@ def move_checks(cwd, hist_sid):
         return None, None, tied
     repos = [plan] if plan["top"] else []
     for d in used_repo_dirs(hist_sid):
-        p2, why2 = move_plan(d)
+        p2, why2 = move_plan(d, snap)
         if not p2:
             return None, None, f"{d.replace(os.path.expanduser('~'), '~')}: {why2}"
         if p2["top"] and all(r["top"] != p2["top"] for r in repos):
             repos.append(p2)
     return plan, repos, None
+
+
+def prepare_vars(r):
+    """The PREPARE_SH values of one repo plan (not quoted). A snapshot adds its bundle, WIP commit and ref."""
+    snap = r.get("snap") or {}
+    out = {k: r.get(k) or "" for k in ("main", "top", "slug", "branch", "sha")}
+    out.update(bundle=snap.get("bundle") or "", wip=snap.get("wip") or "", sref=snap.get("ref") or "")
+    return out
 
 
 def prepare_repos(repos, before_each=None):
@@ -4549,7 +4575,7 @@ def prepare_repos(repos, before_each=None):
     for r in repos:
         if before_each:
             before_each()
-        q = {k: shlex_quote(r.get(k) or "") for k in ("main", "top", "slug", "branch", "sha")}
+        q = {k: shlex_quote(v) for k, v in prepare_vars(r).items()}
         rc, out = ssh("bash -c " + shlex_quote(PREPARE_SH % q), timeout=600)  # zsh would not split $ref
         if rc != 0 or "READY" not in out:
             return False, "the server could not prepare " + (r.get("top") or "").replace(os.path.expanduser("~"), "~")
@@ -4597,7 +4623,16 @@ def _stage_session(c, sid, wait_close, poll, live=False):
     # A hook line flushed late carries the time it fired (before now), so only later activity voids the stage.
     t = now()
     st = {"at": t, "seen": max(t, s["last_seen"] or "")}
-    plan, repos, why = move_checks(s["cwd"], sid)
+    plan, repos, why = move_checks(s["cwd"], sid, snap=True)
+    for i, r in enumerate(repos or [] if plan else []):
+        if r.get("local"):  # dirty or not pushed: a snapshot moves it (no push to GitHub)
+            snap, why = snapshot_repo(sid, r, i)
+            if snap and not copy_bundle(snap["bundle"]):
+                snap, why = None, "the snapshot copy failed"
+            if not snap:
+                plan = None
+                break
+            r["snap"] = snap
     f = transcript_file(sid)
     if plan and not f:
         plan, why = None, "no transcript"
@@ -4609,7 +4644,8 @@ def _stage_session(c, sid, wait_close, poll, live=False):
         plan, why = None, "the transcript copy failed"
     if plan:
         keys = ("main", "top", "slug", "branch", "sha")
-        st.update(ok=True, cwd=plan["cwd"], repos=[{k: r.get(k) for k in keys} for r in repos], path=f,
+        st.update(ok=True, cwd=plan["cwd"], repos=[{**{k: r.get(k) for k in keys}, **({"snap": r["snap"]} if r.get("snap") else {})}
+                                                   for r in repos], path=f,
                   size=os.path.getsize(f))
     else:
         st.update(ok=False, why=why)
@@ -4622,6 +4658,92 @@ def _stage_session(c, sid, wait_close, poll, live=False):
         return False, "not a laptop session"
     log_line(f"stage {sid[:8]}: " + (f"ready ({plan['cwd']})" if plan else f"laptop only ({why})"))
     return (True, plan["cwd"]) if plan else (False, why)
+
+
+# ---- snapshot: a dirty or unpushed laptop tree moves without a push to GitHub (slice 2) -------------------------
+SNAP_MAX_FILES = 500                 # untracked files (not ignored) in one repo
+SNAP_MAX_BYTES = 20 * 1024 * 1024    # their total size
+SECRET_NAME_RE = re.compile(r"^(\.env.*|.*\.pem|.*\.key|id_rsa.*|credentials.*|.*\.p12)$")
+
+
+def snapshot_repo(sid, r, n):
+    """Laptop: the tree of repo plan `r` (dirty or ahead of origin) as a WIP commit on HEAD, in a git bundle of the
+    commits origin does not have. A temporary index: the laptop worktree, index, HEAD and stash stay as they are.
+    Returns ({head, wip, ref, bundle}, None) or (None, why). wip is "" when only commits are not pushed."""
+    top, sha = r["top"], r["sha"]
+    rc, out = git_out(top, "ls-files", "-z", "--others", "--exclude-standard")
+    if rc != 0:
+        return None, "git cannot list the untracked files"
+    names = [x for x in out.split("\0") if x]
+    secret = next((x for x in names if SECRET_NAME_RE.match(os.path.basename(x))), None)
+    if secret:
+        return None, f"untracked secret-looking file {secret} (add it to .gitignore, or move it out of the repo)"
+    if len(names) > SNAP_MAX_FILES:
+        return None, (f"{len(names)} untracked files (more than {SNAP_MAX_FILES}): commit, ignore or remove "
+                      "some of them")
+    size = 0
+    for x in names:
+        try:
+            size += os.lstat(os.path.join(top, x)).st_size
+        except OSError:
+            pass
+    if size > SNAP_MAX_BYTES:
+        return None, (f"untracked files of {size / 2**20:.0f} MB (more than {SNAP_MAX_BYTES // 2**20} MB): "
+                      "ignore or remove the big ones")
+    safe = re.sub(r"[^\w-]", "", sid)[:64]
+    d = os.path.join(client_dir(), "snapshots", safe)
+    os.makedirs(d, exist_ok=True)
+    idx, bundle, ref = os.path.join(d, f"{n}.index"), os.path.join(d, f"{n}.bundle"), f"refs/agent-bus/snap-{safe[:8]}-{n}"
+    env = dict(os.environ, GIT_INDEX_FILE=idx, GIT_AUTHOR_NAME="agent-bus", GIT_AUTHOR_EMAIL="agent-bus@localhost",
+               GIT_COMMITTER_NAME="agent-bus", GIT_COMMITTER_EMAIL="agent-bus@localhost")
+
+    def g(*a):
+        try:
+            p = subprocess.run(["git", "-C", top, *a], env=env, capture_output=True, text=True, timeout=120)
+            return p.returncode, p.stdout.strip()
+        except Exception:
+            return 1, ""
+    _, real = git_out(top, "rev-parse", "--path-format=absolute", "--git-path", "index")
+    try:
+        shutil.copyfile(real, idx)  # a copy of the real index: git add -A then hashes only changed files
+    except OSError:
+        _rm(idx)
+        if g("read-tree", sha)[0] != 0:
+            return None, "git cannot read HEAD"
+    try:
+        rc, _ = g("add", "-A")
+        rc2, tree = g("write-tree")
+    finally:
+        _rm(idx)
+    if rc != 0 or rc2 != 0 or not tree:
+        return None, "git cannot snapshot the tree"
+    _, base = git_out(top, "rev-parse", sha + "^{tree}")
+    wip = ""
+    if tree != base:
+        rc, wip = g("commit-tree", tree, "-p", sha, "-m", f"agent-bus snapshot of {sid[:8]}")
+        if rc != 0 or not wip:
+            return None, "git cannot write the snapshot commit"
+    if g("update-ref", ref, wip or sha)[0] != 0:
+        return None, "git cannot write the snapshot ref"
+    try:
+        rc, _ = g("bundle", "create", bundle, ref, "--not", "--remotes")
+    finally:
+        g("update-ref", "-d", ref)
+    if rc != 0:
+        return None, "git cannot write the snapshot bundle"
+    return {"head": sha, "wip": wip, "ref": ref, "bundle": bundle}, None
+
+
+def copy_bundle(path):
+    """Copy a snapshot bundle to the same path on the server. Tests replace this."""
+    rc, _ = ssh(f"mkdir -p {shlex_quote(os.path.dirname(path))}")
+    if rc != 0:
+        return False
+    try:
+        return subprocess.run(["rsync", "-a", path, f"{SERVER_HOST}:{path}"], capture_output=True,
+                              timeout=120).returncode == 0
+    except Exception:
+        return False
 
 
 def spawn_stage(sid, wait_close=STAGE_CLOSE_WAIT, live=False):
@@ -4670,6 +4792,8 @@ def move_staged(c, sid, s):
             why = f"the transcript on {SERVER_LABEL} differs from the laptop one"
     except (OSError, TypeError):
         why = f"no transcript on {SERVER_LABEL}"
+    if not why and any((r.get("snap") or {}).get("head", r.get("sha")) != r.get("sha") for r in st.get("repos") or []):
+        why = "the snapshot does not match the staged HEAD"
     final = bool(why)  # a transcript problem stays; a prepare failure (network, GitHub) may pass on a later try
     if not why:
         def renew():
