@@ -76,6 +76,10 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus match-slack < inbox-lines.jsonl | due | wake [--max 2] [--session ID]
   agent-bus stage SESSION [--wait-close S]   (laptop: park and SessionEnd start it; copies the transcript and records
       whether server may resume the session itself; server wakes a staged laptop session with the laptop away)
+  agent-bus move-all [--dry-run] [SESSION...]   (laptop: stage each live laptop session now and ask server to
+      take it over at once; one table: session, title, result. The session that runs it goes last and its tab
+      closes. A lid close needs no command: server takes over working sessions when the laptop is lost.)
+  agent-bus take-over SESSION   (server: the move-all step for one session)
   agent-bus register --session ID [--host server] [--tmux NAME] [--pane P] [--cwd DIR] [--title T]
   agent-bus hook [--host server --tmux NAME --pane P] < hook-json   (Claude hooks; --host: replayed from server)
   --host server marks a session that runs on server (tmux). the task runner replays the server shim calls with it.
@@ -6757,7 +6761,7 @@ def reap_taken_over(c, panes=None, agents=None):
         with c:
             event(c, sid, "laptop-copy-closed", {"pane": pane, "tab": tab, **({"used": True, "status": a.get(
                 "agent_status"), "size": size} if used else {})})
-        if used:
+        if used and evd.get("reason") != "move-all":  # move-all: the owner saw its table
             where = (st.get("cwd") or s["cwd"] or "").replace(os.path.expanduser("~"), "~")
             laptop_polar_notice(txt("copy_closed_title") + clip_text(s["title"] or a.get("terminal_title_stripped")
                                                                      or sid[:8], 50),
@@ -7112,13 +7116,14 @@ def take_over_lost(c):
     return out
 
 
-def take_over_lost_one(c, s, lost, work):
+def take_over_lost_one(c, s, lost, work, asked=False):
     """Take one live laptop session over (see take_over_lost). (True, msg) when it runs on the server now. Else
-    everything goes back: the session stays valid on the laptop (not ended, not parked, its stage as before)."""
+    everything goes back: the session stays valid on the laptop (not ended, not parked, its stage as before).
+    asked: the owner's `move-all` (lost is None): no lost check, its own wake text, not held by the resume budget."""
     sid, seen, st, t = s["session_id"], s["last_seen"] or "", stage_of(s), now()
     with c:
         # In the write: the laptop may be back, or the session may have run since it was read.
-        if laptop_seen_before(c, laptop_lost_s()) != lost:
+        if not asked and laptop_seen_before(c, laptop_lost_s()) != lost:
             return False, f"{sid[:8]}: the laptop is back"
         # The stage is older than the last activity (a cut turn): the server goes on from the stage, so its time
         # becomes the last activity. A later laptop hook still makes the move refuse.
@@ -7127,15 +7132,16 @@ def take_over_lost_one(c, s, lost, work):
                       "IS NULL AND COALESCE(host, 'local')='local' AND COALESCE(last_seen, '')=?",
                       (t, json.dumps(st2), sid, seen)).rowcount
         if n:
-            event(c, sid, "taken-over", {"reason": "laptop-lost", "lost": lost, "work": work, "pane": s["pane"],
-                                         "cwd": st.get("cwd")})
+            event(c, sid, "taken-over", {"reason": "move-all" if asked else "laptop-lost", "lost": lost,
+                                         "work": work, "pane": s["pane"], "cwd": st.get("cwd")})
     if not n:
         return False, f"{sid[:8]}: it ran meanwhile"
     why = None
     try:
-        meet(c, "task", LOST_WAIT_KEY, LOST_WAKE.format(at=lost.replace("T", " ").rstrip("Z"), server=SERVER_LABEL), sid, add=True,
-             resume=True)
-        res = wake(c, 1, sid)
+        at = (lost or t).replace("T", " ").rstrip("Z")
+        meet(c, "task", LOST_WAIT_KEY, (MOVE_WAKE if asked else LOST_WAKE).format(at=at, server=SERVER_LABEL), sid,
+             add=True, resume=True)
+        res = wake(c, 1, sid, ignore_budget=asked)
         why = "; ".join(res) or "no wake ran"
     except BusOffline:
         raise
@@ -7143,7 +7149,7 @@ def take_over_lost_one(c, s, lost, work):
         why = f"{type(e).__name__}: {e}"
     r = c.execute("SELECT host, parked_at FROM sessions WHERE session_id=?", (sid,)).fetchone()
     if r and r["host"] == SERVER_LABEL:
-        log_line(f"took over {sid[:8]}: the laptop is lost since {lost} ({work})")
+        log_line(f"took over {sid[:8]}: " + ("move-all" if asked else f"the laptop is lost since {lost} ({work})"))
         return True, f"{sid[:8]} -> {SERVER_LABEL} task-w{sid[:8]}"
     with c:  # back to a valid laptop session
         c.execute("UPDATE waits SET cancelled_at=? WHERE session_id=? AND kind='task' AND key=? AND woken_at IS NULL "
@@ -7159,9 +7165,101 @@ def take_over_lost_one(c, s, lost, work):
                       "parked_at=?", (sid, r["parked_at"]))
         c.execute("UPDATE sessions SET ended_at=NULL WHERE session_id=? AND COALESCE(host, 'local')='local' AND "
                   "ended_at=?", (sid, t))
-        event(c, sid, "lost-takeover-failed", {"lost": lost, "why": clip_text(why or "", 300)})
+        event(c, sid, "lost-takeover-failed", {"lost": lost, "why": clip_text(why or "", 300),
+                                               **({"reason": "move-all"} if asked else {})})
     log_line(f"takeover of {sid[:8]} failed, it stays on the laptop: {why}")
     return False, f"{sid[:8]}: {why}"
+
+
+MOVE_WAKE = ("The owner moved you to {server} with `agent-bus move-all` at {at} UTC; your last turn may be cut. "
+             "Read `agent-bus note` and the end of your transcript, check `git status`, then continue the task. Chrome "
+             "and the laptop files are not here: for a laptop-only step use `polar handoff`.")
+MOVE_STAGE_FRESH_S = 600  # move-all: the laptop staged the session just before it asks
+
+
+def take_over_now(c, sid):
+    """Server: the owner's `move-all` asks to take one live laptop session over now. (True, msg) or (False, why).
+    Its laptop copy stops when the laptop's reap_taken_over sees the move (move-all runs it at once)."""
+    s = c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
+    if not s:
+        return False, "unknown session"
+    if (s["host"] or "local") == SERVER_LABEL:
+        return True, f"already on {SERVER_LABEL} (task-w{sid[:8]})"
+    if s["ended_at"] or s["parked_at"]:
+        return False, "it is closed or parked (it moves by itself when its wait is met)"
+    st = stage_of(s)
+    if not st.get("ok"):
+        return False, st.get("why") or "no stage yet"
+    if (st.get("retry_after") or "") > now():
+        return False, f"{SERVER_LABEL} could not prepare its repos a short time ago"
+    if (st.get("seen") or "") < ago_s(MOVE_STAGE_FRESH_S):
+        return False, "its stage is old"
+    return take_over_lost_one(c, s, None, lost_work(c, s) or "idle", asked=True)
+
+
+MOVE_FIXES = (  # move-all: a refusal reason -> the fix in plain words ("": the reason says it)
+    ("gitignore", ""), ("commit, ignore", ""),
+    ("browser or the desktop", "finish the browser step on the laptop, or give it away with `polar handoff`"),
+    ("files in ~/", "move those files into the repo, or finish that step on the laptop"),
+    ("not a git repo", "start the session in a repo folder or in ~/work"),
+    ("not a product repo", "only GitHub product repos and server repos can move"),
+    ("main checkout", "work in a worktree of that repo"),
+    ("folder is gone", "the session folder was deleted; nothing to move"),
+    ("snapshot", "run move-all again; if it fails again, commit and push by hand"),
+    ("transcript", "run move-all again in a minute"),
+    ("another stage", "run move-all again in a minute"),
+    ("ran meanwhile", "run move-all again"),
+    ("server copy has changes", "clean the server worktree of that branch, then run move-all again"),
+    ("could not prepare", "check the repo on the server, then run move-all again"),
+    ("closed or parked", "nothing to do"),
+    ("budget", "run move-all again in 10 minutes"),
+)
+
+
+def move_fix(why):
+    """The fix for a move-all refusal, in plain words ("" when the reason says it already)."""
+    for k, fix in MOVE_FIXES:
+        if k in why:
+            return fix
+    return "fix the reason, then run move-all again"
+
+
+def move_all(c, sids=None, dry=False, me=None):
+    """Laptop: move live laptop sessions to the server now (owner command; a lid close needs none of this: the lost
+    takeover moves working sessions). Stage each one (live), then ask the server to take it over at once. `me` (the
+    session that runs this) goes last, because its laptop copy closes. Returns table rows (session, title, result)."""
+    live = live_agent_sessions()
+    q = ("SELECT * FROM sessions WHERE COALESCE(host, 'local')='local' AND ended_at IS NULL AND parked_at IS NULL")
+    rows = {r["session_id"]: r for r in c.execute(q).fetchall() if r["session_id"] in live}
+    out, todo = [], []
+    for sid in (sids or sorted(rows, key=lambda x: rows[x]["last_seen"] or "", reverse=True)):
+        if sid not in rows:
+            r = c.execute("SELECT host, title FROM sessions WHERE session_id=?", (sid,)).fetchone()
+            why = (f"already on {SERVER_LABEL}" if r and (r["host"] or "local") == SERVER_LABEL else
+                   "not a live laptop session" if r else "unknown session")
+            out.append((sid[:8], (r and r["title"]) or "", "refused: " + why))
+            continue
+        todo.append(sid)
+    todo.sort(key=lambda x: x == me)  # stable: the caller's own session last
+    for sid in todo:
+        title = clip_text(rows[sid]["title"] or "", 40)
+        if dry:
+            tied = laptop_only_use(sid)
+            out.append((sid[:8], title, ("refused: " + tied + ". Fix: " + move_fix(tied)) if tied else
+                        "would stage and move" + (" (this session, last)" if sid == me else "")))
+            continue
+        ok, why = stage_session(c, sid, 0, live=True)
+        if ok:
+            rc, res = ssh(f'"$HOME/.local/bin/agent-bus" take-over {shlex_quote(sid)}', timeout=300)
+            line = (res.strip().splitlines() or [""])[-1]
+            ok, why = rc == 0 and line.startswith("moved: "), (line.split(": ", 1)[-1] if line else
+                                                              f"{SERVER_LABEL} did not answer")
+        if ok:
+            out.append((sid[:8], title, f"moved to task-w{sid[:8]}"))
+        else:
+            fix = move_fix(why)
+            out.append((sid[:8], title, f"refused: {why}" + (f". Fix: {fix}" if fix else "")))
+    return out
 
 
 def tell_laptop_lost(c, lost):
@@ -8722,6 +8820,27 @@ def cli(argv):
             sys.exit("agent-bus: stage needs <session id> [--wait-close S]")
         ok, msg = stage_session(c, resolve_session(c, pos[0]), float(flag(args, "--wait-close") or 0), live="--live" in args)
         print(("ready: " if ok else "laptop only: ") + msg)
+    elif cmd == "take-over":
+        # Server: take one live staged laptop session over now (the laptop's move-all asks for it over ssh).
+        if bus_role() != "server" or not pos:
+            sys.exit(f"agent-bus: take-over <session id> runs on {SERVER_LABEL} (the laptop uses move-all)")
+        ok, msg = take_over_now(c, resolve_session(c, pos[0]))
+        print(("moved: " if ok else "refused: ") + msg)
+        sys.exit(0 if ok else 1)
+    elif cmd == "move-all":
+        # Laptop: move live laptop sessions to the server now (before a trip). A lid close needs none of this.
+        if bus_role() == "server":
+            sys.exit("agent-bus: move-all runs on the laptop")
+        me = my_session()
+        res = move_all(c, [resolve_session(c, p) for p in pos] or None, "--dry-run" in args, me)
+        if not res:
+            print("no live laptop session to move")
+            return
+        w = max(len(r[1]) for r in res)
+        print("\n".join(f"{a}  {b:<{w}}  {r}" for a, b, r in [("session", "title", "result")] + res))
+        sys.stdout.flush()
+        if "--dry-run" not in args:
+            reap_taken_over(c)  # never two copies at work: close the moved laptop copies now (this tab last)
     elif cmd == "resume":
         # Resume a closed session with a message (router relay, Polar answer). It moves to server first
         # when its work is pushed (move_to_server); otherwise it opens in a laptop tab. Exit 3: it runs now.

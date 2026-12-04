@@ -4776,6 +4776,141 @@ class LostTakeoverTest(DeliverBase):
         self.assertEqual(self.s()['host'], 'server')
 
 
+class MoveAllTest(DeliverBase):
+    """Slice 4: `agent-bus move-all` on the laptop, `take-over` on server."""
+
+    def setUp(self):
+        super().setUp()
+        self.tfile = os.path.join(self.tmp.name, 't.jsonl')
+        Path(self.tfile).write_text('{"type":"user"}\n')
+        self.stage = {'ok': True, 'seen': minutes_ago(1), 'cwd': '/w/demo', 'path': self.tfile,
+                      'size': os.path.getsize(self.tfile), 'repos': []}
+        for sid, title in ((A, 'Tarea A'), (B, 'Tarea B')):
+            self.set_session(sid, host='local', pane='w4:p1' if sid == A else 'w4:p2', title=title,
+                             stage=json.dumps(self.stage), last_seen=bus.now(), last_event='PostToolUse',
+                             ended_at=None, parked_at=None)
+
+        def wake(c, n=2, only=None, **kw):
+            self.wake_kw = kw
+            res = self.fake_wake(c, n, only, **kw)
+            self.set_session(only, host='server')
+            return res
+        bus.wake = wake
+        self.staged, self.asked = [], []
+        p = [mock.patch.object(bus, 'live_agent_sessions', lambda: {A, B}),
+             mock.patch.object(bus, 'stage_session', self.fake_stage),
+             mock.patch.object(bus, 'laptop_only_use', lambda sid: '')]
+        for x in p:
+            x.start()
+            self.addCleanup(x.stop)
+        bus.ssh = self.fake_ssh
+        self.refuse = {}
+
+    def fake_stage(self, c, sid, wait_close=0, poll=3, live=False):
+        self.assertTrue(live)
+        self.staged.append(sid)
+        if sid in self.refuse:
+            return False, self.refuse[sid]
+        return True, '/w/demo'
+
+    def fake_ssh(self, cmd, timeout=40):
+        """server answers `take-over SID` in-process."""
+        sid = shlex.split(cmd)[-1]
+        self.asked.append(sid)
+        os.environ['AGENT_BUS_ROLE'] = 'server'
+        try:
+            ok, msg = bus.take_over_now(self.c, sid)
+        finally:
+            os.environ['AGENT_BUS_ROLE'] = 'local'
+        return (0 if ok else 1), ('moved: ' if ok else 'refused: ') + msg + '\n'
+
+    def s(self, sid=A):
+        return self.c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
+
+    def test_take_over_now_moves_a_fresh_staged_session_at_once(self):
+        ok, msg = bus.take_over_now(self.c, A)  # the laptop is here: no lost check; mid-turn after the stage is fine
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.s()['host'], 'server')
+        self.assertTrue(self.wake_kw.get('ignore_budget'))
+        ev = json.loads(self.c.execute("SELECT data FROM events WHERE session_id=? AND type='taken-over'",
+                                       (A,)).fetchone()[0])
+        self.assertEqual(ev['reason'], 'move-all')
+        w = self.c.execute("SELECT met_by FROM waits WHERE session_id=?", (A,)).fetchone()
+        self.assertIn('move-all', json.loads(w[0])['summary'])
+        self.assertEqual(bus.take_over_now(self.c, A), (True, 'already on server (task-waaaaaaaa)'))
+
+    def test_take_over_now_refusals(self):
+        self.set_session(A, stage=json.dumps(dict(self.stage, seen=minutes_ago(30))))
+        self.assertEqual(bus.take_over_now(self.c, A), (False, 'its stage is old'))
+        self.set_session(A, stage=json.dumps({'ok': False, 'why': 'it used the browser or the desktop'}))
+        self.assertEqual(bus.take_over_now(self.c, A), (False, 'it used the browser or the desktop'))
+        self.set_session(A, ended_at=bus.now())
+        self.assertIn('closed or parked', bus.take_over_now(self.c, A)[1])
+        self.assertEqual(bus.take_over_now(self.c, 'nope'), (False, 'unknown session'))
+        self.assertEqual(self.wake_calls, [])
+
+    def test_take_over_now_failed_wake_keeps_the_laptop_session(self):
+        bus.wake = lambda c, n=2, only=None, **kw: ['failed: ssh/tmux failed on server']
+        ok, msg = bus.take_over_now(self.c, A)
+        self.assertFalse(ok)
+        self.assertIn('ssh/tmux failed', msg)
+        s = self.s()
+        self.assertEqual((s['host'], s['ended_at'], s['parked_at']), ('local', None, None))
+
+    def test_move_all_moves_each_live_session_and_the_caller_last(self):
+        self.refuse[B] = 'it used the browser or the desktop'
+        rows = bus.move_all(self.c, me=A)
+        self.assertEqual(self.staged, [B, A])  # the caller goes last
+        self.assertEqual(self.asked, [A])
+        self.assertEqual(rows[0], (B[:8], 'Tarea B', 'refused: it used the browser or the desktop. Fix: finish the '
+                                   'browser step on the laptop, or give it away with `polar handoff`'))
+        self.assertEqual(rows[1], (A[:8], 'Tarea A', 'moved to task-waaaaaaaa'))
+        self.assertEqual(self.s()['host'], 'server')
+        self.assertEqual(self.s(B)['host'], 'local')
+
+    def test_move_all_server_refusal_reaches_the_table(self):
+        self.set_session(B, stage=json.dumps(dict(self.stage, seen=minutes_ago(30))))
+        rows = dict((r[0], r[2]) for r in bus.move_all(self.c, [B]))
+        self.assertEqual(rows[B[:8]], 'refused: its stage is old. Fix: fix the reason, then run move-all again')
+
+    def test_move_all_named_sessions_that_cannot_move(self):
+        self.set_session(B, host='server')
+        rows = bus.move_all(self.c, [B, 'feedbeef'])
+        self.assertEqual([r[2] for r in rows], ['refused: already on server', 'refused: unknown session'])
+        self.assertEqual(self.staged, [])
+
+    def test_dry_run_stages_nothing(self):
+        with mock.patch.object(bus, 'laptop_only_use', lambda sid: 'it used files in ~/Downloads' if sid == B else ''):
+            rows = bus.move_all(self.c, dry=True, me=A)
+        self.assertEqual((self.staged, self.asked), ([], []))
+        self.assertEqual([r[2] for r in rows], [
+            'refused: it used files in ~/Downloads. Fix: move those files into the repo, or finish that step on the '
+            'laptop', 'would stage and move (this session, last)'])
+
+    def test_fix_is_empty_when_the_reason_says_it(self):
+        self.assertEqual(bus.move_fix('untracked secret-looking file .env (add it to .gitignore, or move it out of '
+                                      'the repo)'), '')
+        self.assertEqual(bus.move_fix('uncommitted changes'), 'fix the reason, then run move-all again')
+
+    def test_reap_after_move_all_sends_no_card(self):
+        bus.take_over_now(self.c, A)
+        cards = []
+        Path(self.tfile).write_text('{"type":"user"}\n{"type":"assistant"}\n')  # used after the stage
+        with mock.patch.object(bus, 'laptop_polar_notice', lambda *a: cards.append(a)), \
+                mock.patch.object(bus, 'transcript_file', lambda sid: self.tfile), \
+                mock.patch.object(bus, 'tab_of_pane', lambda p: None):
+            out = bus.reap_taken_over(self.c, agents=[{'agent_session': {'value': A}, 'pane_id': 'w4:p1',
+                                                      'agent_status': 'working'}])
+        self.assertEqual((out, cards), ([A], []))
+        self.assertTrue(bus.taken_over_here(A, 'w4:p1'))
+
+    def test_cli_take_over_needs_the_server(self):
+        p = subprocess.run([sys.executable, str(PATH), "take-over", A], capture_output=True, text=True,
+                           env=dict(os.environ, AGENT_BUS_ROLE='local'))
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('runs on server', p.stderr)
+
+
 class TakeoverDeliveryTest(DeliverBase):
     STAGE = json.dumps({'ok': True, 'seen': '9999', 'cwd': '/w', 'path': '/p', 'size': 1, 'repos': []})
 
