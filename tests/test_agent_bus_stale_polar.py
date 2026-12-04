@@ -56,6 +56,37 @@ class StalePolarWaits(unittest.TestCase):
         ev = self.c.execute("SELECT data FROM events WHERE type='wait-cancel'").fetchone()
         self.assertIn("revise", json.loads(ev[0])["reason"])
 
+    def test_times_are_compared_as_datetimes_not_strings(self):
+        # Real formats: Polar decided_at = polar/db.py now_iso(), bus created_at = agent-bus now(); both
+        # %Y-%m-%dT%H:%M:%SZ. A fraction or an offset must not change the order (as a string compare would).
+        t = self.bus.polar_time
+        self.assertEqual(t("2026-11-23T09:00:00Z"), t("2026-11-23T03:00:00-06:00"))
+        self.assertLess(t("2026-11-23T09:59:59.900000Z"), t("2026-11-23T10:00:00Z"))
+        self.assertIsNone(t(""))
+        self.assertIsNone(t(None))
+        self.assertIsNone(t("not a time"))
+        # decided 09:30 UTC, written with an offset: as a string «2026-11-23T03:30:00-06:00» < created, so it is
+        # older; as a datetime also older. Decided 10:30 UTC with -06:00 is «04:30» as a string (wrongly older)
+        # but after the wait as a datetime: the wait must stay.
+        self.wait("s3", "polar", "cccccccccccc")
+        self.wait("s4", "polar", "dddddddddddd")
+        n = self.bus.due(self.c, followups="", polar_fn=self.cards({
+            "cccccccccccc": ("answered", "2026-11-23T03:30:00-06:00", None),
+            "dddddddddddd": ("answered", "2026-11-23T04:30:00-06:00", None)}))
+        self.assertEqual(n, 1)
+        self.assertIsNotNone(self.state("s3", "polar")[0])
+        self.assertEqual(self.state("s4", "polar"), (None, None))
+
+    def test_same_second_or_unreadable_time_keeps_the_wait(self):
+        self.wait("s5", "polar", "eeeeeeeeeeee")
+        self.wait("s6", "polar", "ffffffffffff")
+        n = self.bus.due(self.c, followups="", polar_fn=self.cards({
+            "eeeeeeeeeeee": ("answered", "2026-11-23T10:00:00Z", None),
+            "ffffffffffff": ("answered", "garbage", None)}))
+        self.assertEqual(n, 0)
+        self.assertEqual(self.state("s5", "polar"), (None, None))
+        self.assertEqual(self.state("s6", "polar"), (None, None))
+
     def test_last_wait_on_an_old_answer_is_met_so_the_session_wakes(self):
         self.wait("s2", "polar", "bbbbbbbbbbbb")
         n = self.bus.due(self.c, followups="", polar_fn=self.cards({"bbbbbbbbbbbb": ("answered", "2026-11-23T09:00:00Z", None)}))

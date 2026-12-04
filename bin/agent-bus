@@ -3252,6 +3252,18 @@ def polar_card_status(pid):
     return row.get("status"), row.get("decided_at"), row.get("chosen_option")
 
 
+def polar_time(raw):
+    """Polar's decided_at or the bus created_at -> aware UTC datetime, or None. Both are written as
+    %Y-%m-%dT%H:%M:%SZ today (polar/db.py now_iso, agent-bus now()); a fraction, an offset or a space also parse,
+    so a format change never turns into a wrong string compare. No zone = UTC."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return parse_any_time(raw.strip(), tz=timezone.utc).astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
 def stale_polar_waits(c, ws, card_fn=None, ttl=300):
     """A polar wait on a card the owner had already decided before the wait was made: polar-notify met nothing then,
     and it never will. Cancel it when the session has another open wait; else meet it, so the session wakes now
@@ -3275,7 +3287,8 @@ def stale_polar_waits(c, ws, card_fn=None, ttl=300):
                 cache.pop(w["key"], None)
                 continue
         st = ent["s"]
-        if st[0] in POLAR_OPEN or not st[1] or st[1] >= (w["created_at"] or ""):
+        decided, made = polar_time(st[1]), polar_time(w["created_at"])
+        if st[0] in POLAR_OPEN or decided is None or made is None or decided >= made:
             continue
         others = c.execute("SELECT count(*) FROM waits WHERE session_id=? AND id!=? AND met_at IS NULL "
                            "AND cancelled_at IS NULL", (w["session_id"], w["id"])).fetchone()[0]
@@ -5263,20 +5276,61 @@ LIMIT_MENU_FIRST = "Stop and wait for limit to reset"
 
 
 def limit_menu(out):
-    """Claude Code's menu after a model limit is open on this screen. A quote of it in a message is not enough: there
-    is no input box; the title and the first option are whole rows next to each other; one of the option rows has
-    the cursor «❯»; and the «Esc to cancel» hint follows the options."""
+    """Claude Code's menu after a model limit is open at the BOTTOM of this screen (limit_menu_rows). A quote of it
+    in a message, or a quote above an open permission prompt, is not the menu (review 2026-12-03: Escape there would
+    go to the prompt)."""
+    return limit_menu_rows(out) is not None
+
+
+# A tmux status bar line (when a capture has one) may follow a menu's hint: «[task-59d20:2.1.331*  "x" 17:31 23-Nov-26».
+TMUX_BAR = re.compile(r"^\[[\w.-]+:[\d.]+\S*\s.*\d{1,2}:\d{2} \d{1,2}-[A-Za-z]{3}-\d{2}\s*$")
+MENU_ROW = re.compile(r"^[\s│|]*(❯)?\s*(\d+)\.\s+(\S.*?)[\s│|]*$")  # a numbered option row, cursor or not
+
+
+def _menu_tail(out):
+    """The non-blank lines of `out` when it has no input box and its last non-blank line (a tmux bar not counted)
+    is the hint «Enter to confirm · Esc to cancel». Else None. The hint as the LAST line is what ties a menu to the
+    bottom of the screen: a quoted menu has other lines (the live prompt, a box) after its hint."""
     out = out or ""
-    if LIMIT_MENU_FIRST not in out or has_input_box(out):
-        return False
+    if has_input_box(out):
+        return None
     lines = [l for l in out.splitlines() if l.strip()]
-    at = [i for i, l in enumerate(lines) if l.strip(" │|") == LIMIT_MENU_TITLE]
+    if lines and TMUX_BAR.match(lines[-1].strip()):
+        lines = lines[:-1]
+    if not lines:
+        return None
+    hint = lines[-1].strip(MENU_GLYPHS).lower()
+    if not (hint.startswith("enter to confirm") and "esc to cancel" in hint):
+        return None
+    return lines
+
+
+def limit_menu_rows(out):
+    """The option rows [(cursor?, label)] of the «What do you want to do?» limit menu when it is the open menu at the
+    bottom of the screen, else None. Strict, like chrome_menu_cursor:
+    - no input box; the last non-blank line is the hint «Enter to confirm · Esc to cancel» (a tmux bar may follow);
+    - the line just before the rows is the last line whose text IS the title «What do you want to do?»;
+    - every line between the title and the hint is a numbered option row (2 to 4 rows; the 2nd and 3rd row texts
+      change with the reset time and the plan), and row 1 is «Stop and wait for limit to reset»;
+    - no permission words after the title, up to the end;
+    - exactly one row has the cursor «❯». Escape chooses no option, so the cursor may be on any row."""
+    lines = _menu_tail(out)
+    if lines is None:
+        return None
+    at = [i for i, l in enumerate(lines) if l.strip(MENU_GLYPHS) == LIMIT_MENU_TITLE]
     if not at:
-        return False
-    rows = [QUESTION_OPTION.match(l) for l in lines[at[-1] + 1:at[-1] + 5]]
-    if not rows or rows[0].group(2) != LIMIT_MENU_FIRST or not any(m.group(1) for m in rows):
-        return False
-    return any("esc to cancel" in l.lower() for l in lines[at[-1] + 2:at[-1] + 7])
+        return None
+    body = lines[at[-1] + 1:-1]
+    rows = [MENU_ROW.match(l) for l in body]
+    if not 2 <= len(rows) <= 4 or not all(rows):
+        return None
+    if [m.group(2) for m in rows] != [str(i + 1) for i in range(len(rows))] or rows[0].group(3) != LIMIT_MENU_FIRST:
+        return None
+    if any(PERMISSION_MARKS.search(l) for l in lines[at[-1] + 1:]):  # the title itself says «do you want»
+        return None
+    if sum(1 for m in rows if m.group(1)) != 1:
+        return None
+    return [(bool(m.group(1)), m.group(3)) for m in rows]
 
 
 # /exit in a session with a background shell opens a third menu («Background work is running»). A session
@@ -5346,21 +5400,50 @@ def background_exit_cursor(out):
 MODEL_LIMIT_TITLE = re.compile(r"You've reached your [\w .-]{1,30} limit")
 
 
+MODEL_LIMIT_ROW = re.compile(r"^(?:Switch to \S.* and continue|Continue with \S.*)$")  # the known row forms
+MODEL_LIMIT_BODY_MAX = 4  # text lines between the title and the rows («You've used your included …», «Learn more: …»)
+
+
+def model_limit_rows(out):
+    """The option rows [(cursor?, label)] of the «You've reached your <model> limit» menu when it is the open menu at
+    the bottom of the screen, else None. Strict, like chrome_menu_cursor (review 2026-12-03: a quoted menu above an
+    open «Do you want to proceed? ❯ 1. Yes» got Enter, which approved the permission):
+    - no input box; the last non-blank line is the hint «Enter to confirm · Esc to cancel» (a tmux bar may follow);
+    - the title is the last line whose text IS «You've reached your <model> limit»;
+    - between the title and the hint: at most MODEL_LIMIT_BODY_MAX text lines (no cursor, no numbered row), then
+      only option rows up to the hint, at least 2, each of a known form («Switch to <model> and continue», «Continue
+      with <model>»); the model names may change, the row forms may not;
+    - no permission words between the title and the end;
+    - exactly one row has the cursor «❯»."""
+    lines = _menu_tail(out)
+    if lines is None:
+        return None
+    at = [i for i, l in enumerate(lines) if MODEL_LIMIT_TITLE.fullmatch(l.strip(MENU_GLYPHS))]
+    if not at:
+        return None
+    between = lines[at[-1] + 1:-1]
+    if any(PERMISSION_MARKS.search(l) for l in lines[at[-1]:]):
+        return None
+    rows = []
+    for l in reversed(between):
+        m = CHROME_ROW.match(l)
+        label = m.group(2).strip() if m else ""
+        if not MODEL_LIMIT_ROW.match(label):
+            break
+        rows.insert(0, (bool(m.group(1)), label))
+    body = between[:len(between) - len(rows)]
+    if len(rows) < 2 or len(body) > MODEL_LIMIT_BODY_MAX:
+        return None
+    if any("❯" in l or MENU_ROW.match(l) for l in body):
+        return None  # an unknown row (or a second cursor) above the known rows
+    if sum(1 for cur, _ in rows if cur) != 1:
+        return None
+    return rows
+
+
 def model_limit_menu(out):
-    """The «You've reached your <model> limit» menu is open on this screen. Like limit_menu: no input box, the title is the last one on screen, its option rows follow, and the
-    «Esc to cancel» hint closes it."""
-    out = out or ""
-    if not MODEL_LIMIT_TITLE.search(out) or has_input_box(out):
-        return False
-    lines = [l for l in out.splitlines() if l.strip()]
-    at = [i for i, l in enumerate(lines) if MODEL_LIMIT_TITLE.search(l)]
-    rest = lines[at[-1] + 1:at[-1] + 9]
-    hint = next((i for i, l in enumerate(rest) if "esc to cancel" in l.lower()), None)
-    if hint is None:
-        return False
-    rows = [QUESTION_OPTION.match(l) for l in rest[:hint]]
-    cursor = [m.group(2) for m in rows if m.group(1)]
-    return len(cursor) == 1
+    """The «You've reached your <model> limit» menu is the open menu at the bottom of this screen (model_limit_rows)."""
+    return model_limit_rows(out) is not None
 
 
 def press_key(host, place, key):
@@ -5370,16 +5453,9 @@ def press_key(host, place, key):
 
 
 def model_limit_cursor(out):
-    """The text of the cursor row of an open «You've reached your … limit» menu, or None when no such menu is open."""
-    if not model_limit_menu(out):
-        return None
-    lines = [l for l in (out or "").splitlines() if l.strip()]
-    at = [i for i, l in enumerate(lines) if MODEL_LIMIT_TITLE.search(l)]
-    for l in lines[at[-1] + 1:at[-1] + 9]:
-        m = QUESTION_OPTION.match(l)
-        if m and m.group(1):
-            return m.group(2).strip()
-    return None
+    """The text of the cursor row of the open «You've reached your … limit» menu (model_limit_rows), or None."""
+    rows = model_limit_rows(out)
+    return next((label for cur, label in rows if cur), None) if rows else None
 
 
 # Owner, 2026-11-24: «make the switch automatically to opus when fable is at 100%». So at the model limit menu the
@@ -5454,8 +5530,9 @@ def answer_limit_screen(host, place, out=None):
             log_line(f"{place}: Claude in Chrome menu; Enter on «{chrome}»")
             return "chrome"
         return ""
-    if limit_menu(out):
-        return "escape" if same_screen_menu(host, place, limit_menu, True) and press_key(host, place, "Escape") else ""
+    rows = limit_menu_rows(out)
+    if rows is not None:  # the second capture must give the same rows and the same cursor
+        return "escape" if same_screen_menu(host, place, limit_menu_rows, rows) and press_key(host, place, "Escape") else ""
     row = model_limit_cursor(out)
     if row is not None:
         if (SWITCH_TO_OPUS.search(row) and same_screen_menu(host, place, model_limit_cursor, row)
@@ -8178,10 +8255,12 @@ def delivery_backoff_skip(c, d, t=None):
     if not place or not e.get("sig"):
         return t - e.get("at", 0) < DELIVERY_BACKOFF[-1]
     try:
-        sig = _screen_sig(place_screen(host, place))
+        now_out = place_screen(host, place) or ""
     except Exception:
         return t - e.get("at", 0) < DELIVERY_BACKOFF[-1]
-    if sig == e.get("sig"):
+    if not now_out.strip():  # an empty pane (no tmux, no Herdr pane) is «no place»: the last wait again, not a stop
+        return t - e.get("at", 0) < DELIVERY_BACKOFF[-1]
+    if _screen_sig(now_out) == e.get("sig"):
         return True
 
     def drop(st):
@@ -8201,7 +8280,7 @@ def delivery_backoff_note(c, d, done, t=None, line=""):
     lease conflict (`line` says LEASE_BUSY: another try runs) is no failure and counts nothing. At the end of the
     steps, or at once for a «Settings Error» menu: stop the row, record the reason and the last pane lines in a
     `delivery-stopped` event (the alarm card shows them) and raise one alarm. Only a row whose pane the bus can read
-    stops; with no place it keeps the last wait. Never raises but BusOffline."""
+    stops; with no place, or an empty screen there, it keeps the last wait. Never raises but BusOffline."""
     try:
         key = str(d["id"])
         if done:
@@ -8213,13 +8292,14 @@ def delivery_backoff_note(c, d, done, t=None, line=""):
             return None
         t = time.time() if t is None else t
         host, place = _row_place(c, d)
-        out = place_screen(host, place) if place else ""
+        out = (place_screen(host, place) or "") if place else ""
+        seen = bool(out.strip())  # an empty screen (no tmux, a closed pane) is «no place»: it never stops a row
         code, why = menu_reason(out)
 
         def fn(st):
             e = st.get(key) or {"n": 0}
             n = e.get("n", 0) + 1
-            stop = bool(place) and (n > len(DELIVERY_BACKOFF) or code == "settings")
+            stop = seen and (n > len(DELIVERY_BACKOFF) or code == "settings")
             if stop:
                 st[key] = {"n": len(DELIVERY_BACKOFF) + 1, "at": t, "sig": _screen_sig(out)}
             else:
@@ -8255,6 +8335,13 @@ def pull(c, max_n=5, budget=60.0):
     # server job is down, or rolled back to the laptop); the lease keeps the two tries apart. Local role: all rows.
     # Router inbox lines (session_id '') go to the machine where the router runs now, whatever their host.
     role = bus_role()
+    if role == "server":  # before any row try: a row cut in a «Entregar ahora» run is closed before its lease ends
+        try:
+            out.extend(deliver_now_recover_locked(c))
+        except BusOffline:
+            raise
+        except Exception as e:
+            log_line(f"deliver now recover: {e}")
     if role == "client":  # the laptop (slice 5b): heartbeat, close copies the server took over, stage idle sessions
         # herdr_json returns {} on any Herdr failure (missing binary, timeout, bad JSON); a result that is not an
         # object, or agents that are not a list, count as no agents too. Chosen: an empty status (no session is
@@ -8546,6 +8633,11 @@ def alarm_reason_es(line):
     low = (line or "").lower()
     if LEASE_BUSY in low:
         return "otro intento de entrega estaba en curso"
+    if "the laptop types it" in low or "the laptop resumes it" in low or "runs on the laptop" in low:
+        return ("la sesión vive en la laptop y desde el servidor no puedo escribir en ella; la laptop la entrega "
+                "cuando esté encendida")
+    if "for the router on" in low:
+        return "el mensaje es para el router, que corre en otra máquina; esa máquina lo entrega"
     if "no free input box" in low or "input box" in low:
         return "la caja de entrada de la sesión está ocupada (un menú, una pregunta o un borrador)"
     if "is parked" in low or "is closed" in low or "resume" in low:
@@ -8644,6 +8736,18 @@ def deliver_now_recover(c):
         log_line(f"delivery alarm {sid[:8]}: deliver now was cut; {len(maybe)} row(s) closed with no new try, {left} left")
         out.append(f"{sid[:8]}: deliver now was cut; owner told")
     return out
+
+
+def deliver_now_recover_locked(c):
+    """deliver_now_recover under the deliver-now lock. pull calls it first, before its row tries: a row cut in an
+    «Entregar ahora» run must be closed before its lease (DELIVERY_LEASE) ends and a normal try types it again."""
+    fd = _state_flock("deliver-now.lock", block=False)
+    if fd is None:
+        return []  # a run holds the lock: it is not cut
+    try:
+        return deliver_now_recover(c)
+    finally:
+        _unlock(fd)
 
 
 def delivery_alarm_answers(c, limit=ALARM_STATUS_MAX, budget=ALARM_STATUS_BUDGET_S, clock=None):

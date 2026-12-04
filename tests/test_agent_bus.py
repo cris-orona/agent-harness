@@ -2372,6 +2372,54 @@ class DeliveryAlarmTest(DeliverBase):
         self.assertIn('not tried again', r['outcome'])
         self.assertIsNone(self.c.execute("SELECT done_at FROM deliveries WHERE text='dos'").fetchone()[0])
 
+    def cut_run(self):
+        """A «Entregar ahora» run killed inside the try of «uno»: the row is half typed, its lease still runs."""
+        self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
+        def killed(c, d):
+            self.tried.append(d['text'])
+            raise KeyboardInterrupt
+        bus.delivery_try = killed
+        with self.assertRaises(KeyboardInterrupt):
+            bus.delivery_alarm_answers(self.c)
+        self.tried.clear()
+        bus.delivery_try = lambda c, d: self.tried.append(d['text']) or (False, 'queued: box is not free')
+
+    def server_pull(self):
+        with mock.patch.object(bus, 'bus_role', lambda: 'server'), mock.patch.object(bus, 'machine_label', lambda: ''), \
+                mock.patch.object(bus, 'runs_here', lambda h: True), mock.patch.object(bus, 'laptop_away', lambda c: False):
+            return bus.pull(self.c, max_n=10)
+
+    def test_pull_recovers_a_cut_row_before_its_row_tries(self):
+        self.cut_run()
+        order = []
+        real = bus.deliver_now_recover_locked
+        with mock.patch.object(bus, 'deliver_now_recover_locked', lambda c: order.append('recover') or real(c)):
+            bus.delivery_try = lambda c, d: order.append(d['text']) or (False, 'queued: box is not free')
+            self.server_pull()
+        self.assertEqual(order[0], 'recover')
+        self.assertNotIn('uno', order)  # closed by the recovery: never typed a second time
+        self.assertIn('dos', order)
+        r = self.c.execute("SELECT done_at, outcome FROM deliveries WHERE text='uno'").fetchone()
+        self.assertIsNotNone(r['done_at'])
+        self.assertIn('not tried again', r['outcome'])
+
+    def test_without_the_first_recovery_pull_would_type_the_cut_row_again(self):
+        self.cut_run()
+        with mock.patch.object(bus, 'deliver_now_recover_locked', lambda c: []), \
+                mock.patch.object(bus, 'delivery_alarm_answers', lambda *a, **k: []):
+            self.server_pull()
+        self.assertIn('uno', self.tried)  # the risk the first step closes
+
+    def test_laptop_session_seen_from_the_server_gives_the_true_reason(self):
+        self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
+        bus.delivery_try = lambda c, d: (False, f'queued 7: {A[:8]} runs on the laptop; the laptop types it')
+        bus.delivery_alarm_answers(self.c)
+        title, ctx, body = self.cards[0]
+        self.assertTrue(title.startswith('No pude entregar'), title)
+        self.assertIn('vive en la laptop', body)
+        self.assertNotIn('no aceptó el mensaje', body)
+        self.assertIn('vive en la laptop', bus.alarm_reason_es('queued 3: met polar:x of abcd; the laptop resumes it'))
+
     def test_result_card_polar_did_not_take_gives_one_interrupted_card_later(self):
         self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
         bus.polar_wake_card = lambda *a, **k: False

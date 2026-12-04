@@ -107,6 +107,76 @@ class MenuTest(unittest.TestCase):
         self.assertEqual(bus.menu_reason(BOX), ('', ''))
 
 
+# Copies of the real captures in test_agent_bus.py (LIMIT_MENU, MODEL_LIMIT_MENU): the positive cases.
+LIMIT = ("  Ran 1 shell command\n  ⎿  You've hit your Fable limit · resets Nov 30 at 10am (America/Mexico_City)\n"
+         + "▔" * 60 + "\n  What do you want to do?\n  ❯ 1. Stop and wait for limit to reset\n"
+         "    2. Wait here, then continue automatically at Nov 30 at 10am\n    3. Switch to usage credits\n"
+         "  Enter to confirm · Esc to cancel\n")
+MODEL = ("  Continue the task.\n  You've reached your Fable limit\n  You've used your included Fable usage for this "
+         "week. Continuing on Fable 5.2 uses usage credits, purchased separately from your plan.\n"
+         "  Learn more: https://support.claude.com/en/articles/12429409-extra-usage-for-paid-claude-plans\n"
+         "  ❯ Switch to Opus 5.5 and continue\n    Continue with Fable 5.2\n  Enter to confirm · Esc to cancel\n")
+
+
+class LimitMenuStrictTest(MenuTest):
+    """Escape on «What do you want to do?» and Enter on «Switch to Opus» only for the menu at the bottom of the
+    screen (second review of 639b188): the same strict rule as the Chrome menu."""
+
+    def no_key(self, out, *later):
+        self.keys.clear()
+        self.assertEqual(self.answer(out, *later), '' if bus.model_limit_cursor(out) is None else 'model', out)
+        self.assertEqual(self.keys, [], out)
+
+    def test_real_captures_get_one_key(self):
+        self.assertEqual(self.answer(LIMIT), 'escape')
+        self.assertEqual(self.keys, ['Escape'])
+        self.keys.clear()
+        self.assertEqual(self.answer(MODEL), 'opus')
+        self.assertEqual(self.keys, ['Enter'])
+        self.assertTrue(bus.limit_menu(LIMIT + '[task-wa:0.0] 0:claude*  "server" 10:02 30-Nov-26\n'))
+
+    def test_quoted_model_limit_menu_above_a_permission_prompt(self):
+        self.no_key(MODEL + PERMISSION)
+
+    def test_menu_in_indented_tool_output_then_a_prompt(self):
+        quoted = ''.join('  ⎿ ' + l + '\n' for l in MODEL.splitlines()) + PERMISSION
+        self.no_key(quoted)
+        quoted = ''.join('      ' + l + '\n' for l in LIMIT.splitlines()) + PERMISSION
+        self.no_key(quoted)
+
+    def test_quoted_what_do_you_want_menu_above_a_prompt(self):
+        self.no_key(LIMIT + PERMISSION)
+        self.no_key(LIMIT + BOX)
+
+    def test_extra_unknown_line_after_the_hint(self):
+        self.no_key(LIMIT + '  something else\n')
+        self.no_key(MODEL + '  something else\n')
+
+    def test_cursor_on_another_row(self):
+        fable = MODEL.replace('  ❯ Switch to Opus 5.5 and continue\n    Continue with Fable 5.2',
+                              '    Switch to Opus 5.5 and continue\n  ❯ Continue with Fable 5.2')
+        self.assertEqual(self.answer(fable), 'model')  # the owner chooses: no key
+        self.assertEqual(self.keys, [])
+        two = MODEL.replace('    Continue with Fable 5.2', '  ❯ Continue with Fable 5.2')
+        self.no_key(two)
+        none = MODEL.replace('  ❯ Switch', '    Switch')
+        self.no_key(none)
+        self.no_key(LIMIT.replace('  ❯ 1.', '    1.'))  # no cursor
+        self.no_key(LIMIT.replace('    2. Wait', '  ❯ 2. Wait'))  # two cursors
+
+    def test_screen_that_changes_between_the_two_captures(self):
+        moved = LIMIT.replace('  ❯ 1. Stop and wait for limit to reset\n    2.',
+                              '    1. Stop and wait for limit to reset\n  ❯ 2.')
+        for later in (MODEL + PERMISSION, LIMIT + PERMISSION, moved, ''):
+            self.no_key(LIMIT, later)
+        fable = MODEL.replace('  ❯ Switch to Opus 5.5 and continue\n    Continue with Fable 5.2',
+                              '    Switch to Opus 5.5 and continue\n  ❯ Continue with Fable 5.2')
+        for later in (MODEL + PERMISSION, fable, ''):
+            self.keys.clear()
+            self.assertEqual(self.answer(MODEL, later), 'model', later)
+            self.assertEqual(self.keys, [], later)
+
+
 class BackoffTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -189,6 +259,26 @@ class BackoffTest(unittest.TestCase):
             self.assertFalse(bus.delivery_backoff_skip(self.c, d, t))  # the last wait is over: a new try
         self.assertEqual(self.alarms, [])
         self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='delivery-stopped'").fetchone()[0], 0)
+
+    def test_empty_screen_is_no_place_and_never_stops_for_good(self):
+        self.screen = ''  # tmux gone: place_screen gives nothing
+        d, t = self.row(), 1000.0
+        for _ in range(len(bus.DELIVERY_BACKOFF) + 4):
+            bus.delivery_backoff_note(self.c, d, False, t)
+            self.assertTrue(bus.delivery_backoff_skip(self.c, d, t + 10))
+            t += bus.DELIVERY_BACKOFF[-1] + 1
+            self.assertFalse(bus.delivery_backoff_skip(self.c, d, t))
+        self.assertEqual(self.alarms, [])
+        self.assertNotIn('sig', self.bo()[str(d['id'])])
+        # a row stopped on a real screen whose pane is empty now: the last wait again, not a skip for good
+        self.screen = 'Some menu\n1. a\n2. b'
+        for _ in range(len(bus.DELIVERY_BACKOFF) + 1):
+            t += bus.DELIVERY_BACKOFF[-1] + 1
+            bus.delivery_backoff_note(self.c, d, False, t)
+        self.assertEqual(len(self.alarms), 1)
+        self.screen = ''
+        self.assertTrue(bus.delivery_backoff_skip(self.c, d, t + 10))
+        self.assertFalse(bus.delivery_backoff_skip(self.c, d, t + bus.DELIVERY_BACKOFF[-1] + 1))
 
     def test_lease_conflict_is_not_a_failure(self):
         d = self.row()
