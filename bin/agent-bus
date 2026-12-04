@@ -3234,6 +3234,12 @@ def ci_status(repo, n):
 POLAR_OPEN = ("pending", "shown")
 
 
+def polar_state_known(st):
+    """True when `st` is a (status, decided_at, chosen_option) of polar_card_status with a status. None, a
+    malformed value or a failure is «unknown»: the caller does nothing and does not cache it."""
+    return isinstance(st, (tuple, list)) and len(st) == 3 and isinstance(st[0], str) and bool(st[0])
+
+
 def polar_card_status(pid):
     """(status, decided_at, chosen_option) of one Polar card, or None on failure. Tests replace this."""
     rc, out = ssh(POLAR_CMD + " status " + shlex_quote(pid), timeout=20)
@@ -3241,7 +3247,9 @@ def polar_card_status(pid):
         row = json.loads(out)
     except Exception:
         return None
-    return None if rc != 0 or row.get("error") else (row.get("status"), row.get("decided_at"), row.get("chosen_option"))
+    if rc != 0 or not isinstance(row, dict) or row.get("error"):
+        return None
+    return row.get("status"), row.get("decided_at"), row.get("chosen_option")
 
 
 def stale_polar_waits(c, ws, card_fn=None, ttl=300):
@@ -3259,11 +3267,15 @@ def stale_polar_waits(c, ws, card_fn=None, ttl=300):
     n = 0
     for w in pw:
         ent = cache.get(w["key"])
-        if not ent or time.time() - ent["at"] >= ttl:
+        if not ent or time.time() - ent["at"] >= ttl or not polar_state_known(ent.get("s")):
             ent = {"at": time.time(), "s": (card_fn or polar_card_status)(w["key"])}
-            cache[w["key"]] = ent
+            if polar_state_known(ent["s"]):
+                cache[w["key"]] = ent
+            else:  # Polar failed or gave a malformed state: unknown, do nothing, ask again next time
+                cache.pop(w["key"], None)
+                continue
         st = ent["s"]
-        if not st or st[0] in POLAR_OPEN or not st[1] or st[1] >= (w["created_at"] or ""):
+        if st[0] in POLAR_OPEN or not st[1] or st[1] >= (w["created_at"] or ""):
             continue
         others = c.execute("SELECT count(*) FROM waits WHERE session_id=? AND id!=? AND met_at IS NULL "
                            "AND cancelled_at IS NULL", (w["session_id"], w["id"])).fetchone()[0]
@@ -3372,9 +3384,13 @@ def long_wait_answers(c, ws, card_fn=None, ttl=300, discard_fn=None):
         cache = {}
 
     def card(pid):
+        """The card's (status, decided_at, chosen_option), or None when unknown (a Polar failure: not cached)."""
         ent = cache.get(pid)
-        if not ent or time.time() - ent["at"] >= ttl:
+        if not ent or time.time() - ent["at"] >= ttl or not polar_state_known(ent.get("s")):
             ent = {"at": time.time(), "s": (card_fn or polar_card_status)(pid)}
+            if not polar_state_known(ent["s"]):
+                cache.pop(pid, None)
+                return None
             cache[pid] = ent
         return ent["s"]
     n = 0
@@ -3384,14 +3400,14 @@ def long_wait_answers(c, ws, card_fn=None, ttl=300, discard_fn=None):
         if not st or st[0] in POLAR_OPEN:
             continue
         with c:
-            if st[0] == "chosen" and (st[2] if len(st) > 2 else None) == "ahora":
+            if st[0] == "chosen" and st[2] == "ahora":
                 mark_met(c, w, {"summary": f"Polar {pid}: {PUSH_NOTE}"})
                 n += 1
             else:
                 c.execute("UPDATE waits SET cancelled_at=? WHERE id=? AND met_at IS NULL AND cancelled_at IS NULL",
                           (now(), w["id"]))
                 event(c, w["session_id"], "wait-cancel", {"wait": w["id"], "kind": "task", "key": w["key"],
-                                                          "reason": f"owner: {st[0]} {st[2] if len(st) > 2 else ''}".strip()})
+                                                          "reason": f"owner: {st[0]} {st[2] or ''}".strip()})
     for w in gone:
         pid = w["key"][len(LONGWAIT):]
         st = card(pid)
@@ -8822,14 +8838,13 @@ def stuck_send_card(title, context, body):
     return ""
 
 
-def polar_card_status(card):
-    """(status, chosen_option) of a Polar card, or (None, None) when Polar does not answer."""
-    try:
-        p = subprocess.run([polar_bin(), "status", card], capture_output=True, text=True, timeout=30)
-        d = json.loads(p.stdout or "{}") if p.returncode == 0 else {}
-        return d.get("status"), d.get("chosen_option")
-    except Exception:
-        return None, None
+def polar_card_choice(card):
+    """(status, chosen_option) of a Polar card, or (None, None) when Polar does not answer. Its own name: until
+    2026-12-03 it was a second `polar_card_status`, and that later definition replaced the 3-tuple one that
+    stale_polar_waits and long_wait_answers read (a Polar failure then cancelled a long wait, and «ahora» never
+    met one)."""
+    d = polar_card_row(card)
+    return d.get("status"), d.get("chosen_option")
 
 
 def stuck_sweep(c, limit=2):
@@ -8947,7 +8962,7 @@ def stuck_answers(c):
     for sid, d in cards[:STUCK_STATUS_MAX]:
         if time.monotonic() - t0 > STUCK_STATUS_BUDGET_S:
             break  # the rest wait for the next tick
-        status, choice = polar_card_status(d["card"])
+        status, choice = polar_card_choice(d["card"])
         if status in (None, "shown", "pending", "sent", "open"):
             continue
         if status != "chosen" or choice not in ("esperar", "nueva", "descartar"):

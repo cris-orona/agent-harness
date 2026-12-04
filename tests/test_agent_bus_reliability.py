@@ -148,12 +148,12 @@ WORKING = "Thinking…\n✻ Working (12s · esc to interrupt)\n"
 class StuckBoxTest(Base):
     def setUp(self):
         super().setUp()
-        self.saved = {k: getattr(bus, k) for k in ('place_screen', 'stuck_send_card', 'polar_card_status',
+        self.saved = {k: getattr(bus, k) for k in ('place_screen', 'stuck_send_card', 'polar_card_choice',
                                                     'handoff_spawn_remote')}
         self.screen, self.cards, self.status, self.spawned = DRAFT, [], ('shown', None), []
         bus.place_screen = lambda host, place: self.screen
         bus.stuck_send_card = lambda title, ctx, body: self.cards.append((title, ctx, body)) or 'card%d' % len(self.cards)
-        bus.polar_card_status = lambda card: self.status
+        bus.polar_card_choice = lambda card: self.status
         bus.handoff_spawn_remote = lambda c, old, new, s, text, *a, **k: self.spawned.append((old, new, text)) or (True, 'ok')
         self.session(A, host=bus.SERVER_LABEL, tmux='task-wa', title='Case Alpha')
         self.add('hola', 15)
@@ -319,7 +319,7 @@ class StuckBoxTest(Base):
 
     def test_status_calls_are_capped_for_each_tick(self):
         calls = []
-        bus.polar_card_status = lambda card: calls.append(card) or ('shown', None)
+        bus.polar_card_choice = lambda card: calls.append(card) or ('shown', None)
         with self.c:
             for i in range(15):
                 bus.event(self.c, A, 'stuck-card', {'delivery': 100 + i, 'card': f'k{i}', 'ids': []})
