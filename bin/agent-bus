@@ -4401,6 +4401,9 @@ def git_out(cwd, *a, timeout=20):
         return 1, ""
 
 
+SHARED_CHECKOUT = "works in the main checkout of a server repo (use a worktree)"
+
+
 def move_plan(cwd, snap=False):
     """Can a closed laptop session in `cwd` continue on server? Returns (plan dict, None) or (None, reason).
     Plan: cwd, top (git toplevel), main (main clone path), slug (Org/repo or server:git/<name>.git), branch, sha.
@@ -4430,7 +4433,7 @@ def move_plan(cwd, snap=False):
     main = os.path.dirname(common) if common.endswith("/.git") else top
     if slug.startswith("server:") and os.path.realpath(top) == os.path.realpath(main):
         # the server has one shared checkout of such a repo (other sessions use it): only a worktree moves
-        return None, "works in the main checkout of a server repo (use a worktree)"
+        return None, SHARED_CHECKOUT
     _, branch = git_out(top, "rev-parse", "--abbrev-ref", "HEAD")
     _, sha = git_out(top, "rev-parse", "HEAD")
     plan = {"cwd": cwd, "top": top, "main": main, "slug": slug, "branch": "" if branch == "HEAD" else branch,
@@ -4713,6 +4716,8 @@ def move_checks(cwd, hist_sid, snap=False):
     repos = [plan] if plan["top"] else []
     for d in used_repo_dirs(hist_sid):
         p2, why2 = move_plan(d, snap)
+        if not p2 and why2 == SHARED_CHECKOUT and move_plan(d)[1] == SHARED_CHECKOUT:
+            continue  # clean and pushed: the server has its own checkout of that repo, so nothing has to move
         if not p2:
             return None, None, f"{d.replace(os.path.expanduser('~'), '~')}: {why2}"
         if p2["top"] and all(r["top"] != p2["top"] for r in repos):
@@ -7533,7 +7538,7 @@ MOVE_FIXES = (  # move-all: a refusal reason -> the fix in plain words ("": the 
     ("files in ~/", "move those files into the repo, or finish that step on the laptop"),
     ("not a git repo", "start the session in a repo folder or in ~/work"),
     ("not a product repo", "only GitHub product repos and server repos can move"),
-    ("main checkout", "work in a worktree of that repo"),
+    ("main checkout", "commit and push there, or work in a worktree of that repo"),
     ("folder is gone", "the session folder was deleted; nothing to move"),
     ("snapshot", "run move-all again; if it fails again, commit and push by hand"),
     ("transcript", "run move-all again in a minute"),
@@ -7573,10 +7578,12 @@ def move_all(c, sids=None, dry=False, me=None):
     todo.sort(key=lambda x: x == me)  # stable: the caller's own session last
     for sid in todo:
         title = clip_text(rows[sid]["title"] or "", 40)
-        if dry:
-            tied = laptop_only_use(sid)
-            out.append((sid[:8], title, ("refused: " + tied + ". Fix: " + move_fix(tied)) if tied else
-                        "would stage and move" + (" (this session, last)" if sid == me else "")))
+        if dry:  # the same checks as a stage (move_checks reads only), with no copy and no takeover
+            plan, _, why = move_checks(rows[sid]["cwd"], sid, snap=True)
+            if not plan:
+                fix = move_fix(why)
+            out.append((sid[:8], title, "would stage and move" + (" (this session, last)" if sid == me else "")
+                        if plan else f"refused: {why}" + (f". Fix: {fix}" if fix else "")))
             continue
         ok, why = stage_session(c, sid, 0, live=True)
         if ok:

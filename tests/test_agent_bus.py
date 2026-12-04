@@ -1186,6 +1186,16 @@ class MoveToServerTest(BusBase):
         self.g('update-ref', 'refs/remotes/origin/main', 'HEAD', cwd=self.repo)
         # The main checkout is shared on the server: it stays; a worktree of it moves.
         self.assertEqual(bus.move_plan(self.repo), (None, 'works in the main checkout of a server repo (use a worktree)'))
+        # A session that only used that checkout (a merge, a read): clean and pushed, so nothing has to move.
+        work = os.path.join(os.path.expanduser('~'), 'work')
+        with mock.patch.object(bus, 'laptop_only_use', lambda sid: ''), \
+                mock.patch.object(bus, 'used_repo_dirs', lambda sid: [self.repo]):
+            self.assertEqual(bus.move_checks(work, A, snap=True), ({'cwd': work, 'top': None}, [], None))
+            self.assertEqual(bus.move_checks(self.repo, A, snap=True)[2], bus.SHARED_CHECKOUT)  # as the cwd it stays
+            Path(self.repo, 'dirty.txt').write_text('x')
+            self.assertEqual(bus.move_checks(work, A, snap=True)[2], f'{self.repo}: {bus.SHARED_CHECKOUT}'.replace(
+                os.path.expanduser('~'), '~'))
+            os.remove(os.path.join(self.repo, 'dirty.txt'))
         wt = os.path.join(self.root, 'demo-wt')
         self.g('worktree', 'add', '-q', '-b', 'feat', wt, cwd=self.repo)
         self.g('update-ref', 'refs/remotes/origin/feat', 'HEAD', cwd=self.repo)
@@ -5379,6 +5389,20 @@ class MoveAllTest(DeliverBase):
         self.assertEqual([r[2] for r in rows], [
             'refused: it used files in ~/Downloads. Fix: move those files into the repo, or finish that step on the '
             'laptop', 'would stage and move (this session, last)'])
+
+    def test_dry_run_gives_the_answer_of_a_stage(self):
+        # The dry run uses the stage checks (repo state too), not only the browser and file check.
+        seen = []
+
+        def checks(cwd, sid, snap=False):
+            seen.append((sid, snap))
+            return (None, None, '~/demo: not a product repo') if sid == B else ({'cwd': cwd}, [], None)
+        with mock.patch.object(bus, 'move_checks', checks):
+            rows = dict((r[0], r[2]) for r in bus.move_all(self.c, dry=True))
+        self.assertEqual(sorted(seen), [(A, True), (B, True)])
+        self.assertEqual(rows, {A[:8]: 'would stage and move', B[:8]: 'refused: ~/demo: not a product repo. Fix: only '
+                                'GitHub product repos and server repos can move'})
+        self.assertEqual((self.staged, self.asked), ([], []))
 
     def test_fix_is_empty_when_the_reason_says_it(self):
         self.assertEqual(bus.move_fix('untracked secret-looking file .env (add it to .gitignore, or move it out of '
