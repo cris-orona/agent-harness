@@ -4547,8 +4547,44 @@ def mark_woken(c, sid, rows, session_sets, ev, t0=None):
         raise e
 
 
+SERVER_TASKS_STATE = os.environ.get("SERVER_TASKS_STATE") or os.path.expanduser("~/.local/state/server-tasks.json")
+ATTACH_RE = re.compile(r"tmux attach(?:-session)? -t =?([A-Za-z0-9_.-]+)")
+
+
+def cloud_viewer(name, panes):
+    """(pane, tab) of a live laptop pane that already shows server tmux session `name`, or None. Checks the known
+    viewers in SERVER_TASKS_STATE (cloud_panes) and the pane title first, because an ssh retry loop runs no ssh while
+    it sleeps; then the foreground processes."""
+    try:
+        with open(SERVER_TASKS_STATE) as fh:
+            known = json.load(fh).get("cloud_panes") or {}
+    except Exception:
+        known = {}
+    for p in panes:
+        m = ATTACH_RE.search(p.get("terminal_title") or "")
+        if known.get(p["pane_id"]) == name or (m and m.group(1) == name):
+            return p["pane_id"], p.get("tab_id")
+    for p in panes:
+        procs = (herdr_json("pane", "process-info", "--pane", p["pane_id"]).get("process_info") or {}) \
+            .get("foreground_processes") or []
+        for pr in procs:
+            m = ATTACH_RE.search(" ".join(str(a) for a in pr.get("argv") or []))
+            if m and m.group(1) == name:
+                return p["pane_id"], p.get("tab_id")
+    return None
+
+
 def open_cloud_tab(label, name, poll=2):
-    """Open a laptop Herdr tab that attaches to a tmux session on server. Return (tab, pane) or (None, None)."""
+    """Open a laptop Herdr tab that attaches to a tmux session on server. Return (tab, pane) or (None, None).
+    A live pane that already shows that session is reused (attached again when only its shell is left): no second tab."""
+    hit = cloud_viewer(name, herdr_json("pane", "list").get("panes", []))
+    if hit:
+        pane, tab = hit
+        if pane_claude(pane) is False:  # only the shell is left: its ssh ended
+            herdr("pane", "send-keys", pane, "C-c")
+            time.sleep(0.5 if poll else 0)
+            herdr("pane", "run", pane, attach_cmd(name))
+        return tab, pane
     res = herdr_json("tab", "create", "--workspace", work_space(), "--cwd", os.path.expanduser("~"), "--label", label, "--no-focus")
     tab = (res.get("tab") or {}).get("tab_id")
     if not tab:
@@ -4561,8 +4597,10 @@ def open_cloud_tab(label, name, poll=2):
         if pane:
             break
         time.sleep(poll)
-    if pane:
-        herdr("pane", "run", pane, attach_cmd(name))
+    if not pane:
+        herdr("tab", "close", tab)  # do not leave an empty tab
+        return None, None
+    herdr("pane", "run", pane, attach_cmd(name))
     return tab, pane
 
 
@@ -7279,6 +7317,7 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
             break
         time.sleep(poll)
     if not pane:
+        herdr("tab", "close", tab)  # a certain failure: do not leave the empty tab (as handoff_spawn)
         return False, "no pane in new tab"
     # Read again: a wait met since wake() listed them goes in too. Waits that do not fit stay met (not cut).
     text, summ, rows = fitted_wake_text(c, met_waits(c, sid) or wait_rows, WAKE_PROMPT_CAP)

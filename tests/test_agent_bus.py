@@ -7272,6 +7272,21 @@ class FreshWakeTest(BusBase):
         self.assertIn(('tab', 'close', 'w4:t9'), self.calls)
         self.assertEqual(self.runs(), [])
 
+    def test_resume_with_no_pane_closes_the_tab(self):
+        self.parked(10)  # under FRESH_AFTER_S: a resume, not a new session
+        inner = bus.herdr
+
+        def fake(*a, timeout=15):
+            if a[:2] == ('pane', 'list'):
+                self.calls.append(a)
+                return json.dumps({'result': {'panes': [{'pane_id': 'w4:p1', 'tab_id': 'w4:t1'}]}})
+            return inner(*a, timeout=timeout)
+        bus.herdr = fake
+        res = bus.wake(self.c, 2)
+        self.assertTrue(res and 'no pane in new tab' in res[0], res)
+        self.assertIn(('tab', 'close', 'w4:t9'), self.calls)
+        self.assertEqual(self.runs(), [])
+
     def test_server_staged_laptop_session_takes_the_fresh_path(self):
         self.remote(120)
         bus.deliver_tmux = self.saved_dt
