@@ -4403,9 +4403,8 @@ def move_slug(url):
 
 
 MOVE_NOTE = (f"You now run on {SERVER_LABEL} (moved from the laptop to free its memory). Same folder and branch. "
-             "node_modules may be missing: run the repo install before builds or tests. The laptop's Chrome "
-             "answers here only while the laptop is awake and this machine's Claude account is the account of the "
-             "extension: when no browser is listed, or for a laptop-only step, use `polar handoff`. Vercel and "
+             "node_modules may be missing: run the repo install before builds or tests. Chrome and the "
+             "laptop files are not here: for a browser step or another laptop-only step, use `polar handoff`. Vercel and "
              + (os.environ.get("AGENT_BUS_MOVE_NOTE_TOOLS") or "CLI tools need no browser here."))
 
 
