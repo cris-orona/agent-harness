@@ -78,6 +78,17 @@ class OpenCloudTabTest(unittest.TestCase):
         self.procs['w4:p7'] = [['ssh', '-t', 'server', 'tmux attach -t task-w2']]
         self.assertEqual(bus.open_cloud_tab('☁️', 'task-w1', poll=0), ('w4:t9', 'w4:p9'))
 
+    def test_a_known_pane_that_runs_a_program_of_the_owner_is_no_viewer(self):
+        self.panes.append({'pane_id': 'w4:p7', 'tab_id': 'w4:t7', 'terminal_title': 'claude'})
+        with open(bus.SERVER_TASKS_STATE, 'w') as fh:
+            json.dump({'cloud_panes': {'w4:p7': 'task-w1'}}, fh)
+        for argv in (['claude'], ['vim', 'x']):
+            self.calls.clear()
+            self.procs['w4:p7'] = [argv]
+            self.assertEqual(bus.open_cloud_tab('☁️', 'task-w1', poll=0), ('w4:t9', 'w4:p9'), argv)
+            self.assertFalse([c for c in self.calls if c[:2] in (('pane', 'send-keys'), ('pane', 'run'))
+                              and c[2] == 'w4:p7'], argv)
+
     def test_no_pane_closes_the_empty_tab(self):
         self.new_pane = False
         self.assertEqual(bus.open_cloud_tab('☁️', 'task-w1', poll=0), (None, None))

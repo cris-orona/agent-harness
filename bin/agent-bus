@@ -4551,6 +4551,19 @@ SERVER_TASKS_STATE = os.environ.get("SERVER_TASKS_STATE") or os.path.expanduser(
 ATTACH_RE = re.compile(r"tmux attach(?:-session)? -t =?([A-Za-z0-9_.-]+)")
 
 
+def cloud_pane_still_viewer(pane):
+    """A known cloud pane is still a viewer unless it runs a program of the owner: anything but a shell, ssh or the
+    attach loop's sleep. When Herdr cannot tell, it stays a viewer."""
+    try:
+        procs = (herdr_json("pane", "process-info", "--pane", pane).get("process_info") or {}).get("foreground_processes")
+    except Exception:
+        procs = None
+    if not isinstance(procs, list) or not procs:
+        return True
+    names = [os.path.basename(str((p.get("argv") or [p.get("name") or ""])[0])).lstrip("-") for p in procs]
+    return all(n in ("zsh", "bash", "sh", "fish", "login", "sleep", "ssh") for n in names)
+
+
 def cloud_viewer(name, panes):
     """(pane, tab) of a live laptop pane that already shows server tmux session `name`, or None. Checks the known
     viewers in SERVER_TASKS_STATE (cloud_panes) and the pane title first, because an ssh retry loop runs no ssh while
@@ -4562,7 +4575,7 @@ def cloud_viewer(name, panes):
         known = {}
     for p in panes:
         m = ATTACH_RE.search(p.get("terminal_title") or "")
-        if known.get(p["pane_id"]) == name or (m and m.group(1) == name):
+        if (m and m.group(1) == name) or (known.get(p["pane_id"]) == name and cloud_pane_still_viewer(p["pane_id"])):
             return p["pane_id"], p.get("tab_id")
     for p in panes:
         procs = (herdr_json("pane", "process-info", "--pane", p["pane_id"]).get("process_info") or {}) \
