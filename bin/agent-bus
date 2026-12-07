@@ -4506,18 +4506,53 @@ git -C "$top" merge-base --is-ancestor "$sha" HEAD && echo READY
 LAPTOP_ONLY_DIRS = ("Downloads", "Desktop", "Documents", "Pictures", "Movies", "Library", "Docs")
 
 
-SCAN_V = 2      # the scan-cache format: a new number makes each cache scan its transcript again
+SCAN_V = 3      # the scan-cache format: a new number makes each cache scan its transcript again
 SCAN_DEPTH = 4  # folder levels under ~ where a repo is found: ~/work/<repo>/.worktrees/<wt>, ~/<repo>-wt/<wt>
+BROWSER_TOOLS = ("mcp__claude-in-chrome__", "mcp__computer-use__")  # tools that exist on the laptop only
+BROWSER_TIED = "it used the browser or the desktop"
+
+
+def browser_recent_s():
+    """s after its last browser or desktop tool call in which a session stays tied to the laptop (env
+    AGENT_BUS_BROWSER_RECENT_S, default 7200)."""
+    try:
+        return max(0, int(os.environ.get("AGENT_BUS_BROWSER_RECENT_S") or 7200))
+    except ValueError:
+        return 7200
+
+
+def browser_call_at(line):
+    """The time (epoch s) of a transcript line that calls a browser or desktop tool, else 0. A line that only names
+    such a tool (in its text, or in the input of another tool) is not a call. A line that is not JSON, or a call
+    with no time, counts as a call made now: the tie then ends browser_recent_s() after this scan."""
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return time.time()
+
+    def calls(x):
+        if isinstance(x, dict):
+            if x.get("type") == "tool_use" and str(x.get("name") or "").startswith(BROWSER_TOOLS):
+                return True
+            return any(calls(v) for k, v in x.items() if k != "input")
+        return isinstance(x, list) and any(calls(v) for v in x)
+    if not calls(d):
+        return 0
+    try:
+        return datetime.fromisoformat(str(d.get("timestamp")).replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return time.time()
 
 
 def transcript_scan(sid):
-    """What the session's tool calls used: {"tied": why it is tied to the laptop or "", "dirs": [repo-looking folders
-    under ~]}. The transcript only grows, so a cache (client_dir()/scan-cache) keeps the result and the offset read;
-    the next call reads only the new tail. A different path or a shorter file: a full scan."""
+    """What the session's tool calls used: {"tied": why it is tied to the laptop for good or "", "browser_at": the
+    time (epoch s) of its last browser or desktop tool call or 0, "dirs": [repo-looking folders under ~]}. The
+    transcript only grows, so a cache (client_dir()/scan-cache) keeps the result and the offset read; the next call
+    reads only the new tail. A different path or a shorter file: a full scan."""
     import glob
     files = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{sid}.jsonl"))
     if not files:
-        return {"tied": "", "dirs": []}
+        return {"tied": "", "browser_at": 0, "dirs": []}
     path = files[0]
     cache = os.path.join(client_dir(), "scan-cache", f"{sid}.json")
     try:
@@ -4526,7 +4561,7 @@ def transcript_scan(sid):
             res = None
     except (OSError, ValueError):
         res = None
-    res = res or {"v": SCAN_V, "path": path, "offset": 0, "tied": "", "dirs": []}
+    res = res or {"v": SCAN_V, "path": path, "offset": 0, "tied": "", "browser_at": 0, "dirs": []}
     home_dir = os.path.expanduser("~")
     home = re.escape(home_dir)
     tie = re.compile(home + r"/(" + "|".join(LAPTOP_ONLY_DIRS) + r")/")
@@ -4552,17 +4587,16 @@ def transcript_scan(sid):
                 line = raw.decode("utf-8", "replace")
                 if '"tool_use"' not in line:
                     continue
+                if any(t in line for t in BROWSER_TOOLS):
+                    res["browser_at"] = max(res["browser_at"], browser_call_at(line))
                 if not res["tied"]:
-                    if "mcp__claude-in-chrome__" in line or "mcp__computer-use__" in line:
-                        res["tied"] = "it used the browser or the desktop"
-                    else:
-                        m = tie.search(line)
-                        if m and ".claude/" not in line[max(0, m.start() - 10):m.end()]:
-                            res["tied"] = f"it used files in ~/{m.group(1)}"
+                    m = tie.search(line)
+                    if m and ".claude/" not in line[max(0, m.start() - 10):m.end()]:
+                        res["tied"] = f"it used files in ~/{m.group(1)}"
                 for m in repo.finditer(line):
                     dirs.update(tops(m.group(1)))
     except OSError:
-        return {"tied": "", "dirs": []}
+        return {"tied": "", "browser_at": 0, "dirs": []}
     res["dirs"] = sorted(dirs)
     try:
         os.makedirs(os.path.dirname(cache), exist_ok=True)
@@ -4576,8 +4610,18 @@ def transcript_scan(sid):
 
 
 def laptop_only_use(sid):
-    """Why the session's history ties it to the laptop (browser tools, files in Downloads…), or ""."""
-    return transcript_scan(sid)["tied"]
+    """Why the session's history ties it to the laptop, or "". Files in Downloads… tie it for good: they do not
+    move. A browser or desktop tool call ties it for browser_recent_s() only: after that the browser step is over,
+    and a moved session that needs the browser again gives that step away with `polar handoff` (MOVE_NOTE)."""
+    res = transcript_scan(sid)
+    if res["tied"]:
+        return res["tied"]
+    at = res.get("browser_at") or 0
+    left = browser_recent_s() - (time.time() - at)
+    if at and left > 0:
+        ago = max(0, int((time.time() - at) // 60))
+        return f"{BROWSER_TIED} {ago} min ago (it can move in {int(left // 60) + 1} min)"
+    return ""
 
 
 def used_repo_dirs(sid):

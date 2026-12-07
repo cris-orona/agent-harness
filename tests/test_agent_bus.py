@@ -3948,7 +3948,9 @@ class StageSessionTest(StageBase):
         self.assertTrue(snap['wip'] and snap['bundle'])
 
     def test_browser_use(self):
-        Path(self.transcript).write_text('{"type":"assistant","x":"tool_use","name":"mcp__claude-in-chrome__navigate"}\n')
+        Path(self.transcript).write_text(json.dumps({'type': 'assistant', 'message': {'content': [
+            {'type': 'tool_use', 'id': 't', 'name': 'mcp__claude-in-chrome__navigate', 'input': {}}]},
+            'timestamp': bus.now()}) + '\n')
         ok, why = bus.stage_session(self.c, A)
         self.assertFalse(ok)
         self.assertIn('browser', why)
@@ -4170,6 +4172,55 @@ class TranscriptScanTest(unittest.TestCase):
         Path(self.f).write_text('')  # rewritten shorter: a full scan
         self.line('nothing')
         self.assertEqual((bus.laptop_only_use(A), bus.used_repo_dirs(A)), ('', []))
+
+    def call(self, name, ago_s=None, tool_input=None):
+        """One assistant line with a text block and one tool call, made `ago_s` seconds ago (None: no time)."""
+        d = {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+            {'type': 'text', 'text': 'x'}, {'type': 'tool_use', 'id': 't', 'name': name, 'input': tool_input or {}}]}}
+        if ago_s is not None:
+            d['timestamp'] = bus.ago_s(ago_s).replace('Z', '.123Z')
+        with open(self.f, 'a') as fh:
+            fh.write(json.dumps(d) + '\n')
+
+    def test_an_old_browser_call_does_not_tie_the_session(self):
+        # The first real move-all (2026-12-04) refused two sessions that used Chrome once, days before.
+        self.call('mcp__claude-in-chrome__navigate', ago_s=3 * 86400)
+        self.call('mcp__computer-use__screenshot', ago_s=7200 + 60)
+        self.assertEqual(bus.laptop_only_use(A), '')
+        self.assertTrue(bus.transcript_scan(A)['browser_at'])
+
+    def test_a_recent_browser_call_ties_the_session_for_a_time(self):
+        self.call('mcp__claude-in-chrome__navigate', ago_s=630)
+        self.assertEqual(bus.laptop_only_use(A), 'it used the browser or the desktop 10 min ago (it can move in 110 min)')
+        with mock.patch.dict(os.environ, {'AGENT_BUS_BROWSER_RECENT_S': '300'}):
+            self.assertEqual(bus.laptop_only_use(A), '')
+        with mock.patch.dict(os.environ, {'AGENT_BUS_BROWSER_RECENT_S': 'x'}):
+            self.assertIn('browser', bus.laptop_only_use(A))
+
+    def test_the_last_browser_call_counts(self):
+        self.call('mcp__claude-in-chrome__navigate', ago_s=86400)
+        self.assertEqual(bus.laptop_only_use(A), '')
+        self.call('mcp__computer-use__left_click', ago_s=90)  # read from the new tail, after the cached scan
+        self.assertIn('the browser or the desktop 1 min ago', bus.laptop_only_use(A))
+
+    def test_a_tool_name_in_text_or_in_another_input_is_not_a_call(self):
+        self.line('grep mcp__claude-in-chrome__ ~/x')
+        self.call('Agent', ago_s=10, tool_input={'prompt': 'tools named mcp__claude-in-chrome__* and "tool_use"',
+                                                 'x': {'type': 'tool_use', 'name': 'mcp__computer-use__key'}})
+        self.assertEqual(bus.laptop_only_use(A), '')
+        self.assertEqual(bus.transcript_scan(A)['browser_at'], 0)
+
+    def test_a_browser_call_with_no_time_counts_as_made_now(self):
+        self.call('mcp__claude-in-chrome__navigate')
+        self.assertIn('browser or the desktop 0 min ago', bus.laptop_only_use(A))
+        with open(self.f, 'a') as fh:
+            fh.write('{"tool_use" mcp__computer-use__ broken\n')  # not JSON
+        self.assertIn('browser', bus.laptop_only_use(A))
+
+    def test_laptop_files_tie_the_session_for_good(self):
+        self.call('mcp__claude-in-chrome__file_upload', ago_s=5 * 86400,
+                  tool_input={'path': f'{self.home}/Downloads/x.pdf'})
+        self.assertEqual(bus.laptop_only_use(A), 'it used files in ~/Downloads')
 
 
 class SnapshotTest(StageBase):
