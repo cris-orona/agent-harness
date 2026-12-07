@@ -4371,6 +4371,9 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
                 event(c, sid, "wake-nobox-screen", {"place": name, "rc": rc, "screen": shown})
         log_change(f"wake-nobox:{sid}", f"started {sid[:8]} in {name}, but the resume text was not typed (herdr-deliver {rc}); next wake"
                                        + (f"; screen:\n{shown}" if shown else ""))
+        if restart_stuck_place(c, sid, s, name, rows):
+            return False, (f"{sid} showed no input box in {name} on {SERVER_LABEL} for {DELIVERY_NO_BOX_MIN} min; the bus "
+                           "closed that tmux, the next wake starts the session again")
         wake_no_box_note(c, sid, name, rows)
         return False, f"{sid} runs in {name} on {SERVER_LABEL}, but its box is not free (herdr-deliver {rc}); next wake types it"
     label = "☁️"  # herdr-renumber adds the position number
@@ -6165,6 +6168,42 @@ def wake_no_box_note(c, sid, name, rows):
         raise
     except Exception as e:
         log_line(f"wake_no_box_note failed for {sid[:8]}: {e}")
+        return False
+
+
+def restart_stuck_place(c, sid, s, name, rows):
+    """A resumed mac-server session whose tmux shows no input box DELIVERY_NO_BOX_MIN after its wait was met, at a
+    screen that the bus does not know: close that tmux, once for this wait. The next wake then starts the session
+    again: a new session from its note after a long park, else a new `claude --resume` with the full start time.
+    Before, a wake never closed a tmux that an earlier wake started, so a stuck start had no end (2026-12-03: two
+    sessions sat 17 h at a start menu, about 7,400 tries each). Not when the session did something since the wait
+    was met (it works; the screen can be a permission question), not when someone looks at the tmux (the owner
+    answers there), and not a second time for one wait: then wake_no_box_note tells the router. True when it closed
+    the tmux. Never raises, but for a bus that is away."""
+    try:
+        met = min((row_text(r, "met_at") for r in rows if row_text(r, "met_at")), default=None)
+        if not met or not older_than(met, DELIVERY_NO_BOX_MIN * 60):
+            return False
+        if row_text(s, "last_seen") > met:
+            return False
+        if c.execute("SELECT 1 FROM events WHERE session_id=? AND type='wake-place-restart' AND at>=? LIMIT 1",
+                     (sid, met)).fetchone():
+            return False
+        _, out = ssh(f"{SERVER_TMUX} list-clients -t '={name}' -F x 2>/dev/null | grep -c x")
+        if (out or "").strip() != "0":
+            return False  # someone looks at it, or ssh did not answer
+        tail = " / ".join(l.strip() for l in place_screen(SERVER_LABEL, name).splitlines() if l.strip())[-300:]
+        if ssh(f"{SERVER_TMUX} kill-session -t '={name}'")[0] != 0:
+            return False
+        with c:
+            event(c, sid, "wake-place-restart", {"place": name, "screen": tail})
+        log_line(f"{sid[:8]}: no input box in {name} {DELIVERY_NO_BOX_MIN} min after its wait was met; closed that "
+                 f"tmux, the next wake starts the session again. Screen: {tail or '(empty)'}")
+        return True
+    except BusOffline:
+        raise
+    except Exception as e:
+        log_line(f"restart_stuck_place failed for {sid[:8]}: {e}")
         return False
 
 

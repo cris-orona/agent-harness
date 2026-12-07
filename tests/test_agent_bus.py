@@ -10130,3 +10130,87 @@ class WakeNoBoxScreenTest(DeliverBase):
         bus.wake_remote(self.c, A, self.s, self.w, poll=0)
         self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='wake-nobox-screen'").fetchone()[0], 1)
         self.assertNotIn('Chrome blocks start', self.logged[0])
+
+    def test_a_screen_that_stays_30_min_closes_the_tmux_once_and_then_the_router_knows(self):
+        notes = []
+        bus.wake_no_box_note = lambda *a, **k: notes.append(a[1])
+        wid = self.add_wait(A, 'time', 'k', met=True)
+        with self.c:
+            self.c.execute('UPDATE waits SET met_at=? WHERE id=?', (bus.ago_s(31 * 60), wid))
+        bus.ssh = lambda cmd, timeout=40: self.ssh_calls.append(cmd) or ((1, '0\n') if 'list-clients' in cmd else (0, 'Y'))
+        ok, line = bus.wake_remote(self.c, A, self.s, self.w, poll=0)
+        self.assertFalse(ok)
+        self.assertIn('closed that tmux', line)
+        self.assertEqual(len([x for x in self.ssh_calls if 'kill-session' in x]), 1)
+        self.assertEqual(notes, [])
+        ok, line = bus.wake_remote(self.c, A, self.s, self.w, poll=0)  # the new start shows the same screen
+        self.assertIn('box is not free', line)
+        self.assertEqual(len([x for x in self.ssh_calls if 'kill-session' in x]), 1)
+        self.assertEqual(notes, [A])
+
+
+class RestartStuckPlaceTest(DeliverBase):
+    """A wake closes a tmux that shows no input box 30 min after the wait was met: once for a wait, and only when
+    the session is idle and nobody looks at it (2026-12-03: two sessions sat 17 h at a start menu)."""
+    PATCHED = DeliverBase.PATCHED + ('place_screen',)
+
+    def setUp(self):
+        super().setUp()
+        bus.place_screen = lambda host, place: '\n A start menu\n\n ❯ No\n   Yes\n'
+        self.clients, self.kill_rc = '0\n', 0
+
+        def ssh(cmd, timeout=40):
+            self.ssh_calls.append(cmd)
+            if 'list-clients' in cmd:
+                return 1, self.clients
+            return (self.kill_rc, '') if 'kill-session' in cmd else (0, 'Y')
+        bus.ssh = ssh
+        self.set_session(A, host='mac-server', last_seen=bus.ago_s(3600))
+        self.wid = self.add_wait(A, 'time', 'k', met=True)
+        self.met(31)
+
+    def met(self, minutes):
+        with self.c:
+            self.c.execute('UPDATE waits SET met_at=? WHERE id=?', (bus.ago_s(minutes * 60), self.wid))
+
+    def restart(self):
+        s = self.c.execute('SELECT * FROM sessions WHERE session_id=?', (A,)).fetchone()
+        return bus.restart_stuck_place(self.c, A, s, 'task-waaaaaaaa', bus.met_waits(self.c, A))
+
+    def kills(self):
+        return [x for x in self.ssh_calls if 'kill-session' in x]
+
+    def test_closes_the_tmux_once_for_a_wait(self):
+        self.assertTrue(self.restart())
+        self.assertEqual(len(self.kills()), 1)
+        self.assertIn("'=task-waaaaaaaa'", self.kills()[0])
+        ev = [json.loads(r['data']) for r in self.c.execute("SELECT data FROM events WHERE type='wake-place-restart'")]
+        self.assertEqual(ev, [{'place': 'task-waaaaaaaa', 'screen': 'A start menu / ❯ No / Yes'}])
+        self.assertFalse(self.restart())
+        self.assertEqual(len(self.kills()), 1)
+
+    def test_a_restart_for_an_earlier_wait_does_not_count(self):
+        with self.c:
+            self.c.execute('INSERT INTO events VALUES(?,?,?,?)', (bus.ago_s(7200), A, 'wake-place-restart', '{}'))
+        self.assertTrue(self.restart())
+
+    def test_not_before_30_min(self):
+        self.met(29)
+        self.assertFalse(self.restart())
+        self.assertEqual(self.ssh_calls, [])
+
+    def test_not_when_the_session_did_something_since_the_wait_was_met(self):
+        self.set_session(A, last_seen=bus.ago_s(60))
+        self.assertFalse(self.restart())
+        self.assertEqual(self.kills(), [])
+
+    def test_not_when_someone_looks_at_the_tmux_or_ssh_does_not_answer(self):
+        for out in ('1\n', '', None):
+            self.clients = out
+            self.assertFalse(self.restart())
+        self.assertEqual(self.kills(), [])
+
+    def test_a_failed_close_leaves_no_event(self):
+        self.kill_rc = 1
+        self.assertFalse(self.restart())
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='wake-place-restart'").fetchone()[0], 0)
