@@ -3952,9 +3952,27 @@ class StageSessionTest(StageBase):
             {'type': 'tool_use', 'id': 't', 'name': 'mcp__claude-in-chrome__navigate', 'input': {}}]},
             'timestamp': bus.now()}) + '\n')
         ok, why = bus.stage_session(self.c, A)
-        self.assertFalse(ok)
+        self.assertFalse(ok)  # the caller does not move it now
         self.assertIn('browser', why)
+        st = self.stage()
+        # The stage is ok and keeps the end of the tie: a parked session whose laptop sleeps can move after it.
+        self.assertTrue(st['ok'])
+        self.assertTrue(bus.ago_s(-7100) < st['browser_until'] <= bus.ago_s(-7202))
+        s = dict(self.c.execute('SELECT * FROM sessions WHERE session_id=?', (A,)).fetchone())
+        self.assertFalse(bus.staged_ok(s))
+        self.assertIn('browser', bus.stage_browser_wait(st))
+        s['stage'] = json.dumps({**st, 'browser_until': bus.ago_s(5)})
+        self.assertTrue(bus.staged_ok(s))
+        self.assertEqual(bus.stage_browser_wait(bus.stage_of(s)), '')
+
+    def test_laptop_files_still_refuse_the_stage(self):
+        Path(self.transcript).write_text(json.dumps({'type': 'assistant', 'timestamp': bus.ago_s(9 * 86400), 'message': {
+            'content': [{'type': 'tool_use', 'id': 't', 'name': 'Read',
+                         'input': {'file_path': f'{self.home}/Downloads/a.pdf'}}]}}) + '\n')
+        ok, why = bus.stage_session(self.c, A)
+        self.assertFalse(ok)
         self.assertFalse(self.stage()['ok'])
+        self.assertIn('Downloads', self.stage()['why'])
 
     def test_copy_failure(self):
         self.copy_ok = False
@@ -4181,6 +4199,15 @@ class TranscriptScanTest(unittest.TestCase):
             d['timestamp'] = bus.ago_s(ago_s).replace('Z', '.123Z')
         with open(self.f, 'a') as fh:
             fh.write(json.dumps(d) + '\n')
+
+    def test_a_line_that_repeats_old_calls_is_not_a_call(self):
+        # «api-request-blob» lines repeat old tool calls and have no time; so can a line of a new kind.
+        call = {'type': 'tool_use', 'id': 't', 'name': 'mcp__claude-in-chrome__navigate', 'input': {}}
+        for kind in ('api-request-blob', 'progress', None):
+            with open(self.f, 'a') as fh:
+                fh.write(json.dumps({'type': kind, 'hash': 'h', 'message': {'role': 'assistant', 'content': [call]}}) + '\n')
+        self.assertEqual(bus.transcript_scan(A)['browser_at'], 0)
+        self.assertEqual(bus.laptop_only_use(A), '')
 
     def test_an_old_browser_call_does_not_tie_the_session(self):
         # The first real move-all (2026-12-04) refused two sessions that used Chrome once, days before.
@@ -5418,7 +5445,7 @@ class LostTakeoverTest(DeliverBase):
         st = dict(self.stage, taking=bus.now())
         self.set_session(A, stage=json.dumps(st))
         os.environ['AGENT_BUS_ROLE'] = 'local'
-        with mock.patch.object(bus, 'move_checks', lambda cwd, sid, snap=False: ({'cwd': '/w/demo'}, [], None)), \
+        with mock.patch.object(bus, 'move_checks', lambda cwd, sid, snap=False, browser=True: ({'cwd': '/w/demo'}, [], None)), \
                 mock.patch.object(bus, 'transcript_file', lambda sid: self.tfile), \
                 mock.patch.object(bus, 'stage_transcript', lambda sid, f: os.path.getsize(f)), \
                 mock.patch.object(bus, '_lock', lambda name, wait=None: 1), \
@@ -5475,7 +5502,7 @@ class LostTakeoverTest(DeliverBase):
         self.assertNotIn('taking', json.loads(self.s()['stage']))
         self.set_session(A, host='local', ended_at=None)  # a later resume on the laptop
         os.environ['AGENT_BUS_ROLE'] = 'local'
-        with mock.patch.object(bus, 'move_checks', lambda cwd, sid, snap=False: ({'cwd': '/w/demo'}, [], None)), \
+        with mock.patch.object(bus, 'move_checks', lambda cwd, sid, snap=False, browser=True: ({'cwd': '/w/demo'}, [], None)), \
                 mock.patch.object(bus, 'transcript_file', lambda sid: self.tfile), \
                 mock.patch.object(bus, 'stage_transcript', lambda sid, f: os.path.getsize(f)):
             self.assertEqual(bus._stage_session(self.c, A, 0, 0, live=True), (True, '/w/demo'))
@@ -10134,6 +10161,7 @@ class WakeNoBoxScreenTest(DeliverBase):
     def test_a_screen_that_stays_30_min_closes_the_tmux_once_and_then_the_router_knows(self):
         notes = []
         bus.wake_no_box_note = lambda *a, **k: notes.append(a[1])
+        self.set_session(A, host='mac-server', last_seen=bus.ago_s(3600))
         wid = self.add_wait(A, 'time', 'k', met=True)
         with self.c:
             self.c.execute('UPDATE waits SET met_at=? WHERE id=?', (bus.ago_s(31 * 60), wid))
@@ -10147,6 +10175,18 @@ class WakeNoBoxScreenTest(DeliverBase):
         self.assertIn('box is not free', line)
         self.assertEqual(len([x for x in self.ssh_calls if 'kill-session' in x]), 1)
         self.assertEqual(notes, [A])
+
+    def test_a_box_with_text_or_a_deliver_that_did_not_run_never_closes_the_tmux(self):
+        wid = self.add_wait(A, 'time', 'k', met=True)
+        with self.c:
+            self.c.execute('UPDATE waits SET met_at=? WHERE id=?', (bus.ago_s(31 * 60), wid))
+        bus.ssh = lambda cmd, timeout=40: self.ssh_calls.append(cmd) or ((1, '0\n') if 'list-clients' in cmd else (0, 'Y'))
+        for rc in (1, 3, 6):
+            self.rc_tmux = rc
+            ok, line = bus.wake_remote(self.c, A, self.s, self.w, poll=0)
+            self.assertIn('box is not free', line)
+        self.assertEqual([x for x in self.ssh_calls if 'kill-session' in x], [])
+
 
 
 class RestartStuckPlaceTest(DeliverBase):
@@ -10202,6 +10242,29 @@ class RestartStuckPlaceTest(DeliverBase):
     def test_not_when_the_session_did_something_since_the_wait_was_met(self):
         self.set_session(A, last_seen=bus.ago_s(60))
         self.assertFalse(self.restart())
+        self.assertEqual(self.kills(), [])
+
+    def test_the_start_of_the_resumed_process_is_not_work(self):
+        # The SessionStart hook sets last_seen and leaves a start event with the same time.
+        t = bus.ago_s(600)
+        self.set_session(A, last_seen=t)
+        with self.c:
+            self.c.execute('INSERT INTO events VALUES(?,?,?,?)', (t, A, 'start', '{}'))
+        self.assertTrue(self.restart())
+
+    def test_work_after_the_start_keeps_the_tmux(self):
+        self.set_session(A, last_seen=bus.ago_s(300))
+        with self.c:
+            self.c.execute('INSERT INTO events VALUES(?,?,?,?)', (bus.ago_s(600), A, 'start', '{}'))
+        self.assertFalse(self.restart())
+        self.assertEqual(self.kills(), [])
+
+    def test_not_at_a_screen_with_an_input_box_or_a_start_question(self):
+        rule = '─' * 40
+        for screen in (f'{rule}\n❯ a draft of the owner\n{rule}\n', TRUST_SCREEN):
+            bus.place_screen = lambda host, place, screen=screen: screen
+            self.assertTrue(bus.has_input_box(screen) or bus.start_screen_kind(screen), screen)
+            self.assertFalse(self.restart())
         self.assertEqual(self.kills(), [])
 
     def test_not_when_someone_looks_at_the_tmux_or_ssh_does_not_answer(self):

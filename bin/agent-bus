@@ -4371,7 +4371,7 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
                 event(c, sid, "wake-nobox-screen", {"place": name, "rc": rc, "screen": shown})
         log_change(f"wake-nobox:{sid}", f"started {sid[:8]} in {name}, but the resume text was not typed (herdr-deliver {rc}); next wake"
                                        + (f"; screen:\n{shown}" if shown else ""))
-        if restart_stuck_place(c, sid, s, name, rows):
+        if rc == 5 and restart_stuck_place(c, sid, s, name, rows):
             return False, (f"{sid} showed no input box in {name} on {SERVER_LABEL} for {DELIVERY_NO_BOX_MIN} min; the bus "
                            "closed that tmux, the next wake starts the session again")
         wake_no_box_note(c, sid, name, rows)
@@ -4526,12 +4526,16 @@ def browser_recent_s():
 
 def browser_call_at(line):
     """The time (epoch s) of a transcript line that calls a browser or desktop tool, else 0. A line that only names
-    such a tool (in its text, or in the input of another tool) is not a call. A line that is not JSON, or a call
-    with no time, counts as a call made now: the tie then ends browser_recent_s() after this scan."""
+    such a tool (in its text, or in the input of another tool) is not a call, and only an assistant line is one:
+    an «api-request-blob» line repeats old calls and has no time (2026-12-04: 12 transcripts had such lines, 40-50 h
+    after the real call). A line that is not JSON, or a call with no time, counts as a call made now: the tie then
+    ends browser_recent_s() after this scan."""
     try:
         d = json.loads(line)
     except ValueError:
         return time.time()
+    if not isinstance(d, dict) or d.get("type") != "assistant":
+        return 0
 
     def calls(x):
         if isinstance(x, dict):
@@ -4612,19 +4616,30 @@ def transcript_scan(sid):
     return res
 
 
+def browser_tie(sid):
+    """(until, why) while a browser or desktop tool call ties the session to the laptop, else (0, ""). until is the
+    epoch second at which the tie ends: browser_recent_s() after the last call."""
+    at = transcript_scan(sid).get("browser_at") or 0
+    left = browser_recent_s() - (time.time() - at)
+    if not at or left <= 0:
+        return 0, ""
+    ago = max(0, int((time.time() - at) // 60))
+    return at + browser_recent_s(), f"{BROWSER_TIED} {ago} min ago (it can move in {int(left // 60) + 1} min)"
+
+
 def laptop_only_use(sid):
     """Why the session's history ties it to the laptop, or "". Files in Downloads… tie it for good: they do not
     move. A browser or desktop tool call ties it for browser_recent_s() only: after that the browser step is over,
     and a moved session that needs the browser again gives that step away with `polar handoff` (MOVE_NOTE)."""
-    res = transcript_scan(sid)
-    if res["tied"]:
-        return res["tied"]
-    at = res.get("browser_at") or 0
-    left = browser_recent_s() - (time.time() - at)
-    if at and left > 0:
-        ago = max(0, int((time.time() - at) // 60))
-        return f"{BROWSER_TIED} {ago} min ago (it can move in {int(left // 60) + 1} min)"
-    return ""
+    return transcript_scan(sid)["tied"] or browser_tie(sid)[1]
+
+
+def stage_browser_wait(st):
+    """Why a stage that is ok cannot be used yet: a browser or desktop call was recent when it was made. "" when
+    that time is over. The stage keeps a time, not a refusal, so a parked session whose laptop sleeps can still
+    move when the tie ends."""
+    until = st.get("browser_until") or ""
+    return f"{BROWSER_TIED} a short time ago (it can move at {until[11:16]} UTC)" if until > now() else ""
 
 
 def used_repo_dirs(sid):
@@ -4780,13 +4795,14 @@ def copy_transcript(sid):
         return False
 
 
-def move_checks(cwd, hist_sid, snap=False):
+def move_checks(cwd, hist_sid, snap=False, browser=True):
     """(plan, repos, None) when a laptop session in `cwd` whose history is `hist_sid` may continue on server,
-    else (None, None, reason). Reads the laptop disk (repos, transcript). snap: see move_plan."""
+    else (None, None, reason). Reads the laptop disk (repos, transcript). snap: see move_plan. browser=False: a
+    recent browser call does not refuse (the stage, which keeps the end of that tie as a time)."""
     plan, why = move_plan(cwd, snap)
     if not plan:
         return None, None, why
-    tied = laptop_only_use(hist_sid)
+    tied = laptop_only_use(hist_sid) if browser else transcript_scan(hist_sid)["tied"]
     if tied:
         return None, None, tied
     repos = [plan] if plan["top"] else []
@@ -4864,7 +4880,8 @@ def _stage_session(c, sid, wait_close, poll, live=False):
     # A hook line flushed late carries the time it fired (before now), so only later activity voids the stage.
     t = now()
     st = {"at": t, "seen": max(t, s["last_seen"] or "")}
-    plan, repos, why = move_checks(s["cwd"], sid, snap=True)
+    plan, repos, why = move_checks(s["cwd"], sid, snap=True, browser=False)
+    until, tie = browser_tie(sid) if plan else (0, "")  # a recent browser call: the stage is ok, for use after `until`
     for i, r in enumerate(repos or [] if plan else []):
         if r.get("local"):  # dirty or not pushed: a snapshot moves it (no push to GitHub)
             snap, why = snapshot_repo(sid, r, i)
@@ -4889,6 +4906,8 @@ def _stage_session(c, sid, wait_close, poll, live=False):
         st.update(ok=True, cwd=plan["cwd"], repos=[{**{k: r.get(k) for k in keys}, **({"snap": r["snap"]} if r.get("snap") else {})}
                                                    for r in repos], path=f, size=size,
                   stage_path=stage_rel(sid))
+        if until:
+            st["browser_until"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until + 1))
     else:
         st.update(ok=False, why=why)
     with c:
@@ -4897,10 +4916,13 @@ def _stage_session(c, sid, wait_close, poll, live=False):
         n = c.execute("UPDATE sessions SET stage=? WHERE session_id=? AND COALESCE(host, 'local')='local' AND "
                       "json_extract(COALESCE(stage, '{}'), '$.taking') IS NULL", (json.dumps(st), sid)).rowcount
         if n:
-            event(c, sid, "stage", {k: st.get(k) for k in ("ok", "why", "cwd", "size")})
+            event(c, sid, "stage", {k: st.get(k) for k in ("ok", "why", "cwd", "size", "browser_until")})
     if not n:
         return False, "not a laptop session"
-    log_line(f"stage {sid[:8]}: " + (f"ready ({plan['cwd']})" if plan else f"laptop only ({why})"))
+    log_line(f"stage {sid[:8]}: " + (f"ready after {st['browser_until']} ({tie})" if plan and until else
+                                     f"ready ({plan['cwd']})" if plan else f"laptop only ({why})"))
+    if plan and until:
+        return False, tie  # the caller does not move it now; mac-server may take it when the tie is over
     return (True, plan["cwd"]) if plan else (False, why)
 
 
@@ -5026,6 +5048,8 @@ def staged_ok(s):
     st = stage_of(s)
     if st.get("retry_after") and st["retry_after"] > now():
         return False  # a prepare failed a short time ago
+    if stage_browser_wait(st):
+        return False  # the session called the browser a short time before the stage
     return bool(st.get("ok")) and (s["last_seen"] or "") <= (st.get("seen") or "")
 
 
@@ -6178,13 +6202,18 @@ def restart_stuck_place(c, sid, s, name, rows):
     Before, a wake never closed a tmux that an earlier wake started, so a stuck start had no end (2026-12-03: two
     sessions sat 17 h at a start menu, about 7,400 tries each). Not when the session did something since the wait
     was met (it works; the screen can be a permission question), not when someone looks at the tmux (the owner
-    answers there), and not a second time for one wait: then wake_no_box_note tells the router. True when it closed
-    the tmux. Never raises, but for a bus that is away."""
+    answers there), not at a screen with an input box or a start question (the owner's text, or a card, is there),
+    and not a second time for one wait: then wake_no_box_note tells the router. The caller calls it only when
+    herdr-deliver said «no input box» (5). True when it closed the tmux. Never raises, but for a bus that is away."""
     try:
         met = min((row_text(r, "met_at") for r in rows if row_text(r, "met_at")), default=None)
         if not met or not older_than(met, DELIVERY_NO_BOX_MIN * 60):
             return False
-        if row_text(s, "last_seen") > met:
+        # The SessionStart hook of the resumed process also sets last_seen: only a later time shows work.
+        row = c.execute("SELECT last_seen FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        seen = row_text(row, "last_seen") if row else row_text(s, "last_seen")
+        start = c.execute("SELECT MAX(at) FROM events WHERE session_id=? AND type='start'", (sid,)).fetchone()[0] or ""
+        if seen > met and seen > start:
             return False
         if c.execute("SELECT 1 FROM events WHERE session_id=? AND type='wake-place-restart' AND at>=? LIMIT 1",
                      (sid, met)).fetchone():
@@ -6192,7 +6221,10 @@ def restart_stuck_place(c, sid, s, name, rows):
         _, out = ssh(f"{SERVER_TMUX} list-clients -t '={name}' -F x 2>/dev/null | grep -c x")
         if (out or "").strip() != "0":
             return False  # someone looks at it, or ssh did not answer
-        tail = " / ".join(l.strip() for l in place_screen(SERVER_LABEL, name).splitlines() if l.strip())[-300:]
+        screen = place_screen(SERVER_LABEL, name)
+        if has_input_box(screen) or start_screen_kind(screen):
+            return False
+        tail = " / ".join(l.strip() for l in screen.splitlines() if l.strip())[-300:]
         if ssh(f"{SERVER_TMUX} kill-session -t '={name}'")[0] != 0:
             return False
         with c:
@@ -6987,6 +7019,8 @@ def wake(c, max_n=2, only=None, ignore_budget=False, **kw):
         out.append(("ok: " if ok else "failed: ") + msg)
         done += sid not in held
     for sid, w in laptop_waits.items():  # at most one Polar call a tick (each may take 40 s)
+        if stage_browser_wait(stage_of(w)):
+            continue  # no card: mac-server takes the session by itself when the browser tie is over
         if (w["met_at"] or "9999") < ago_s(LAPTOP_WAIT_TELL) and not laptop_wait_told(c, sid, w):
             if tell_laptop_wait(c, sid, w):
                 out.append(f"told: {sid[:8]} waits for the laptop")
@@ -7634,6 +7668,8 @@ def take_over_lost(c):
         why = None
         if not st.get("ok") or (st.get("retry_after") or "") > now():
             why = st.get("why") or st.get("last_error") or "no stage yet"
+        elif stage_browser_wait(st):
+            why = stage_browser_wait(st)
         elif s["last_prompt_at"] and (st.get("seen") or "") < s["last_prompt_at"]:
             why = "the owner wrote a new message after its last saved point"
         if why:
@@ -7738,6 +7774,8 @@ def take_over_now(c, sid):
     st = stage_of(s)
     if not st.get("ok"):
         return False, st.get("why") or "no stage yet"
+    if stage_browser_wait(st):
+        return False, stage_browser_wait(st)
     if (st.get("retry_after") or "") > now():
         return False, f"{SERVER_LABEL} could not prepare its repos a short time ago"
     if (st.get("seen") or "") < ago_s(MOVE_STAGE_FRESH_S):
