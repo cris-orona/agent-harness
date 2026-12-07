@@ -2292,12 +2292,26 @@ def fail_streak(key, ok, limit, title="", text=""):
 
 
 def tab_position(tab_id):
-    """The tab's number as the owner sees it (1-based, in its workspace, router/desk tabs not counted). None on error."""
+    """The tab's number as the owner sees it: one counter over the «activas» and «en espera» workspaces and the
+    initiative workspaces (slugs from the `spaces` key of SERVER_TASKS_STATE), a counter per workspace for the others.
+    None on error."""
     try:
         tabs = herdr_json("tab", "list")["tabs"]
-        ws = tab_id.split(":")[0]
-        mine = [t["tab_id"] for t in tabs if t["tab_id"].startswith(ws + ":")]
-        return str(mine.index(tab_id) + 1)
+        label = {w["workspace_id"]: w.get("label") for w in herdr_json("workspace", "list").get("workspaces", [])}
+        try:
+            with open(SERVER_TASKS_STATE) as fh:
+                spaces = json.load(fh).get("spaces")
+        except Exception:
+            spaces = None
+        managed = {"activas", "en espera"} | set(spaces if isinstance(spaces, list) else [])
+        pos = {}
+        for t in tabs:
+            ws = t.get("workspace_id") or t["tab_id"].split(":")[0]
+            key = "" if label.get(ws) in managed else ws
+            pos[key] = pos.get(key, 0) + 1
+            if t["tab_id"] == tab_id:
+                return str(pos[key])
+        return None
     except Exception:
         return None
 
