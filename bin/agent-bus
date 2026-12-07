@@ -4921,7 +4921,7 @@ def _stage_session(c, sid, wait_close, poll, live=False):
     log_line(f"stage {sid[:8]}: " + (f"ready after {st['browser_until']} ({tie})" if plan and until else
                                      f"ready ({plan['cwd']})" if plan else f"laptop only ({why})"))
     if plan and until:
-        return False, tie  # the caller does not move it now; mac-server may take it when the tie is over
+        return False, tie  # the caller does not move it now; the server may take it when the tie is over
     return (True, plan["cwd"]) if plan else (False, why)
 
 
@@ -6195,7 +6195,7 @@ def wake_no_box_note(c, sid, name, rows):
 
 
 def restart_stuck_place(c, sid, s, name, rows):
-    """A resumed mac-server session whose tmux shows no input box DELIVERY_NO_BOX_MIN after its wait was met, at a
+    """A resumed server session whose tmux shows no input box DELIVERY_NO_BOX_MIN after its wait was met, at a
     screen that the bus does not know: close that tmux, once for this wait. The next wake then starts the session
     again: a new session from its note after a long park, else a new `claude --resume` with the full start time.
     Before, a wake never closed a tmux that an earlier wake started, so a stuck start had no end (2026-12-03: two
@@ -7019,7 +7019,7 @@ def wake(c, max_n=2, only=None, ignore_budget=False, **kw):
         done += sid not in held
     for sid, w in laptop_waits.items():  # at most one Polar call a tick (each may take 40 s)
         if stage_browser_wait(stage_of(w)):
-            continue  # no card: mac-server takes the session by itself when the browser tie is over
+            continue  # no card: the server takes the session by itself when the browser tie is over
         if (w["met_at"] or "9999") < ago_s(LAPTOP_WAIT_TELL) and not laptop_wait_told(c, sid, w):
             if tell_laptop_wait(c, sid, w):
                 out.append(f"told: {sid[:8]} waits for the laptop")

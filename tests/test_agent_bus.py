@@ -10179,7 +10179,7 @@ class WakeNoBoxScreenTest(DeliverBase):
     def test_a_screen_that_stays_30_min_closes_the_tmux_once_and_then_the_router_knows(self):
         notes = []
         bus.wake_no_box_note = lambda *a, **k: notes.append(a[1])
-        self.set_session(A, host='mac-server', last_seen=bus.ago_s(3600))
+        self.set_session(A, host=bus.SERVER_LABEL, last_seen=bus.ago_s(3600))
         wid = self.add_wait(A, 'time', 'k', met=True)
         with self.c:
             self.c.execute('UPDATE waits SET met_at=? WHERE id=?', (bus.ago_s(31 * 60), wid))
@@ -10223,7 +10223,7 @@ class RestartStuckPlaceTest(DeliverBase):
                 return 1, self.clients
             return (self.kill_rc, '') if 'kill-session' in cmd else (0, 'Y')
         bus.ssh = ssh
-        self.set_session(A, host='mac-server', last_seen=bus.ago_s(3600))
+        self.set_session(A, host=bus.SERVER_LABEL, last_seen=bus.ago_s(3600))
         self.wid = self.add_wait(A, 'time', 'k', met=True)
         self.met(31)
 
