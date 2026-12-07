@@ -1,0 +1,377 @@
+"""agent-bus initiative items: who has each item, stats, commands, computed initiative output, park."""
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _isolate  # noqa: F401,E402
+import importlib.machinery, importlib.util, json, subprocess, tempfile, unittest
+from unittest import mock
+from pathlib import Path
+
+PATH = Path(__file__).resolve().parents[1] / 'bin/agent-bus'
+loader = importlib.machinery.SourceFileLoader('agent_bus_items', str(PATH))
+spec = importlib.util.spec_from_loader('agent_bus_items', loader)
+bus = importlib.util.module_from_spec(spec)
+loader.exec_module(bus)
+
+
+def sid(ch):
+    return ch * 8 + '-0000-0000-0000-' + '0' * 12
+A, B = sid('a'), sid('b')
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ['AGENT_BUS_DB'] = os.path.join(self.tmp.name, 'bus.db')
+        os.environ['AGENT_BUS_STATE_DIR'] = self.tmp.name
+        os.environ['AGENT_BUS_NO_MOVE'] = '1'
+        self.c = bus.connect()
+        for s in (A, B):
+            with self.c:
+                bus.touch(self.c, s)
+        bus.initiative_set(self.c, 'demo', None, title='Demo')
+
+    def tearDown(self):
+        self.c.close()
+        self.tmp.cleanup()
+
+    def run_cli(self, *a):
+        env = dict(os.environ, CLAUDE_SESSION_ID='')
+        return subprocess.run([sys.executable, str(PATH), *a], capture_output=True, text=True, env=env, timeout=20)
+
+    def cli(self, *a, code=0):
+        r = self.run_cli(*a)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r
+
+    def js(self, *a, code=0):
+        return json.loads(self.cli(*a, code=code).stdout)
+
+    def add(self, title, *extra, slug='demo'):
+        return self.js('initiative', 'item', 'add', slug, '--title', title, *extra)['id']
+
+    def who(self, iid):
+        d = self.js('initiative', 'items', 'demo', '--json', '--all')
+        return {x['id']: x['who'] for x in d['items']}[iid]
+
+
+class WhoTest(Base):
+    def test_who_for_each_case(self):
+        o = self.add('o', '--waits', 'Cris', '--wait-kind', 'owner')
+        p = self.add('p', '--waits', 'Laura', '--wait-kind', 'person')
+        a = self.add('a')
+        self.cli('initiative', 'item', 'take', str(a), '--session', A)
+        g = self.add('g')
+        self.cli('initiative', 'item', 'take', str(g), '--session', sid('9'))  # a session the bus does not know... touched below
+        d = self.add('d')
+        self.cli('initiative', 'item', 'done', str(d))
+        x = self.add('x')
+        self.cli('initiative', 'item', 'drop', str(x), '--why', 'no aplica')
+        fr = self.add('fr')
+        self.assertEqual([self.who(i) for i in (o, p, a, d, x, fr)], ['owner', 'person', 'agent', '', '', 'free'])
+        with self.c:
+            self.c.execute("UPDATE sessions SET ended_at='2026-01-01T00:00:00Z' WHERE session_id=?", (sid('9'),))
+        self.assertEqual(self.who(g), 'free')  # holder gone
+
+    def test_wait_beats_holder_and_parked_holder_counts(self):
+        a = self.add('a')
+        self.cli('initiative', 'item', 'take', str(a), '--session', A)
+        self.cli('initiative', 'item', 'wait', str(a), '--on', 'Cris', '--kind', 'owner')
+        self.assertEqual(self.who(a), 'owner')
+        self.cli('initiative', 'item', 'unblock', str(a))
+        with self.c:
+            self.c.execute("UPDATE sessions SET parked_at='2026-01-01T00:00:00Z', ended_at='2026-01-01T00:00:00Z' "
+                           "WHERE session_id=?", (A,))
+        self.assertEqual(self.who(a), 'agent')
+
+
+class StatsTest(Base):
+    def stats(self):
+        return bus.initiative_item_stats(self.c, 'demo')
+
+    def test_none_without_items(self):
+        self.assertIsNone(self.stats())
+
+    def test_flows(self):
+        a = self.add('a')
+        self.assertEqual(self.stats()['flow'], 'free')
+        self.cli('initiative', 'item', 'take', str(a), '--session', A)
+        s = self.stats()
+        self.assertEqual((s['flow'], s['doing'], s['free'], s['total']), ('moving', 1, 0, 1))
+        self.cli('initiative', 'item', 'wait', str(a), '--on', 'una fecha', '--kind', 'date')
+        s = self.stats()
+        self.assertEqual((s['flow'], s['wait_other']), ('waiting', 1))
+        self.add('o', '--waits', 'Cris', '--wait-kind', 'owner')
+        self.add('p', '--waits', 'Ana', '--wait-kind', 'person')
+        s = self.stats()
+        self.assertEqual((s['wait_owner'], s['wait_person'], s['wait_other'], s['flow']), (1, 1, 1, 'waiting'))
+        for i in range(1, 4):
+            self.cli('initiative', 'item', 'done', str(i))
+        s = self.stats()
+        self.assertEqual((s['flow'], s['done'], s['total']), ('done', 3, 3))
+        self.cli('initiative', 'item', 'drop', '3', '--why', 'x')  # dropped: out of the total
+        self.assertEqual(self.stats()['total'], 2)
+
+
+class CommandTest(Base):
+    def test_duplicate_and_if_new(self):
+        a = self.add('Punto uno')
+        r = self.js('initiative', 'item', 'add', 'demo', '--title', '  punto UNO ', code=2)
+        self.assertIn('error', r)
+        r = self.js('initiative', 'item', 'add', 'demo', '--title', 'punto uno', '--if-new')
+        self.assertEqual(r, {'id': a, 'existing': True})
+        self.cli('initiative', 'item', 'drop', str(a), '--why', 'x')
+        self.assertNotEqual(self.add('Punto uno'), a)  # a dropped title can come back
+
+    def test_add_refusals(self):
+        for args in (('--title', ''), ('--title', 'x' * 201), ('--title', 'a', '--lane', 'huge'),
+                     ('--title', 'a', '--source', 'jira'), ('--title', 'a', '--waits', 'Cris'),
+                     ('--title', 'a', '--wait-kind', 'owner'), ('--title', 'a', '--waits', 'x', '--wait-kind', 'bad')):
+            self.assertIn('error', self.js('initiative', 'item', 'add', 'demo', *args, code=2), args)
+        self.assertIn('error', self.js('initiative', 'item', 'add', 'nope-x', '--title', 'a', code=2))
+        bus.initiative_set(self.c, 'fin', None, title='Fin', state='done')
+        self.assertIn('error', self.js('initiative', 'item', 'add', 'fin', '--title', 'a', code=2))
+
+    def test_add_take_joins(self):
+        r = self.js('initiative', 'item', 'add', 'demo', '--title', 'a', '--take', '--session', A)
+        self.assertEqual(self.who(r['id']), 'agent')
+        self.assertTrue(bus.owners(self.c, 'initiative', 'demo'))
+
+    def test_take_release_and_gone_holder(self):
+        i = self.add('a')
+        self.js('initiative', 'item', 'take', str(i), '--session', A)
+        r = self.js('initiative', 'item', 'take', str(i), '--session', B, code=2)
+        self.assertIn(A[:8], r['error'])
+        self.js('initiative', 'item', 'release', str(i), '--session', A)
+        row = self.c.execute('SELECT state, holder FROM initiative_items WHERE id=?', (i,)).fetchone()
+        self.assertEqual((row['state'], row['holder']), ('open', ''))
+        self.js('initiative', 'item', 'take', str(i), '--session', B)
+        with self.c:
+            self.c.execute("UPDATE sessions SET ended_at='2026-01-01T00:00:00Z' WHERE session_id=?", (B,))
+        self.js('initiative', 'item', 'take', str(i), '--session', A)  # B is gone
+        self.assertEqual(self.c.execute('SELECT holder FROM initiative_items WHERE id=?', (i,)).fetchone()[0], A)
+
+    def test_take_needs_session_and_open_item(self):
+        i = self.add('a')
+        with self.assertRaises(bus.ItemError):
+            bus.item_take(self.c, i, None)
+        self.cli('initiative', 'item', 'done', str(i))
+        self.assertIn('error', self.js('initiative', 'item', 'take', str(i), '--session', A, code=2))
+
+    def test_wait_unblock_done_reopen(self):
+        i = self.add('a')
+        self.cli('initiative', 'item', 'wait', str(i), '--on', 'Cris', '--kind', 'owner', '--ref', 'card-1')
+        row = self.c.execute('SELECT * FROM initiative_items WHERE id=?', (i,)).fetchone()
+        self.assertEqual((row['waits_on'], row['wait_kind'], row['ref']), ('Cris', 'owner', 'card-1'))
+        self.assertTrue(row['wait_since'])
+        self.cli('initiative', 'item', 'unblock', str(i))
+        row = self.c.execute('SELECT * FROM initiative_items WHERE id=?', (i,)).fetchone()
+        self.assertEqual((row['waits_on'], row['wait_kind'], row['wait_since']), ('', '', None))
+        self.cli('initiative', 'item', 'wait', str(i), '--on', 'x', '--kind', 'date')
+        self.cli('initiative', 'item', 'done', str(i), '--ref', 'pr-1')
+        row = self.c.execute('SELECT * FROM initiative_items WHERE id=?', (i,)).fetchone()
+        self.assertEqual((row['state'], row['wait_kind'], row['ref']), ('done', '', 'pr-1'))
+        self.assertTrue(row['done_at'])
+        self.cli('initiative', 'item', 'reopen', str(i))
+        row = self.c.execute('SELECT * FROM initiative_items WHERE id=?', (i,)).fetchone()
+        self.assertEqual((row['state'], row['holder'], row['done_at']), ('open', '', None))
+        self.assertIn('error', self.js('initiative', 'item', 'wait', str(i), '--on', 'x', '--kind', 'bad', code=2))
+
+    def test_drop_needs_why_and_writes_event(self):
+        i = self.add('Cosa')
+        self.assertIn('error', self.js('initiative', 'item', 'drop', str(i), code=2))
+        self.cli('initiative', 'item', 'drop', str(i), '--why', 'ya no hace falta')
+        self.assertIsNone(self.c.execute("SELECT text FROM initiative_notes WHERE slug='demo'").fetchone())
+        ev = self.c.execute("SELECT data FROM events WHERE type='item_drop'").fetchone()[0]
+        self.assertIn('ya no hace falta', ev)
+
+    def test_move_and_list(self):
+        a, b, c = self.add('a'), self.add('b'), self.add('c')
+        ids = lambda: [x['id'] for x in self.js('initiative', 'items', 'demo', '--json')['items']]
+        self.assertEqual(ids(), [a, b, c])
+        self.cli('initiative', 'item', 'move', str(c), '--first')
+        self.assertEqual(ids(), [c, a, b])
+        self.cli('initiative', 'item', 'move', str(c), '--before', str(b))
+        self.assertEqual(ids(), [a, c, b])
+        self.cli('initiative', 'item', 'move', str(a), '--last')
+        self.assertEqual(ids(), [c, b, a])
+        bus.initiative_set(self.c, 'other', None, title='Other')
+        o = self.add('o', slug='other')
+        self.assertIn('error', self.js('initiative', 'item', 'move', str(a), '--before', str(o), code=2))
+        self.cli('initiative', 'item', 'done', str(a))
+        self.assertEqual(ids(), [c, b])
+        self.assertEqual(len(self.js('initiative', 'items', 'demo', '--json', '--all')['items']), 3)
+
+    def test_edit_and_table(self):
+        i = self.add('a')
+        self.cli('initiative', 'item', 'edit', str(i), '--title', 'nuevo', '--lane', 'large', '--ref', 'r')
+        row = self.c.execute('SELECT title, lane, ref FROM initiative_items WHERE id=?', (i,)).fetchone()
+        self.assertEqual(tuple(row), ('nuevo', 'large', 'r'))
+        out = self.cli('initiative', 'items', 'demo').stdout
+        self.assertIn('nuevo', out)
+        self.assertEqual(out.splitlines()[0].split(), ['id', 'who', 'state', 'lane', 'title', 'waits_on', 'holder', 'ref'])
+
+
+class ComputedTest(Base):
+    def test_list_json_with_items(self):
+        bus.initiative_set(self.c, 'demo', A, state='active', progress=(1, 10, 2))
+        for t in ('l1', 'l2', 'l3', 'l4'):
+            self.add(t)
+        self.add('o', '--waits', 'Cris', '--wait-kind', 'owner')
+        d = self.js('initiatives', '--json')[0]
+        self.assertEqual(d['state'], 'active')
+        self.assertEqual(d['next_step'], 'Libres (4): l1 · l2 · l3 · y 1 más')
+        self.assertEqual(d['waits_on'], '1 esperan a Cris')
+        self.assertEqual((d['progress_done'], d['progress_total'], d['progress_doing']), (0, 5, 0))
+        self.assertEqual(d['progress_typed'], {'done': 1, 'total': 10, 'doing': 2})
+        self.assertEqual((d['state_typed'], d['next_step_typed'], d['waits_on_typed']), ('active', None, ''))
+        self.assertEqual(d['items']['free'], 4)
+        self.assertEqual(self.js('initiative', 'show', 'demo')['open_items'][0]['title'], 'l1')
+
+    def test_waiting_paused_and_summary(self):
+        a = self.add('a', '--waits', 'Cris', '--wait-kind', 'owner')
+        self.add('b', '--waits', 'Ana', '--wait-kind', 'person')
+        self.add('c', '--waits', 'lunes', '--wait-kind', 'date')
+        d = self.js('initiatives', '--json')[0]
+        self.assertEqual((d['state'], d['next_step'], d['waits_on']),
+                         ('waiting', 'Sin puntos libres', '1 esperan a Cris · 1 a una persona · 1 a una fecha o liberación'))
+        bus.initiative_set(self.c, 'demo', A, state='paused')
+        d = self.js('initiatives', '--json')[0]
+        self.assertEqual((d['state'], d['state_typed']), ('paused', 'paused'))
+        self.assertTrue(a)
+
+    def test_all_done_next_step(self):
+        a = self.add('a')
+        self.cli('initiative', 'item', 'done', str(a))
+        d = self.js('initiatives', '--json')[0]
+        self.assertEqual((d['state'], d['next_step']), ('active', 'Todos los puntos están hechos. Proponer «hecha» al dueño.'))
+
+    def test_without_items_unchanged(self):
+        d = self.js('initiatives', '--json')[0]
+        self.assertNotIn('items', d)
+        self.assertNotIn('progress_typed', d)
+        self.assertEqual((d['state'], d['next_step'], d['waits_on']), ('active', None, None))
+
+    def test_note_state_waiting_ignored_with_items_only(self):
+        r = self.cli('initiative', 'note', 'demo', '--session', A, '--text', 'n1', '--state', 'waiting', '--waits', 'x',
+                     '--next', 'y')
+        row = self.c.execute("SELECT state, waits_on, next_step FROM initiatives WHERE slug='demo'").fetchone()
+        self.assertEqual(tuple(row), ('waiting', 'x', 'y'))  # no items: applied
+        self.add('a')
+        bus.initiative_set(self.c, 'demo', A, state='active')
+        r = self.cli('initiative', 'note', 'demo', '--session', A, '--text', 'n2', '--state', 'waiting', '--waits', 'z',
+                     '--next', 'w')
+        self.assertIn('computed from the items', r.stderr)
+        row = self.c.execute("SELECT state, waits_on, next_step FROM initiatives WHERE slug='demo'").fetchone()
+        self.assertEqual(row['state'], 'active')
+        self.assertNotEqual(row['next_step'], 'w')
+        self.assertNotEqual(row['waits_on'], 'z')
+        self.assertEqual(self.c.execute("SELECT count(*) FROM initiative_notes").fetchone()[0], 2)  # text still written
+        self.cli('initiative', 'note', 'demo', '--session', A, '--text', 'n3', '--state', 'paused')
+        self.assertEqual(self.c.execute("SELECT state FROM initiatives WHERE slug='demo'").fetchone()[0], 'paused')
+
+
+class ParkTest(Base):
+    def park(self, skip=None):
+        with self.c:
+            self.c.execute("UPDATE sessions SET cwd=? WHERE session_id=?", (self.tmp.name, A))
+        with mock.patch.object(bus, 'spawn_stage', lambda s: None), mock.patch.object(bus, 'tab_of_pane', lambda p: None), \
+                mock.patch.object(bus, 'observe_model', lambda *a, **k: None):
+            return bus.park(self.c, A, ['time:+3h'], 'x', '', allow_dirty=True, polar_fn=lambda s: [], skip_items=skip)
+
+    def setUp(self):
+        super().setUp()
+        self.cli('initiative', 'join', 'demo', '--session', A)
+        self.cli('initiative', 'note', 'demo', '--session', A, '--text', 'estado')
+
+    def test_refused_with_free_item_then_skip(self):
+        i = self.add('Punto libre')
+        code, msg = self.park()
+        self.assertEqual(code, 2, msg)
+        self.assertIn(f'{i}: Punto libre', msg)
+        self.assertIn('Do a free item of this initiative before you park', msg)
+        self.assertIn('--skip-items', msg)
+        self.assertEqual(self.c.execute('SELECT parked_at FROM sessions WHERE session_id=?', (A,)).fetchone()[0], None)
+        code, msg = self.park('sin acceso')
+        self.assertEqual(code, 0, msg)
+        # the skip is an event, not a note: the last note stays the real status note
+        self.assertEqual(self.c.execute("SELECT text FROM initiative_notes ORDER BY id DESC LIMIT 1").fetchone()[0], 'estado')
+        ev = self.c.execute("SELECT data FROM events WHERE type='park_skip_items'").fetchone()[0]
+        self.assertIn('sin acceso', ev)
+
+    def test_note_due_text_depends_on_items(self):
+        with self.c:
+            self.c.execute("UPDATE initiative_notes SET at='2020-01-01T00:00:00Z'")
+        code, msg = self.park()
+        self.assertEqual(code, 2)
+        self.assertIn('--state waiting --waits', msg)  # no items: old advice
+        self.add('o', '--waits', 'Cris', '--wait-kind', 'owner')
+        code, msg = self.park()
+        self.assertEqual(code, 2)
+        self.assertNotIn('--state waiting', msg)
+        self.assertIn('item wait <id> --on', msg)
+
+    def test_allowed_when_no_item_is_free(self):
+        self.add('o', '--waits', 'Cris', '--wait-kind', 'owner')
+        self.assertEqual(self.park()[0], 0)
+
+
+class ReviewFixTest(Base):
+    def test_drop_writes_event_not_note(self):
+        self.cli('initiative', 'note', 'demo', '--session', A, '--text', 'estado real')
+        a = self.add('a')
+        self.cli('initiative', 'item', 'drop', str(a), '--why', 'no aplica', '--session', A)
+        last = self.js('initiatives', '--json')[0]['last_note']['text']
+        self.assertEqual(last, 'estado real')
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='item_drop'").fetchone()[0], 1)
+
+    def test_take_race_loses(self):
+        i = self.add('a')
+        r = bus.item_get(self.c, i)  # session A reads the free item
+        bus.item_take(self.c, i, B)  # session B takes it meanwhile
+        with self.assertRaises(bus.ItemError) as e:
+            with self.c:
+                bus.item_write(self.c, i, A, guard=(['open', 'doing'], r['holder'] or ''), holder=A, state='doing')
+        self.assertIn('was taken meanwhile', str(e.exception))
+        self.assertEqual(bus.item_get(self.c, i)['holder'], B)
+
+    def test_take_of_ended_holder_succeeds(self):
+        i = self.add('a')
+        bus.item_take(self.c, i, B)
+        with self.c:
+            self.c.execute("UPDATE sessions SET ended_at='2026-01-01T00:00:00Z' WHERE session_id=?", (B,))
+        self.assertEqual(bus.item_take(self.c, i, A)['holder'], A)
+
+    def test_state_guard_on_done(self):
+        i = self.add('a')
+        r = bus.item_get(self.c, i)
+        self.cli('initiative', 'item', 'drop', str(i), '--why', 'x')
+        with self.assertRaises(bus.ItemError):
+            with self.c:
+                bus.item_write(self.c, i, A, guard=([r['state']], None), state='done')
+
+    def test_reopen_and_edit_check_duplicates(self):
+        one = self.add('two')
+        self.cli('initiative', 'item', 'drop', str(one), '--why', 'x')
+        self.add('two')
+        self.cli('initiative', 'item', 'reopen', str(one), code=2)
+        other = self.add('three')
+        self.cli('initiative', 'item', 'edit', str(other), '--title', 'Two', code=2)
+
+    def test_add_take_failed_join_reports_error(self):
+        r = self.run_cli('initiative', 'item', 'add', 'demo', '--title', 'x', '--take', '--session', 'nope')
+        # an unknown session still joins; the add must not leave a half-done state either way
+        n = self.c.execute("SELECT count(*) FROM initiative_items").fetchone()[0]
+        self.assertEqual(n, 1 if r.returncode == 0 else 0, r.stdout + r.stderr)
+
+
+class OldServerTest(Base):
+    def test_old_server_without_table(self):
+        self.add('a')
+        with self.c:
+            self.c.execute('DROP TABLE initiative_items')
+        os.environ['AGENT_BUS_NO_SCHEMA'] = ''
+        # connect() recreates the table, so use the open connection with the table gone
+        self.assertEqual(bus.initiative_list(self.c)[0]['slug'], 'demo')
+        self.assertEqual(bus.initiative_set(self.c, 'demo', A, text='n', state='waiting', waits_on='x'), (0, 'ok'))
+        self.assertEqual(self.c.execute("SELECT state FROM initiatives").fetchone()[0], 'waiting')
+        self.assertEqual(bus.free_items_of_session(self.c, A), [])

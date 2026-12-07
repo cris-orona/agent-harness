@@ -44,6 +44,13 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus initiative set <slug> --title T [--pmo <PMO task id>] [--state S] [--next T] [--waits T]
                                    [--progress <done>/<total> [--doing <n>]]   (alone: sets the count, no claim, no note;
                                    --progress and --doing work only on set and note)
+  agent-bus initiative item add <slug> --title T [--lane small|large] [--ref R] [--source native|pmo|github]
+                                   [--source-ref X] [--waits T --wait-kind owner|person|date|release] [--take] [--if-new]
+  agent-bus initiative item take|release|unblock|reopen <id>   |   item done <id> [--ref R]   |   item drop <id> --why T
+  agent-bus initiative item wait <id> --on T --kind owner|person|date|release   |   item edit <id> [--title …]
+  agent-bus initiative item move <id> (--before <id2> | --first | --last)   |   initiative items <slug> [--json] [--all]
+                                   (items have their own holder and wait; state, count and next step are computed
+                                   from them; JSON errors {"error": …}, exit 2; park --skip-items "<why>" with free items)
   agent-bus park --wait person:Alex --wait time:+2h --about "reply on tariff" --note-file note.md
   agent-bus park also adds a polar:<id> wait for each Polar card of the session that waits for the owner (pending, shown)
   agent-bus park that waits only for times, the first more than a day away, sends the owner a «¿espera o avanza ya?» card (wait task:longwait:<id>)
@@ -410,6 +417,12 @@ CREATE TABLE IF NOT EXISTS touches(session_id TEXT NOT NULL, repo TEXT NOT NULL,
 CREATE INDEX IF NOT EXISTS touches_file ON touches(repo, path);
 CREATE TABLE IF NOT EXISTS overlaps(id TEXT PRIMARY KEY, a TEXT NOT NULL, b TEXT NOT NULL, repo TEXT NOT NULL, paths TEXT,
   opened_at TEXT, last_at TEXT, a_told_at TEXT, b_told_at TEXT, settled_at TEXT, settled_by TEXT, settle_text TEXT);
+CREATE TABLE IF NOT EXISTS initiative_items(id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, title TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'open', holder TEXT NOT NULL DEFAULT '', waits_on TEXT NOT NULL DEFAULT '',
+  wait_kind TEXT NOT NULL DEFAULT '', wait_since TEXT, ref TEXT NOT NULL DEFAULT '', lane TEXT NOT NULL DEFAULT 'small',
+  source TEXT NOT NULL DEFAULT 'native', source_ref TEXT NOT NULL DEFAULT '', pos INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT, created_by TEXT, updated_at TEXT, updated_by TEXT, done_at TEXT);
+CREATE INDEX IF NOT EXISTS initiative_items_slug ON initiative_items(slug, state);
 """
 INIT_STATES = ("active", "waiting", "paused", "done")
 NOTE_FRESH_H = 12  # park wants an initiative note from the session that is at most this old
@@ -2584,6 +2597,17 @@ def initiative_set(c, slug, sid=None, title=None, pmo=None, state=None, next_ste
     if state and state not in INIT_STATES:
         return 2, "agent-bus: --state is one of " + ", ".join(INIT_STATES) + "."
     row = c.execute("SELECT slug FROM initiatives WHERE slug=?", (slug,)).fetchone()
+    try:
+        has_items = bool(row) and bool(c.execute("SELECT 1 FROM initiative_items WHERE slug=? AND state!='dropped'",
+                                                 (slug,)).fetchone())
+    except sqlite3.Error:  # an older server has no items
+        has_items = False
+    if has_items and (state == "waiting" or waits_on is not None or next_step is not None):
+        print("state, next step and wait are computed from the items: use `agent-bus initiative item wait <id> "
+              "--on … --kind …`", file=sys.stderr)
+        waits_on = next_step = None
+        if state == "waiting":
+            state = None
     t = now()
     with c:
         if not row:
@@ -2630,7 +2654,7 @@ def initiative_list(c, all_=False):
                        if x["parked_at"]]  # a parked session has ended_at too: its process is gone until a wait is met
         n = c.execute("SELECT at, session_id, text FROM initiative_notes WHERE slug=? ORDER BY id DESC LIMIT 1", (r["slug"],)).fetchone()
         d["last_note"] = dict(n) if n else None
-        out.append(d)
+        out.append(item_overlay(c, d))
     return out
 
 
@@ -2642,6 +2666,361 @@ def initiative_note_due(c, sid):
            WHERE cl.kind='initiative' AND cl.session_id=? AND cl.released_at IS NULL AND i.state!='done'
              AND NOT EXISTS(SELECT 1 FROM initiative_notes n WHERE n.slug=cl.key AND n.session_id=? AND n.at>=?)
            ORDER BY cl.key""", (sid, sid, fresh))]
+
+
+# ---- initiative items -----------------------------------------------------------------------------------------
+# An initiative can hold a list of items. Each item has its own holder and its own wait. State, progress and next
+# step of an initiative that has items are computed from them. An initiative with no items works as before.
+ITEM_STATES = ("open", "doing", "done", "dropped")
+ITEM_WAIT_KINDS = ("owner", "person", "date", "release")
+ITEM_LANES = ("small", "large")
+ITEM_SOURCES = ("native", "pmo", "github")
+ITEM_TITLE_MAX = 200
+ITEM_NEEDS_SERVER = "agent-bus: this bus has no initiative items yet (update the server first)."
+
+
+class ItemError(Exception):
+    """A refusal of an item command: the message is plain text for the {"error": …} JSON."""
+
+
+def session_alive(row):
+    """The one rule for «live or parked» (as in initiative_list): ended_at set with no parked_at is gone."""
+    if not row:
+        return False
+    if row["parked_at"]:
+        return True
+    return not row["ended_at"] and (row["last_seen"] or "") >= ago(LIVE_DAYS)
+
+
+def item_alive_set(c):
+    return {r["session_id"] for r in c.execute("SELECT session_id, parked_at, ended_at, last_seen FROM sessions")
+            if session_alive(r)}
+
+
+def item_who(r, alive):
+    """Who has the item: '' (finished), the wait kind, `agent` (holder is live or parked) or `free`."""
+    if r["state"] in ("done", "dropped"):
+        return ""
+    if r["wait_kind"]:
+        return r["wait_kind"]
+    if r["holder"] and r["holder"] in alive:
+        return "agent"
+    return "free"
+
+
+def item_rows(c, slug, all_=True):
+    """The items of an initiative in order, each as a dict with `who`."""
+    alive = item_alive_set(c)
+    out = []
+    for r in c.execute("SELECT * FROM initiative_items WHERE slug=? ORDER BY pos, id", (slug,)):
+        d = dict(r)
+        d["who"] = item_who(r, alive)
+        if all_ or d["state"] in ("open", "doing"):
+            out.append(d)
+    return out
+
+
+def item_stats_of(items):
+    """The stats dict of a list of not-dropped items from item_rows, or None when the list is empty."""
+    if not items:
+        return None
+    s = {"total": len(items), "done": sum(1 for d in items if d["state"] == "done"),
+         "doing": sum(1 for d in items if d["who"] == "agent"), "free": sum(1 for d in items if d["who"] == "free"),
+         "wait_owner": sum(1 for d in items if d["who"] == "owner"),
+         "wait_person": sum(1 for d in items if d["who"] == "person"),
+         "wait_other": sum(1 for d in items if d["who"] in ("date", "release"))}
+    if not any(d["state"] in ("open", "doing") for d in items):
+        s["flow"] = "done"
+    elif s["doing"]:
+        s["flow"] = "moving"
+    elif s["free"]:
+        s["flow"] = "free"
+    else:
+        s["flow"] = "waiting"
+    return s
+
+
+def initiative_item_stats(c, slug):
+    """Stats dict of the not-dropped items of `slug` (total, done, doing, free, wait_owner, wait_person,
+    wait_other, flow), or None when it has none: then nothing is computed from items."""
+    return item_stats_of([d for d in item_rows(c, slug) if d["state"] != "dropped"])
+
+
+def item_summary_lines(items, s):
+    free = [d["title"] for d in items if d["who"] == "free"]
+    if free:
+        shown = " · ".join(free[:3]) + (f" · y {len(free) - 3} más" if len(free) > 3 else "")
+        nxt = f"Libres ({len(free)}): {shown}"
+    else:
+        nxt = ("Todos los puntos están hechos. Proponer «hecha» al dueño."
+               if s.get("flow") == "done" else "Sin puntos libres")
+    parts = []
+    if s["wait_owner"]:
+        parts.append(f"{s['wait_owner']} esperan a Cris")
+    if s["wait_person"]:
+        parts.append(f"{s['wait_person']} a una persona")
+    if s["wait_other"]:
+        parts.append(f"{s['wait_other']} a una fecha o liberación")
+    return nxt, " · ".join(parts)
+
+
+def item_overlay(c, d, with_items=False):
+    """Replace the typed progress, state, next step and wait of initiative row `d` by values computed from its
+    items, and keep the typed ones as *_typed. Nothing changes when it has no items (or the bus has no table)."""
+    try:
+        items = [x for x in item_rows(c, d["slug"]) if x["state"] != "dropped"]
+    except sqlite3.Error:  # an older server has no initiative_items: the old output stays
+        return d
+    s = item_stats_of(items)
+    if not s:
+        return d
+    d["items"] = s
+    d["progress_typed"] = {"done": d.get("progress_done"), "total": d.get("progress_total"),
+                           "doing": d.get("progress_doing")}
+    d["state_typed"], d["next_step_typed"], d["waits_on_typed"] = d.get("state"), d.get("next_step"), d.get("waits_on")
+    d["progress_done"], d["progress_total"], d["progress_doing"] = s["done"], s["total"], s["doing"]
+    if d["state"] not in ("paused", "done"):
+        d["state"] = "waiting" if s["flow"] == "waiting" else "active"
+    d["next_step"], d["waits_on"] = item_summary_lines(items, s)
+    if with_items:
+        d["open_items"] = [x for x in items if x["state"] in ("open", "doing")]
+    return d
+
+
+def item_by(args):
+    sid = flag(args, "--session") or my_session(None)
+    return sid, (sid or flag(args, "--by") or "cli")
+
+
+def item_get(c, arg):
+    try:
+        iid = int(arg)
+    except (TypeError, ValueError):
+        raise ItemError(f"`{arg}` is not an item id.")
+    r = c.execute("SELECT * FROM initiative_items WHERE id=?", (iid,)).fetchone()
+    if not r:
+        raise ItemError(f"no item {iid}.")
+    return r
+
+
+def item_write(c, iid, by, guard=None, **cols):
+    """Update item `iid`. `guard` = (states, holder): the write happens only when the row still has one of those
+    states (and that holder, when holder is not None). A lost race raises ItemError and writes nothing."""
+    t = now()
+    cols["updated_at"], cols["updated_by"] = t, by
+    sql, args = "UPDATE initiative_items SET " + ", ".join(f"{k}=?" for k in cols) + " WHERE id=?", [*cols.values(), iid]
+    if guard:
+        states, holder = guard
+        sql += " AND state IN (" + ",".join("?" * len(states)) + ")"
+        args += list(states)
+        if holder is not None:
+            sql += " AND COALESCE(holder,'')=?"
+            args.append(holder)
+    cur = c.execute(sql, args)
+    if guard:
+        n = getattr(cur, "rowcount", -1)
+        if n is None or n < 0:  # a remote cursor may give no count: read the row back
+            row = c.execute("SELECT updated_at, updated_by FROM initiative_items WHERE id=?", (iid,)).fetchone()
+            n = 1 if row and row["updated_at"] == t and row["updated_by"] == by else 0
+        if n != 1:
+            raise ItemError(f"item {iid} was taken meanwhile; run `agent-bus initiative items "
+                            f"{c.execute('SELECT slug FROM initiative_items WHERE id=?', (iid,)).fetchone()['slug']}`.")
+    slug = c.execute("SELECT slug FROM initiative_items WHERE id=?", (iid,)).fetchone()["slug"]
+    c.execute("UPDATE initiatives SET updated_at=?, updated_by=? WHERE slug=?", (t, by, slug))
+
+
+def item_check_wait(on, kind):
+    if bool((on or "").strip()) != bool(kind):
+        raise ItemError("a wait needs both the text (--waits / --on) and the kind (--wait-kind / --kind).")
+    if kind and kind not in ITEM_WAIT_KINDS:
+        raise ItemError("the wait kind is one of " + ", ".join(ITEM_WAIT_KINDS) + ".")
+
+
+def item_dup_check(c, slug, title, skip_id=None, if_new=False):
+    for r in c.execute("SELECT id, title FROM initiative_items WHERE slug=? AND state!='dropped'", (slug,)).fetchall():
+        if r["id"] != skip_id and r["title"].strip().lower() == title.lower():
+            if if_new:
+                return {"id": r["id"], "existing": True}
+            raise ItemError(f"item {r['id']} of `{slug}` already has this title.")
+    return None
+
+
+def item_add(c, slug, title, by, lane="small", ref="", source="native", source_ref="", waits="", wait_kind="",
+             take_sid=None, if_new=False):
+    title = " ".join((title or "").split())
+    if not title:
+        raise ItemError("the title is empty.")
+    if len(title) > ITEM_TITLE_MAX:
+        raise ItemError(f"the title is longer than {ITEM_TITLE_MAX} characters.")
+    if lane not in ITEM_LANES:
+        raise ItemError("--lane is one of " + ", ".join(ITEM_LANES) + ".")
+    if source not in ITEM_SOURCES:
+        raise ItemError("--source is one of " + ", ".join(ITEM_SOURCES) + ".")
+    item_check_wait(waits, wait_kind)
+    ini = c.execute("SELECT state FROM initiatives WHERE slug=?", (slug,)).fetchone()
+    if not ini:
+        raise ItemError(f"no initiative `{slug}`.")
+    if ini["state"] == "done":
+        raise ItemError(f"initiative `{slug}` is done: it takes no new items.")
+    dup = item_dup_check(c, slug, title, None, if_new)
+    if dup:
+        return dup
+    if take_sid:  # join first: a failed join leaves no new item
+        rc, msg = initiative_set(c, slug, take_sid, join=True)
+        if rc != 0:
+            raise ItemError(msg.replace("agent-bus: ", "", 1))
+    t = now()
+    with c:
+        pos = (c.execute("SELECT COALESCE(MAX(pos), 0) FROM initiative_items WHERE slug=?", (slug,)).fetchone()[0]) + 1
+        cur = c.execute(
+            "INSERT INTO initiative_items(slug, title, state, holder, waits_on, wait_kind, wait_since, ref, lane, source,"
+            " source_ref, pos, created_at, created_by, updated_at, updated_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (slug, title, "doing" if take_sid else "open", take_sid or "", (waits or "").strip(), wait_kind or "",
+             t if wait_kind else None, ref or "", lane, source, source_ref or "", pos, t, by, t, by))
+        c.execute("UPDATE initiatives SET updated_at=?, updated_by=? WHERE slug=?", (t, by, slug))
+    return {"id": cur.lastrowid}
+
+
+def item_take(c, iid, sid):
+    if not sid:
+        raise ItemError("no session id (use --session or CLAUDE_SESSION_ID).")
+    r = item_get(c, iid)
+    if r["state"] in ("done", "dropped"):
+        raise ItemError(f"item {r['id']} is {r['state']}.")
+    if r["holder"] and r["holder"] != sid and r["holder"] in item_alive_set(c):
+        raise ItemError(f"item {r['id']} is held by session {r['holder'][:8]}, which is live or parked.")
+    with c:
+        item_write(c, r["id"], sid, guard=("open doing".split(), r["holder"] or ""), holder=sid, state="doing")
+        initiative_set(c, r["slug"], sid, join=True)
+    return {"id": r["id"], "holder": sid}
+
+
+def item_move(c, iid, by, before=None, first=False, last=False):
+    r = item_get(c, iid)
+    if sum(1 for x in (before is not None, first, last) if x) != 1:
+        raise ItemError("move needs one of --before <id>, --first, --last.")
+    ids = [x["id"] for x in c.execute("SELECT id FROM initiative_items WHERE slug=? ORDER BY pos, id", (r["slug"],))]
+    ids.remove(r["id"])
+    if before is not None:
+        o = item_get(c, before)
+        if o["slug"] != r["slug"]:
+            raise ItemError(f"item {o['id']} belongs to another initiative (`{o['slug']}`).")
+        if o["id"] == r["id"]:
+            raise ItemError("an item cannot go before itself.")
+        ids.insert(ids.index(o["id"]), r["id"])
+    elif first:
+        ids.insert(0, r["id"])
+    else:
+        ids.append(r["id"])
+    with c:
+        for n, i in enumerate(ids, 1):
+            c.execute("UPDATE initiative_items SET pos=? WHERE id=?", (n, i))
+        item_write(c, r["id"], by)
+    return {"id": r["id"], "order": ids}
+
+
+def item_command(c, args, pos):
+    """`initiative item <action> <id|slug> …` and `initiative items <slug>`. Returns (exit code, object, text)."""
+    sub = pos[0]
+    sid, by = item_by(args)
+    if sub == "items":
+        slug = pos[1] if len(pos) > 1 else ""
+        if not c.execute("SELECT 1 FROM initiatives WHERE slug=?", (slug,)).fetchone():
+            raise ItemError(f"no initiative `{slug}`.")
+        rows = item_rows(c, slug, all_="--all" in args)
+        if "--json" in args:
+            return 0, {"slug": slug, "stats": initiative_item_stats(c, slug), "items": rows}, None
+        for d in rows:
+            d["holder"] = (d["holder"] or "")[:8]
+        return 0, None, table(rows, ["id", "who", "state", "lane", "title", "waits_on", "holder", "ref"])
+    action, arg = (pos[1] if len(pos) > 1 else ""), (pos[2] if len(pos) > 2 else "")
+    if action == "add":
+        take = None
+        if "--take" in args:
+            if not sid:
+                raise ItemError("no session id (use --session or CLAUDE_SESSION_ID).")
+            take = sid
+        return 0, item_add(c, arg, flag(args, "--title"), by, flag(args, "--lane") or "small", flag(args, "--ref") or "",
+                           flag(args, "--source") or "native", flag(args, "--source-ref") or "",
+                           flag(args, "--waits") or "", flag(args, "--wait-kind") or "", take, "--if-new" in args), None
+    if action == "take":
+        return 0, item_take(c, arg, sid), None
+    if action == "move":
+        before = flag(args, "--before")
+        if before is not None:
+            try:
+                before = int(before)
+            except ValueError:
+                raise ItemError(f"`{before}` is not an item id.")
+        return 0, item_move(c, arg, by, before, "--first" in args, "--last" in args), None
+    if action not in ("wait", "unblock", "release", "done", "drop", "reopen", "edit"):
+        raise ItemError("usage: agent-bus initiative item add|take|wait|unblock|release|done|drop|reopen|edit|move "
+                        "<id|slug> …; agent-bus initiative items <slug> [--json] [--all]")
+    r = item_get(c, arg)
+    if action == "wait":
+        on, kind = flag(args, "--on") or "", flag(args, "--kind") or ""
+        if not on.strip() or not kind:
+            raise ItemError("wait needs --on <text> and --kind owner|person|date|release.")
+        item_check_wait(on, kind)
+        if r["state"] in ("done", "dropped"):
+            raise ItemError(f"item {r['id']} is {r['state']}.")
+        cols = dict(waits_on=on.strip(), wait_kind=kind, wait_since=now())
+        if flag(args, "--ref") is not None:
+            cols["ref"] = flag(args, "--ref")
+    elif action == "unblock":
+        cols = dict(waits_on="", wait_kind="", wait_since=None)
+    elif action == "release":
+        cols = dict(holder="", state="open" if r["state"] == "doing" else r["state"])
+    elif action == "done":
+        cols = dict(state="done", done_at=now(), waits_on="", wait_kind="", wait_since=None)
+        if flag(args, "--ref") is not None:
+            cols["ref"] = flag(args, "--ref")
+    elif action == "drop":
+        why = (flag(args, "--why") or "").strip()
+        if not why:
+            raise ItemError("drop needs --why <reason>.")
+        cols = dict(state="dropped", waits_on="", wait_kind="", wait_since=None)
+    elif action == "reopen":
+        if r["state"] not in ("done", "dropped"):
+            raise ItemError(f"item {r['id']} is not done or dropped.")
+        item_dup_check(c, r["slug"], r["title"], r["id"])
+        cols = dict(state="open", holder="", done_at=None)
+    else:  # edit
+        cols = {}
+        for fl, col in (("--title", "title"), ("--lane", "lane"), ("--ref", "ref"), ("--source", "source"),
+                        ("--source-ref", "source_ref")):
+            v = flag(args, fl)
+            if v is not None:
+                cols[col] = " ".join(v.split()) if col == "title" else v
+        if not cols:
+            raise ItemError("edit needs one of --title --lane --ref --source --source-ref.")
+        if "title" in cols and (not cols["title"] or len(cols["title"]) > ITEM_TITLE_MAX):
+            raise ItemError(f"the title is empty or longer than {ITEM_TITLE_MAX} characters.")
+        if "title" in cols and r["state"] != "dropped":
+            item_dup_check(c, r["slug"], cols["title"], r["id"])
+        if cols.get("lane", "small") not in ITEM_LANES or cols.get("source", "native") not in ITEM_SOURCES:
+            raise ItemError("bad --lane or --source.")
+    with c:
+        item_write(c, r["id"], by, guard=([r["state"]], None) if action != "edit" else None, **cols)
+        if action == "drop":
+            event(c, sid or "", "item_drop", {"slug": r["slug"], "item": r["id"], "title": r["title"], "why": why})
+    return 0, {"id": r["id"], "state": c.execute("SELECT state FROM initiative_items WHERE id=?", (r["id"],)).fetchone()[0]}, None
+
+
+def free_items_of_session(c, sid):
+    """[(slug, id, title)] of the free items in the open initiatives this session has joined."""
+    try:
+        alive = item_alive_set(c)
+        out = []
+        for cl in c.execute("""SELECT cl.key FROM claims cl JOIN initiatives i ON i.slug=cl.key
+                               WHERE cl.kind='initiative' AND cl.session_id=? AND cl.released_at IS NULL
+                                 AND i.state!='done' ORDER BY cl.key""", (sid,)).fetchall():
+            for r in c.execute("SELECT * FROM initiative_items WHERE slug=? ORDER BY pos, id", (cl["key"],)):
+                if item_who(r, alive) == "free":
+                    out.append((r["slug"], r["id"], r["title"]))
+        return out
+    except sqlite3.Error:  # an older server has no items
+        return []
 
 
 AUTO_PARK_DELAY = 2  # s. park --auto: no turn has to end first, and a short delay leaves the owner no time to type
@@ -2671,7 +3050,7 @@ def long_time_hint(c, sid, waits, about):
             + followup_cmd(sid, followup_spec(far[0]), about))
 
 
-def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=False, pane=None):
+def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=False, pane=None, skip_items=None):
     """Returns (exit code, message). `polar_fn(sid)` lists open Polar card ids to add as polar waits.
     `auto` (park --auto, from the task runner): the coordinator parks a session that sits quiet on an open Polar card, so
     the session cannot commit or write a note first. Its waits are its open cards (no --wait needed); there is no
@@ -2719,9 +3098,29 @@ def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=Fals
         return 2, f"agent-bus: refused. {bad} has uncommitted changes. Commit and push first, or use --allow-dirty."
     due = [] if auto else initiative_note_due(c, sid)
     if due:
+        try:
+            has_items = initiative_item_stats(c, due[0]) is not None
+        except sqlite3.Error:
+            has_items = False
+        if has_items:  # state and wait are computed from the items: --state and --waits are ignored there
+            return 2, ("agent-bus: refused. Say where the initiative stands before you park: "
+                       f"agent-bus initiative note {due[0]} --text \"<done, left, who has the next step>\". "
+                       "Put a wait on the item: agent-bus initiative item wait <id> --on \"<who or what>\" "
+                       "--wait-kind owner|person|date|release")
         return 2, ("agent-bus: refused. Say where the initiative stands before you park: "
                    f"agent-bus initiative note {due[0]} --text \"<done, left, who has the next step>\" "
                    "--state waiting --waits \"<who or what>\"")
+    free = [] if auto else free_items_of_session(c, sid)
+    if free and not (skip_items or "").strip():
+        lines = "\n".join(f"  {i}: {title} ({slug})" for slug, i, title in free)
+        return 2, ("agent-bus: refused. These initiative items are free:\n" + lines +
+                   "\nDo a free item of this initiative before you park: take it with "
+                   "`agent-bus initiative item take <id>` and do the work. Or park with "
+                   "--skip-items \"<why>\" when no free item is one you can do.")
+    if free:
+        with c:
+            for slug in sorted({x[0] for x in free}):
+                event(c, sid, "park_skip_items", {"slug": slug, "why": skip_items.strip()})
     if not auto:  # inside the session: its transcript is here, whatever the host value of its row says
         observe_model(c, sid, path=transcript_file(sid))  # the model it runs now; a wake or handoff reuses it
     t = now()
@@ -9472,7 +9871,8 @@ def positional(args):
         elif a in ("--role", "--session", "--wait", "--about", "--note-file", "--max", "--host", "--pane", "--cwd", "--title",
                    "--tmux", "--new-session", "--text-file", "--text", "--ref", "--from", "--budget", "--summary", "--place",
                    "--days", "--pmo", "--state", "--next", "--waits", "--progress", "--doing", "--source", "--channel", "--kind", "--who", "--outcome",
-                   "--sender", "--thread", "--ts", "--name"):
+                   "--sender", "--thread", "--ts", "--name", "--lane", "--source-ref", "--wait-kind", "--on", "--why",
+                   "--before", "--by", "--skip-items"):
             skip = True
         elif not a.startswith("--"):
             out.append(a)
@@ -9577,7 +9977,19 @@ def cli(argv):
             d = dict(r)
             d["notes"] = [dict(n) for n in c.execute("SELECT at, session_id, text FROM initiative_notes WHERE slug=? "
                                                      "ORDER BY id DESC LIMIT 5", (slug,))]
+            item_overlay(c, d, with_items=True)
             print(json.dumps(d, ensure_ascii=False, indent=1))
+        elif sub in ("item", "items"):
+            try:
+                code, obj, txt = item_command(c, args, pos)
+            except ItemError as e:
+                print(json.dumps({"error": str(e)}, ensure_ascii=False))
+                sys.exit(2)
+            except sqlite3.Error:  # an older server has no initiative_items
+                print(json.dumps({"error": ITEM_NEEDS_SERVER}, ensure_ascii=False))
+                sys.exit(2)
+            print(txt if obj is None else json.dumps(obj, ensure_ascii=False))
+            sys.exit(code)
         elif sub in ("set", "join", "note"):
             text = flag(args, "--text")
             if sub == "note" and text is None:
@@ -9615,7 +10027,7 @@ def cli(argv):
             print(json.dumps(res), file=sys.stderr if code == 2 else sys.stdout)
             sys.exit(code)
         else:
-            sys.exit("usage: agent-bus initiative set|join|note|show|deliver <slug> …")
+            sys.exit("usage: agent-bus initiative set|join|note|show|deliver <slug> …; initiative item add|take|wait|unblock|release|done|drop|reopen|edit|move …; initiative items <slug>")
     elif cmd == "name":
         sid = resolve_session(c, pos[0])
         new_name = flag(args, "--set")
@@ -9686,7 +10098,7 @@ def cli(argv):
         auto = "--auto" in args
         code, msg = park(c, sid, flags_all(args, "--wait"), flag(args, "--about") or "", note, "--allow-dirty" in args,
                          polar_fn=polar_owner_ids if auto else polar_open_ids, auto=auto,
-                         pane=flag(args, "--pane") if auto else None)
+                         pane=flag(args, "--pane") if auto else None, skip_items=flag(args, "--skip-items"))
         print(msg, file=sys.stderr if code else sys.stdout)
         sys.exit(code)
     elif cmd == "handoff":
