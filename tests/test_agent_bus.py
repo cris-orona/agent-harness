@@ -5201,6 +5201,24 @@ class LostTakeoverTest(DeliverBase):
         return [json.loads(r['data'] or '{}') for r in
                 self.c.execute("SELECT data FROM events WHERE session_id=? AND type=?", (sid, typ))]
 
+    def test_a_session_with_a_recent_browser_call_moves_when_its_tie_is_over(self):
+        self.set_session(A, stage=json.dumps({**self.stage, 'browser_until': bus.ago_s(-3600)}))
+        out = bus.take_over_lost(self.c)
+        self.assertIn('later: aaaaaaaa', out[0])
+        self.assertIn('browser', out[0])
+        self.assertEqual((self.s()['host'], self.evs('lost-stay'), self.evs('taken-over')), ('local', [], []))
+        # one card: it says that the session moves later, and when
+        self.assertEqual(len(self.cards), 1)
+        self.assertIn(f'Pasan después:\n- Tarea A: usó el navegador hace poco; pasa a {bus.SERVER_LABEL} después de las', self.cards[0][1])
+        bus.take_over_lost(self.c)
+        self.assertEqual(len(self.cards), 1)
+        # the tie is over: the next tick takes the session over
+        self.set_session(A, stage=json.dumps({**self.stage, 'browser_until': bus.ago_s(5)}))
+        out = bus.take_over_lost(self.c)
+        self.assertIn('moved: ', out[0])
+        self.assertEqual(self.s()['host'], 'server')
+        self.assertEqual(len(self.cards), 1)
+
     def assertStaysValid(self):
         s = self.s()
         self.assertEqual((s['host'], s['ended_at'], s['parked_at']), ('local', None, None))

@@ -7662,14 +7662,17 @@ def take_over_lost(c):
     if todo and not server_online():
         log_change("lost-offline", f"the laptop looks lost, but {SERVER_LABEL} is offline too: no takeover")
         return []
-    out, later = [], False
+    out, later, tied = [], False, []
     for s, work in todo:
         sid, st = s["session_id"], stage_of(s)
         why = None
         if not st.get("ok") or (st.get("retry_after") or "") > now():
             why = st.get("why") or st.get("last_error") or "no stage yet"
         elif stage_browser_wait(st):
-            why = stage_browser_wait(st)
+            # no event: this loss is not handled for it, so a later tick takes it over when the tie is over
+            tied.append(s)
+            out.append(f"later: {sid[:8]} ({stage_browser_wait(st)})")
+            continue
         elif s["last_prompt_at"] and (st.get("seen") or "") < s["last_prompt_at"]:
             why = "the owner wrote a new message after its last saved point"
         if why:
@@ -7688,8 +7691,9 @@ def take_over_lost(c):
         server_tick(c, busy=True)  # the takeover took long: the server did not miss the laptop meanwhile
         out.append(("moved: " if ok else "failed: ") + msg)
         later = True
-    if not any(lost_handled(c, s["session_id"], lost) is None for s, _ in todo):
-        tell_laptop_lost(c, lost)  # one card, when no candidate of this loss is left
+    ids = {s["session_id"] for s in tied}
+    if not any(lost_handled(c, s["session_id"], lost) is None for s, _ in todo if s["session_id"] not in ids):
+        tell_laptop_lost(c, lost, tied)  # one card, when no candidate of this loss is left but those that wait
     return out
 
 
@@ -7850,8 +7854,9 @@ def move_all(c, sids=None, dry=False, me=None):
     return out
 
 
-def tell_laptop_lost(c, lost):
-    """One Polar card for one laptop loss: what moved, what could not move and why. Once (an event on 'laptop')."""
+def tell_laptop_lost(c, lost, tied=()):
+    """One Polar card for one laptop loss: what moved, what could not move and why. Once (an event on 'laptop').
+    tied: session rows that move later, when their browser tie is over (stage_browser_wait)."""
     if c.execute("SELECT 1 FROM events WHERE session_id='laptop' AND type='laptop-lost-told' AND at>=?",
                  (lost,)).fetchone():
         return False
@@ -7874,17 +7879,20 @@ def tell_laptop_lost(c, lost):
             moved.append(f"- {label}: sigue en {SERVER_LABEL} (task-w{e['session_id'][:8]}), carpeta {where}")
         else:
             stay.append(f"- {label}: se queda en la laptop. Motivo: {d.get('why') or 'sin motivo'}")
-    if not moved and not stay:
+    wait = [f"- {clip_text(s['title'] or s['session_id'][:8], 60)}: usó el navegador hace poco; pasa a {SERVER_LABEL} "
+            f"después de las {(stage_of(s).get('browser_until') or '')[11:16]} UTC" for s in tied]
+    if not moved and not stay and not wait:
         return False
     at = lost.replace("T", " ").rstrip("Z")
     body = (f"La laptop dejó de responder a las {at} UTC. Las sesiones que trabajaban siguen en {SERVER_LABEL} desde su "
             "último punto guardado; su último turno quedó cortado.\n\n"
             + (f"Pasaron a {SERVER_LABEL}:\n" + "\n".join(moved) + "\n\n" if moved else "")
             + ("No pasaron:\n" + "\n".join(stay) + "\n\n" if stay else "")
+            + ("Pasan después:\n" + "\n".join(wait) + "\n\n" if wait else "")
             + "Al volver la laptop, su copia de cada sesión movida se cierra sola. Su carpeta en la laptop queda "
               "como está.")
-    ok = polar_notice(f"Laptop sin respuesta: {len(moved)} de {len(last)} sesiones a {SERVER_LABEL}", body, next(iter(last)),
-                      silent=True)
+    ok = polar_notice(f"Laptop sin respuesta: {len(moved)} de {len(last) + len(wait)} sesiones a {SERVER_LABEL}", body,
+                      next(iter(last), None) or tied[0]["session_id"], silent=True)
     with c:
         event(c, "laptop", "laptop-lost-told", {"lost": lost, "moved": len(moved), "stay": len(stay), "sent": ok})
     return ok
@@ -9718,7 +9726,7 @@ def cli(argv):
         if not pos:
             sys.exit("agent-bus: stage needs <session id> [--wait-close S]")
         ok, msg = stage_session(c, resolve_session(c, pos[0]), float(flag(args, "--wait-close") or 0), live="--live" in args)
-        print(("ready: " if ok else "laptop only: ") + msg)
+        print(("ready: " if ok else "ready later: " if msg.startswith(BROWSER_TIED) else "laptop only: ") + msg)
     elif cmd == "take-over":
         # Server: take one live staged laptop session over now (the laptop's move-all asks for it over ssh).
         if bus_role() != "server" or not pos:
