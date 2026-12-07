@@ -34,7 +34,7 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus followup add --when SPEC [--text T] [--card ID] [--title T] [--by owner|session] [--dry-run] | list [--json]
       [--session S] [--card ID] [--all] | cancel ID | set-card ID CARD   (hand a text to a session when a time, a PR in
       production or a CI run is due; SPEC: «tomorrow 9:00», «+3d 9:00», «30-nov 10:00», prod:<repo>#<n>, ci:<repo>#<n>;
-      times in AGENT_BUS_TZ, default UTC; 3 open per session, 5 deliveries per day)
+      times in AGENT_BUS_TZ, default UTC; 3 open per session, 15 deliveries per day)
   agent-bus name <session_id> [--set <Name>]   (the session's first name; assigned once, kept through handoffs; --set renames)
   agent-bus overlaps [--all] [--json]   (sessions that edited the same file within 48 h: open rows; --all: also the
                                    rows settled in the last 48 h; `due` tells each live side once)
@@ -2172,12 +2172,29 @@ def sync_polar(c, text=None):
 
 
 # ---- parking ----------------------------------------------------------------
+HERDR_ERR = ""  # why the last herdr call failed; herdr_json clears it, tab_create_failed() reports it
+
+
 def herdr(*a, timeout=15):
-    """Run the herdr CLI; return stdout ('' on any error). Tests replace this."""
-    try:
-        return subprocess.run([os.environ.get("HERDR_BIN") or os.path.expanduser("~/.local/bin/herdr"), *a], capture_output=True, text=True, timeout=timeout).stdout
-    except Exception:
+    """Run the herdr CLI; return stdout ('' on any error, with the reason in HERDR_ERR). Tests replace this."""
+    global HERDR_ERR
+    exe = os.environ.get("HERDR_BIN") or os.path.expanduser("~/.local/bin/herdr")
+    if not os.path.exists(exe):
+        HERDR_ERR = f"no herdr at {exe} on {os.uname().nodename.split('.')[0]}"
         return ""
+    try:
+        r = subprocess.run([exe, *a], capture_output=True, text=True, timeout=timeout)
+    except Exception as e:
+        HERDR_ERR = f"{type(e).__name__}: {e}"
+        return ""
+    if r.returncode != 0:
+        HERDR_ERR = f"exit {r.returncode}: " + " ".join((r.stderr or r.stdout or "").split())[:200]
+    return r.stdout
+
+
+def tab_create_failed():
+    """The failure text for `herdr tab create`, with herdr's own reason. Starts as FRESH_CERTAIN_FAIL expects."""
+    return "herdr tab create failed" + (f" ({HERDR_ERR})" if HERDR_ERR else "")
 
 
 def log_line(msg):
@@ -2314,6 +2331,8 @@ def polar_trust_card(label, about, title=None, body=None):
 
 
 def herdr_json(*a):
+    global HERDR_ERR
+    HERDR_ERR = ""
     try:
         return json.loads(herdr(*a))["result"]
     except Exception:
@@ -2874,7 +2893,7 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
     res = herdr_json("tab", "create", "--workspace", work_space(), "--cwd", cwd, "--label", "0", "--no-focus")
     tab = (res.get("tab") or {}).get("tab_id")
     if not tab:
-        return False, "herdr tab create failed"
+        return False, tab_create_failed()
     pane = None
     for _ in range(10):
         for p in herdr_json("pane", "list").get("panes", []):
@@ -3579,11 +3598,11 @@ def ci_states(keys, ci_fn=None, ci_ttl=300):
 # session can be live, parked or closed: the session does not park for it. `due` (coord-tick, every 20 s) marks them
 # met and queues each one as a delivery (ref followup:<id>) to the newest session of the handoff chain; `pull` hands
 # it over. Created by a session (`agent-bus followup add`) or by the owner from the approval app.
-# Rules: always ends in one report, 5 deliveries per day, 3 open per session, times in the bus time zone
+# Rules: always ends in one report, 15 deliveries per day, 3 open per session, times in the bus time zone
 # (AGENT_BUS_TZ, default UTC), no initiatives.
 FOLLOWUP_KINDS = ("time", "prod", "ci")
 FOLLOWUP_MAX_OPEN = 3        # open follow-ups per session (a handoff chain is one session)
-FOLLOWUP_DAY_CAP = 5         # deliveries per day; the rest go the next day, from FOLLOWUP_CARRY_HOUR
+FOLLOWUP_DAY_CAP = 15        # deliveries per day; the rest go the next day, from FOLLOWUP_CARRY_HOUR
 FOLLOWUP_CARRY_HOUR = 8
 FOLLOWUP_MAX_DAYS = 60       # a time follow-up at most this far ahead
 FOLLOWUP_EXPIRE_DAYS = 30    # a prod or ci follow-up that is not met in this time expires
@@ -6851,7 +6870,7 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
     res = herdr_json("tab", "create", "--workspace", work_space(), "--cwd", cwd, "--label", label, "--no-focus")
     tab = (res.get("tab") or {}).get("tab_id")
     if not tab:
-        return False, "herdr tab create failed"
+        return False, tab_create_failed()
     pane = None
     for _ in range(10):
         for p in herdr_json("pane", "list").get("panes", []):

@@ -220,12 +220,15 @@ class Followups(unittest.TestCase):
         self.assertEqual(refs, {f"followup:{p['id']}": "s3", f"followup:{q['id']}": "s4"})
 
     def test_daily_cap_moves_the_rest_to_next_day_from_8(self):
-        for i, sid in enumerate(("s1", "s1", "s1", "s3", "s3", "s3", "s4")):
+        cap = self.bus.FOLLOWUP_DAY_CAP
+        for i in range(cap + 2):
+            sid = f"s{10 + i}"
+            self.session(sid)
             self.add(sid, f"+{60 + i}m", f"tarea {sid}")
         self.at("2026-11-25T20:00:00Z")
-        self.assertEqual(self.bus.due(self.c, followups=""), 5)
+        self.assertEqual(self.bus.due(self.c, followups=""), cap)
         states = [r["state"] for r in self.bus.followup_list(self.c, all_=True)]
-        self.assertEqual(sorted(states), ["delivered"] * 5 + ["met"] * 2)
+        self.assertEqual(sorted(states), ["delivered"] * cap + ["met"] * 2)
         self.at("2026-11-26T05:00:00Z")  # 23:00 local: still the same day, cap reached
         self.assertEqual(self.bus.due(self.c, followups=""), 0)
         self.at("2026-11-26T13:00:00Z")  # 07:00 local next day: held ones wait for 08:00
@@ -233,7 +236,7 @@ class Followups(unittest.TestCase):
         self.at("2026-11-26T14:00:00Z")  # 08:00 local
         self.assertEqual(self.bus.due(self.c, followups=""), 2)
         held = self.deliveries()[-1]["text"]
-        self.assertIn("daily cap of 5", held)
+        self.assertIn(f"daily cap of {cap}", held)
         self.assertIn("It was due on 25-nov 14:00", held)
 
     def test_unmet_prod_followup_expires_after_30_days(self):
