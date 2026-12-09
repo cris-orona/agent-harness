@@ -2943,6 +2943,9 @@ def item_command(c, args, pos):
             raise ItemError(f"no initiative `{slug}`.")
         rows = item_rows(c, slug, all_="--all" in args)
         if "--json" in args:
+            marks = starter_item_marks(c)
+            for d in rows:
+                d["starter"] = marks.get(d["id"])  # today's automatic start: "started", "noresult" or None
             return 0, {"slug": slug, "stats": initiative_item_stats(c, slug), "items": rows}, None
         for d in rows:
             d["holder"] = (d["holder"] or "")[:8]
@@ -3035,6 +3038,441 @@ def free_items_of_session(c, sid):
         return out
     except sqlite3.Error:  # an older server has no items
         return []
+
+
+# ---- starter --------------------------------------------------------------------------------------------------
+# `agent-bus starter tick` starts one new session on server for the first free item of an initiative that has no
+# live session (owner, 2026-12-07). Guards: the switch in starter.json (off by default), the router host only, the
+# weekly limit of the live Claude account and a number of starts for each day (AGENT_BUS_TZ). Events: starter-start (the
+# session id of the new session; written before the spawn, so it counts also when the spawn fails), then one
+# closing event: starter-fail, starter-result or starter-noresult. starter-switch logs `starter on|off`.
+STARTER_DEFAULTS = {"on": False, "max_per_day": 5, "weekly_stop_pct": 85}
+STARTER_USAGE_MAX_AGE_S = 2 * 3600  # an older usage reading is «unknown»
+STARTER_CLOSE = ("starter-fail", "starter-result", "starter-noresult")
+STARTER_BLOCK_TEXT = {"off": "apagado", "host": "este equipo no es el del router", "daily": "límite del día",
+                      "weekly": "límite de uso semanal",
+                      "weekly-unknown": "no pude leer el límite semanal: no arranco",
+                      "unregistered": "hoy una sesión arrancada no se registró: no arranco más hoy"}
+
+
+def config_dir():
+    """The agent-bus config folder: env AGENT_BUS_CONFIG_DIR (tests), else ~/.config/agent-bus."""
+    return os.environ.get("AGENT_BUS_CONFIG_DIR") or os.path.expanduser("~/.config/agent-bus")
+
+
+def starter_file():
+    return os.path.join(config_dir(), "starter.json")
+
+
+def _starter_raw():
+    try:
+        with open(starter_file()) as fh:
+            raw = json.load(fh)
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def starter_settings():
+    """{on, max_per_day, weekly_stop_pct}: the file values, the defaults for a missing file or a bad value.
+    on: only the JSON true. max_per_day: an int in 0..20. weekly_stop_pct: an int or a float in 1..100."""
+    raw, d = _starter_raw(), dict(STARTER_DEFAULTS)
+    d["on"] = raw.get("on") is True
+    v = raw.get("max_per_day")
+    if type(v) is int and 0 <= v <= 20:
+        d["max_per_day"] = v
+    v = raw.get("weekly_stop_pct")
+    if type(v) in (int, float) and 1 <= v <= 100:  # NaN and Infinity fail the range
+        d["weekly_stop_pct"] = v
+    return d
+
+
+def starter_switch(c, on, by=""):
+    """`starter on|off`: the only writer of the switch. Keeps the other keys of the file; logs starter-switch."""
+    raw = _starter_raw()
+    raw["on"] = bool(on)
+    os.makedirs(config_dir(), exist_ok=True)
+    tmp = starter_file() + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(raw, fh, indent=1)
+    os.replace(tmp, starter_file())
+    with c:
+        event(c, by or "", "starter-switch", {"on": bool(on)})
+
+
+def usage_file():
+    """claude-account's usage cache: env AGENT_BUS_USAGE_FILE (tests), else the file in ~/.agent-profiles."""
+    return os.environ.get("AGENT_BUS_USAGE_FILE") or os.path.expanduser("~/.agent-profiles/claude-logins/.usage.json")
+
+
+def starter_weekly_pct(now_s=None):
+    """The seven-day percent of the live Claude account, or None («unknown»): no file, a damaged file, no live
+    account, a reading older than STARTER_USAGE_MAX_AGE_S, or a window that has reset since the reading."""
+    now_s = now_s or time.time()
+    try:
+        with open(usage_file()) as fh:
+            data = json.load(fh)
+        live = data["live"]
+        w = data["accounts"][live["name"]]["seven_day"]
+        pct, at = w["pct"], w.get("at") or live.get("at")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    num = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)  # noqa: E731
+    if not num(pct) or not num(at) or now_s - at > STARTER_USAGE_MAX_AGE_S:
+        return None
+    if num(w.get("resets")) and w["resets"] < now_s:
+        return None
+    return pct
+
+
+def starter_day_start(days_back=0):
+    """UTC text of the midnight (in AGENT_BUS_TZ) that starts today (days_back=0) or an earlier day."""
+    d = datetime.now(bus_tz()).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days_back)
+    return utc_iso(d)
+
+
+def starter_starts(c, since):
+    """The starter-start events since `since`, oldest first: their data with `at` and `session_id`."""
+    out = []
+    for r in c.execute("SELECT at, session_id, data FROM events WHERE type='starter-start' AND at>=? ORDER BY at, rowid",
+                       (since,)).fetchall():
+        try:
+            d = json.loads(r["data"] or "{}")
+        except ValueError:
+            d = {}
+        if isinstance(d, dict):
+            d.update(at=r["at"], session_id=r["session_id"])
+            out.append(d)
+    return out
+
+
+def starter_closed(c, s):
+    """The closing event type of the started session `s`, or None while it is open."""
+    r = c.execute("SELECT type FROM events WHERE session_id=? AND type IN (?,?,?) ORDER BY rowid DESC LIMIT 1",
+                  (s, *STARTER_CLOSE)).fetchone()
+    return r["type"] if r else None
+
+
+def starter_session_row(c, s):
+    return c.execute("SELECT * FROM sessions WHERE session_id=?", (s,)).fetchone()
+
+
+def starter_session_runs(row):
+    """A started session still works: live by session_alive and not parked."""
+    return bool(row) and not row["parked_at"] and session_alive(row)
+
+
+STARTER_REGISTER_S = 600  # a started session with no SessionStart this long after its start never registered
+
+
+def starter_tmux_name(s):
+    """The tmux name of the started session `s` (starter_start and starter_spawn use it)."""
+    return "task-w" + s[:8]
+
+
+def starter_kill_tmux(name, s):
+    """Kill the one server tmux session with exactly this name: a starter name, task-w<id8>, and the name of the
+    started session `s`. Tests replace it."""
+    if not re.fullmatch(r"task-w[0-9a-f]{8}", name or "") or name != starter_tmux_name(s or ""):
+        return False
+    return ssh(f"{SERVER_TMUX} kill-session -t ={name}", timeout=STARTER_SSH_CHECK_S)[0] == 0
+
+
+def starter_never_registered(c, st, row):
+    """True when the started session never ran its SessionStart hook: no «start» event, last_seen not after the
+    starter-start event (item_take touches the row after its insert; the event comes after item_take), not ended or
+    parked, and its start is older than STARTER_REGISTER_S."""
+    if not row or row["ended_at"] or row["parked_at"] or (row["last_seen"] or "") > (st.get("at") or ""):
+        return False
+    if c.execute("SELECT 1 FROM events WHERE session_id=? AND type='start' LIMIT 1", (row["session_id"],)).fetchone():
+        return False
+    return (st.get("at") or "") < ago_s(STARTER_REGISTER_S)
+
+
+def starter_close(c):
+    """Rule «no result»: each start of the last LIVE_DAYS with no closing event, whose session ended or parked (or
+    never registered: its tmux is killed and its row ended), gets one event. starter-result when the item is done or
+    dropped, has a wait, or has a holder that is not the started session; an edit or a move by someone else is not
+    a result. Else starter-noresult, and the item is free again (open, no holder; not started again today)."""
+    out = []
+    for st in starter_starts(c, ago(LIVE_DAYS)):
+        s = st["session_id"]
+        if starter_closed(c, s):
+            continue
+        row = starter_session_row(c, s)
+        lost = starter_never_registered(c, st, row)
+        if not lost and starter_session_runs(row):
+            continue
+        if lost:
+            try:
+                starter_kill_tmux(st.get("tmux") or "", s)
+            except Exception as e:  # noqa: BLE001 - the close goes on; the tmux may be gone already
+                log_line(f"starter: kill {st.get('tmux')}: {e}")
+        it = c.execute("SELECT * FROM initiative_items WHERE id=?", (st.get("item"),)).fetchone()
+        holder = (it["holder"] or "") if it else ""
+        changed = not it or it["state"] in ("done", "dropped") or bool(it["wait_kind"]) or holder not in ("", s)
+        typ = "starter-result" if changed else "starter-noresult"
+        data = {"slug": st.get("slug"), "item": st.get("item"), "start_at": st["at"]}
+        with c:
+            if lost:
+                t = now()
+                c.execute("UPDATE sessions SET ended_at=? WHERE session_id=?", (t, s))
+                c.execute("UPDATE claims SET released_at=? WHERE session_id=? AND released_at IS NULL", (t, s))
+            if typ == "starter-noresult":
+                try:
+                    item_write(c, it["id"], "starter", guard=(["open", "doing"], holder), holder="", state="open")
+                except ItemError:  # someone took it meanwhile: that is a change
+                    typ = "starter-result"
+            if typ == "starter-noresult" and lost:
+                data["reason"] = "never-registered"
+            event(c, s, typ, data)
+        out.append({"type": typ, "slug": st.get("slug"), "item": st.get("item"), "session": s})
+    return out
+
+
+def starter_candidate(c):
+    """(initiative dict, item dict) that the next start takes, or None. Initiatives in initiative_list order, not
+    paused or done; skip one with a live session (initiative_list `live`: not ended, not parked, seen in LIVE_DAYS)
+    or with an open started session that still works; take its first free item with no start today."""
+    today = {st.get("item") for st in starter_starts(c, starter_day_start())}
+    recent = [st for st in starter_starts(c, ago(LIVE_DAYS)) if not starter_closed(c, st["session_id"])]
+    for d in initiative_list(c):
+        if d.get("state") in ("paused", "done", "closed") or d["live"]:
+            continue
+        if any(st.get("slug") == d["slug"] and starter_session_runs(starter_session_row(c, st["session_id"]))
+               for st in recent):
+            continue
+        for it in item_rows(c, d["slug"], all_=False):
+            if it["who"] == "free" and it["id"] not in today:
+                return d, it
+    return None
+
+
+def starter_dir(c, slug):
+    """The folder of a started session. The bus keeps no folder for an initiative, so it is always ~/work (the
+    default of server_start_dir: trusted, never the home folder)."""
+    return os.path.join(os.path.expanduser("~"), "work")
+
+
+def starter_prompt(ini, it):
+    slug, iid = ini["slug"], it["id"]
+    ref = f" (ref {it['ref']})" if it.get("ref") else ""
+    lines = [f"Automatic start by the agent-bus starter. Initiative: `{slug}` ({ini.get('title') or slug}).",
+             f"Your item: {iid} «{it['title']}»{ref}.",
+             f"First run `agent-bus initiative show {slug}` and `agent-bus initiative items {slug}`.",
+             f"You hold item {iid}. When it is done, run `agent-bus initiative item done {iid}`.",
+             f"If it needs a person or the owner, write the wait on the item with `agent-bus initiative item wait {iid} "
+             f"--on \"<who>\" --kind person|owner` and take the next free item (`agent-bus initiative item take <id>`)."]
+    if it.get("lane") == "large":
+        lines.append("This is large work: publish the design page first, send its card, build as a draft PR, and "
+                     "never merge before the owner approves the page.")
+    lines.append("Finish with one `polar report` in Spanish; line 1 is `Resultado:`.")
+    return "\n".join(lines)
+
+
+STARTER_SETTLE_S = 3  # s after the tmux start: the session must still be there
+# ssh time limits of one spawn: test -x 5 + new-session 15 + settle 3 + has-session 5 = 28 s at worst, inside the
+# 45 s that server-tasks gives the whole tick (STARTER_TIMEOUT); a kill of a lost session in the same tick: 5 s each
+STARTER_SSH_CHECK_S, STARTER_SSH_NEW_S = 5, 15
+
+
+def starter_sleep(s):
+    time.sleep(s)  # tests replace it
+
+
+def starter_spawn(c, new, text, cwd):
+    """The one place that starts a session for the starter: a detached tmux on server (here when this is
+    server), as handoff_spawn_remote, with no Herdr tab, card or DM. Returns (ok, message). Env
+    AGENT_BUS_STARTER_DRY=1: log the command and return (False, "dry run: …") with no spawn. Tests replace it."""
+    import shlex
+    name = starter_tmux_name(new)
+    work = os.path.join(os.path.expanduser("~"), "work")
+    if not cwd or os.path.realpath(cwd) == os.path.realpath(work):
+        cdir = '"$HOME/work"'
+    else:
+        cdir = server_start_dir(cwd)[0]
+    mflag = start_flag(c, new, text)
+    inner = ('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin" POLAR_SESSION_ID=%s '
+             '"$HOME/.local/bin/claude" --no-chrome --session-id %s %s%s') % (new, new, mflag, shlex.quote(text))
+    cmd = f"{SERVER_TMUX} new-session -d -s {name} -c {cdir} {shlex.quote(inner)}"
+    if os.environ.get("AGENT_BUS_STARTER_DRY") == "1":
+        log_line("starter dry run: " + cmd)
+        return False, "dry run: " + cmd
+    if ssh('test -x "$HOME/.local/bin/claude"', timeout=STARTER_SSH_CHECK_S)[0] != 0:
+        return False, "claude is not executable on server (or ssh failed)"
+    rc, _ = ssh(cmd, timeout=STARTER_SSH_NEW_S)
+    if rc != 0:
+        return False, "ssh/tmux failed on server"
+    starter_sleep(STARTER_SETTLE_S)
+    if ssh(f"{SERVER_TMUX} has-session -t ={name}", timeout=STARTER_SSH_CHECK_S)[0] != 0:
+        return False, f"tmux session {name} was gone {STARTER_SETTLE_S} s after its start"
+    return True, name
+
+
+def starter_start(c, ini, it):
+    """Insert the session row, make it the holder of the item (item_take, which also joins the initiative), log
+    starter-start, then spawn. A failed spawn releases the item, closes the row and logs starter-fail; the start
+    still counts for the day. Returns {slug, item, session, tmux} or None."""
+    new, t = str(uuid.uuid4()), now()
+    cwd, name = starter_dir(c, ini["slug"]), starter_tmux_name(new)
+    with c:
+        c.execute("INSERT INTO sessions(session_id, pane, cwd, branch, repo, title, started_at, last_seen, host, tmux) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?)", (new, "", cwd, "", "", ("Arranque: " + it["title"])[:80], t, t,
+                                                    SERVER_LABEL, name))
+    try:
+        item_take(c, it["id"], new)
+    except ItemError as e:  # taken meanwhile: no start, nothing counts
+        with c:
+            c.execute("DELETE FROM sessions WHERE session_id=?", (new,))
+        log_line(f"starter: item {it['id']} not taken ({e})")
+        return None
+    taken = c.execute("SELECT updated_at FROM initiative_items WHERE id=?", (it["id"],)).fetchone()["updated_at"]
+    with c:
+        event(c, new, "starter-start", {"slug": ini["slug"], "item": it["id"], "title": it["title"], "cwd": cwd,
+                                        "tmux": name, "taken_at": taken})
+    try:
+        ok, msg = starter_spawn(c, new, starter_prompt(ini, it), cwd)
+    except Exception as e:  # noqa: BLE001 - a broken spawn must not loop
+        ok, msg = False, f"{type(e).__name__}: {e}"
+    if not ok:
+        t2 = now()
+        with c:
+            try:
+                item_write(c, it["id"], "starter", guard=(["open", "doing"], new), holder="", state="open")
+            except ItemError:
+                pass
+            c.execute("UPDATE sessions SET ended_at=? WHERE session_id=?", (t2, new))
+            c.execute("UPDATE claims SET released_at=? WHERE session_id=? AND released_at IS NULL", (t2, new))
+            event(c, new, "starter-fail", {"slug": ini["slug"], "item": it["id"], "why": str(msg)[:2000]})
+        log_line(f"starter: {ini['slug']} item {it['id']} -> {new[:8]} failed: {str(msg)[:200]}")
+        return None
+    log_line(f"starter: {ini['slug']} item {it['id']} -> {new[:8]} in {name}")
+    return {"slug": ini["slug"], "item": it["id"], "session": new, "tmux": name}
+
+
+def starter_unregistered_today(c):
+    """True when a started session was closed as never registered since the midnight (AGENT_BUS_TZ) of today."""
+    for r in c.execute("SELECT data FROM events WHERE type='starter-noresult' AND at>=?", (starter_day_start(),)):
+        try:
+            if (json.loads(r["data"] or "{}") or {}).get("reason") == "never-registered":
+                return True
+        except (ValueError, AttributeError):
+            continue
+    return False
+
+
+def starter_gate(c, cfg, pct):
+    """None when a tick may work, else why not: off, host, weekly-unknown (no usage reading: fail closed), weekly,
+    or unregistered (a start of today never registered: no more starts until the next midnight)."""
+    if not cfg["on"]:
+        return "off"
+    if not runs_here(router_host()):
+        return "host"
+    if pct is None:
+        return "weekly-unknown"
+    if pct >= cfg["weekly_stop_pct"]:
+        return "weekly"
+    if starter_unregistered_today(c):
+        return "unregistered"
+    return None
+
+
+def starter_lock_path():
+    return os.path.join(state_dir(), "starter.lock")
+
+
+def starter_tick(c):
+    """One tick under a non-blocking lock (a second tick meanwhile: blocked_by «busy», only in this output). Not the
+    router host: nothing. Else the «no result» closing always (also off or over a limit), then the switch and the
+    weekly guard, the daily number, and at most one start. Returns {started, closed, blocked_by}."""
+    import fcntl
+    res = {"started": None, "closed": [], "blocked_by": None}
+    if not runs_here(router_host()):
+        res["blocked_by"] = "host"
+        return res
+    with open(starter_lock_path(), "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            res["blocked_by"] = "busy"
+            return res
+        res["closed"] = starter_close(c)
+        cfg = starter_settings()
+        res["blocked_by"] = starter_gate(c, cfg, starter_weekly_pct())
+        if res["blocked_by"]:
+            return res
+        if len(starter_starts(c, starter_day_start())) >= cfg["max_per_day"]:
+            res["blocked_by"] = "daily"
+            return res
+        cand = starter_candidate(c)
+        if cand:
+            res["started"] = starter_start(c, *cand)
+        return res
+
+
+def starter_status(c):
+    cfg, pct = starter_settings(), starter_weekly_pct()
+    n = len(starter_starts(c, starter_day_start()))
+    blocked = starter_gate(c, cfg, pct) or ("daily" if n >= cfg["max_per_day"] else None)
+    r = c.execute("SELECT at, session_id, data FROM events WHERE type='starter-start' ORDER BY at DESC, rowid DESC "
+                  "LIMIT 1").fetchone()
+    last = None
+    if r:
+        try:
+            d = json.loads(r["data"] or "{}")
+        except ValueError:
+            d = {}
+        last = {"at": r["at"], "slug": d.get("slug"), "item": d.get("item"), "session": (r["session_id"] or "")[:8]}
+    cand = None if blocked else starter_candidate(c)
+    return {"on": cfg["on"], "max_per_day": cfg["max_per_day"], "starts_today": n, "weekly_pct": pct,
+            "weekly_stop_pct": cfg["weekly_stop_pct"], "blocked_by": blocked, "last_start": last,
+            "next": {"slug": cand[0]["slug"], "item": cand[1]["id"], "title": cand[1]["title"]} if cand else None}
+
+
+STARTER_REMOTE_FAIL = "No pude llegar a server: el arranque automático no cambió."
+STARTER_NOT_ROUTER = ("Este equipo no es el del router: el arranque automático no cambió. Su estado está en "
+                      "server.")
+
+
+def starter_remote_cli(argv):
+    """`starter on|off|status` on a host that is not the router host: run it on server with ssh() and print its
+    output; never touch the local file. Return the exit code of the remote command (its stdout and stderr pass
+    through), or 1 with STARTER_REMOTE_FAIL when ssh itself fails."""
+    import shlex
+    if router_host() != SERVER_LABEL or bus_role() == "server":  # ssh() reaches only server
+        print(STARTER_REMOTE_FAIL, file=sys.stderr)
+        return 1
+    rc, out, err = ssh('"$HOME/.local/bin/agent-bus" ' + " ".join(shlex.quote(a) for a in argv), full=True)
+    if rc is None or rc == 255:  # ssh itself failed: no link, a timeout or a connect error
+        print(STARTER_REMOTE_FAIL, file=sys.stderr)
+        return 1
+    sys.stdout.write(out or "")
+    sys.stderr.write(err or "")
+    return rc
+
+
+def starter_status_text(st):
+    pct = "desconocido" if st["weekly_pct"] is None else f"{round(st['weekly_pct'])} %"
+    parts = [f"Arranque automático: {'encendido' if st['on'] else 'apagado'}",
+             f"hoy {st['starts_today']} de {st['max_per_day']:g}", f"uso semanal {pct}"]
+    if st["blocked_by"] and st["blocked_by"] != "off":
+        parts.append("detenido: " + STARTER_BLOCK_TEXT.get(st["blocked_by"], st["blocked_by"]))
+    if st["next"]:
+        parts.append(f"siguiente: {st['next']['slug']} #{st['next']['item']}")
+    return " · ".join(parts)
+
+
+def starter_item_marks(c):
+    """{item id: "started" | "noresult"} for the starts of today (a failed spawn gives no mark)."""
+    marks = {}
+    try:
+        for st in starter_starts(c, starter_day_start()):
+            typ = starter_closed(c, st["session_id"])
+            if typ != "starter-fail":
+                marks[st.get("item")] = "noresult" if typ == "starter-noresult" else "started"
+    except sqlite3.Error:
+        pass
+    return marks
 
 
 AUTO_PARK_DELAY = 2  # s. park --auto: no turn has to end first, and a short delay leaves the owner no time to type
@@ -4375,15 +4813,16 @@ def deliver_tmux(name, text, stash=False):
     return run_deliver([herdr_deliver_bin(), *(["--stash"] if stash else []), "--tmux", name, "-"], text)
 
 
-def ssh(cmd, timeout=40):
-    """Run a command on server (here when this is server). Return (exit code, stdout). Tests replace this."""
+def ssh(cmd, timeout=40, full=False):
+    """Run a command on server (here when this is server). Return (exit code, stdout). Tests replace this.
+    full=True: (exit code, stdout, stderr), and exit code None when ssh did not run or timed out."""
     try:
         argv = (["/bin/sh", "-c", cmd] if bus_role() == "server" else
                 ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", SERVER_HOST, cmd])
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-        return p.returncode, p.stdout
-    except Exception:
-        return 1, ""
+        return (p.returncode, p.stdout, p.stderr) if full else (p.returncode, p.stdout)
+    except Exception as e:
+        return (None, "", str(e)) if full else (1, "")
 
 
 def wait_summary(w):
@@ -10111,6 +10550,29 @@ def cli(argv):
             sys.exit(code)
         else:
             sys.exit("usage: agent-bus initiative set|join|note|show|deliver <slug> …; initiative item add|take|wait|unblock|release|done|drop|reopen|edit|move …; initiative items <slug>")
+    elif cmd == "starter":
+        sub = pos[0] if pos else "status"
+        if sub == "tick":
+            res = starter_tick(c)
+            if "--json" in args:
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                lines = [f"closed {x['slug']} item {x['item']} {x['session'][:8]}: {x['type']}" for x in res["closed"]]
+                s = res["started"]
+                lines.append(f"started {s['slug']} item {s['item']} -> {s['session'][:8]} in {s['tmux']}" if s else
+                             f"nothing started ({res['blocked_by']})" if res["blocked_by"] else "nothing started")
+                print("\n".join(lines))
+        elif sub in ("on", "off", "status") and not runs_here(router_host()):  # main sends these to server
+            print(STARTER_NOT_ROUTER, file=sys.stderr)
+            sys.exit(1)
+        elif sub in ("on", "off"):
+            starter_switch(c, sub == "on", flag(args, "--session") or "")
+            print(starter_status_text(starter_status(c)))
+        elif sub == "status":
+            st = starter_status(c)
+            print(json.dumps(st, ensure_ascii=False) if "--json" in args else starter_status_text(st))
+        else:
+            sys.exit("usage: agent-bus starter tick|on|off|status [--json]")
     elif cmd == "name":
         sid = resolve_session(c, pos[0])
         new_name = flag(args, "--set")
@@ -10380,6 +10842,14 @@ def main():
     if sys.argv[1] == "router-host":  # a file read: no bus link, works offline
         print(router_host())
         return
+    if sys.argv[1:2] == ["starter"] and not runs_here(router_host()):  # no bus link, never the local file
+        sub = positional(sys.argv[2:])[:1]  # as cli: flags may come before the subcommand
+        if sub == ["tick"]:  # called often: a cheap exit
+            print(json.dumps({"started": None, "closed": [], "blocked_by": "host"}) if "--json" in sys.argv[2:] else
+                  "nothing started (host)")
+            return
+        if sub in (["on"], ["off"], ["status"], []):
+            sys.exit(starter_remote_cli(sys.argv[1:]))
     try:
         if bus_role() == "client":
             client_cli(sys.argv[1:])
