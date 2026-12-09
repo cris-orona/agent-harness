@@ -6976,6 +6976,19 @@ class FreshWakeTest(BusBase):
         self.assertEqual([c for c in self.cmds if 'new-session' in c], [])
         self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='fresh_wake'").fetchone()[0], 0)
 
+    def test_task_model_tier_precedence(self):
+        """env > hard marker > tier routine (sonnet) > opus. An unknown tier or build is the default."""
+        self.assertEqual(bus.task_model('x', tier='routine'), 'sonnet')
+        self.assertEqual(bus.task_model('x', tier='Routine'), 'sonnet')
+        for t in ('build', '', None, 'huge'):
+            self.assertEqual(bus.task_model('x', tier=t), 'opus', t)
+        self.assertEqual(bus.task_model('x [fable]', tier='routine'), 'fable')
+        self.assertEqual(bus.task_model('x', use_env=False, tier='routine'), 'sonnet')
+        os.environ['AGENT_TASK_MODEL'] = 'opus'
+        self.assertEqual(bus.task_model('x', tier='routine'), 'opus')
+        os.environ['AGENT_TASK_MODEL'] = ''
+        self.assertEqual(bus.task_model('x', tier='routine'), '')
+
     def test_task_model(self):
         self.assertEqual(bus.task_model('plain'), 'opus')
         self.assertEqual(bus.task_model(''), 'opus')
@@ -7447,6 +7460,14 @@ class FreshWakeTest(BusBase):
         self.assertEqual(bus.successor_model(self.c, A, 'x'), ('claude-fable-5-2', 'claude-fable-5-2'))
         self.assertEqual(self.models(), ['claude-fable-5-2'])
 
+    def test_a_sonnet_session_hands_off_on_sonnet(self):
+        """A routine task starts on sonnet; its handoff or fresh wake keeps sonnet, not the opus rule."""
+        bus._FULL.clear(); bus._FULL['fable'] = False
+        bus.start_flag(self.c, A, 'plain', 'routine')
+        self.assertEqual(bus.successor_model(self.c, A, 'plain'), ('sonnet', 'sonnet'))
+        self.say(A, ('claude-sonnet-5-5', {}))
+        self.assertEqual(bus.successor_model(self.c, A, 'plain'), ('sonnet', 'sonnet'))  # same family: the alias stays
+
     def test_no_transcript_model_keeps_the_old_fallback(self):
         self.assertEqual(bus.successor_model(self.c, A, 'x'), ('opus', 'opus'))
         self.assertEqual(bus.successor_model(self.c, A, 'x [fable]'), ('fable', 'fable'))
@@ -7645,6 +7666,26 @@ class FreshWakeTest(BusBase):
             sid = f'SF2{i}'
             self.assertEqual(bus.start_flag(self.c, sid, text), '--model fable ')
             self.assertEqual(self.last_model(sid), {'model': 'fable'})
+
+    def test_start_flag_tier_routine_starts_on_sonnet_and_records_it(self):
+        bus._FULL.clear(); bus._FULL['fable'] = True  # the Fable limit does not touch sonnet
+        self.assertEqual(bus.start_flag(self.c, 'SFT1', 'plain', 'routine'), '--model sonnet ')
+        self.assertEqual(self.last_model('SFT1'), {'model': 'sonnet'})
+        self.assertEqual(bus.start_flag(self.c, 'SFT2', 'plain', 'build'), '--model opus ')
+        self.assertEqual(bus.start_flag(self.c, 'SFT3', 'plain'), '--model opus ')
+        self.assertEqual(bus.start_flag(self.c, 'SFT4', '[fable] x', 'routine'), '--model opus ')  # fable at its limit
+        self.assertEqual(self.last_model('SFT4'), {'model': 'fable', 'ran': 'opus'})
+        self.assertEqual(bus.open_model('sonnet'), 'sonnet')
+
+    def test_start_flag_cli_tier_and_an_old_caller(self):
+        env = {k: v for k, v in os.environ.items() if k != 'AGENT_TASK_MODEL'}
+        out = lambda *a: subprocess.run([sys.executable, str(PATH), 'start-flag', *a], capture_output=True, text=True,
+                                         env=env, timeout=20).stdout
+        self.assertEqual(out('--text=x', '--tier', 'routine'), '--model sonnet\n')
+        self.assertEqual(out('--text=x', '--tier=routine'), '--model sonnet\n')
+        self.assertEqual(out('--text=x', '--tier', 'build'), '--model opus\n')
+        self.assertEqual(out('--text=x'), '--model opus\n')  # a caller that does not know the option
+        self.assertEqual(out('--text=x', '--tier', 'nonsense'), '--model opus\n')
 
     def test_start_flag_at_the_fable_limit_starts_on_opus_and_records_fable(self):
         bus._FULL.clear(); bus._FULL['fable'] = True

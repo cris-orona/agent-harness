@@ -59,7 +59,7 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus meet <kind> <key> --summary TEXT [--session ID] [--add]   (--add: also for a parked session with no such wait)
   agent-bus session SESSION   (one session row as JSON, with `model`: its recorded model)
   agent-bus resume-flag SESSION   (prints the `--model M` a claude --resume of it gets; an empty line: none)
-  agent-bus start-flag [--session ID] --text=<task text>   (prints the `--model M` a NEW session of this task gets
+  agent-bus start-flag [--session ID] [--tier routine|build] --text=<task text>   (routine: sonnet; prints the `--model M` a NEW session of this task gets
       and records the choice for ID; an empty line: none; other launchers ask it)
   agent-bus meet task <taskid> --summary TEXT --session ID --add   (Polar task for a parked session; then wake)
   agent-bus handoff --note-file - [--about "<line>"] [--allow-dirty]   (long session: continue as a NEW session from the note)
@@ -165,16 +165,22 @@ FRESH_AFTER_S = int(os.environ.get("AGENT_BUS_FRESH_AFTER_S", "3600") or 0)
 CLEAR_WINDOW_S = 300  # a /clear's SessionEnd and the new SessionStart come seconds apart
 
 
-def task_model(text="", use_env=True):
+TIER_ROUTINE = "routine"  # the router's answer for a task that is not a build (Polar `tier`): it starts on sonnet
+
+
+def task_model(text="", use_env=True, tier=None):
     """The model of a session the harness starts. Env AGENT_TASK_MODEL wins (empty: no --model flag). Else fable
-    for a hard task (marker [difícil], [dificil] or [fable] in `text`), else opus. The only copy of
+    for a hard task (marker [difícil], [dificil] or [fable] in `text`), else sonnet when the router triaged the
+    task as `tier` routine, else opus (tier build, no tier or an unknown tier). The only copy of
     the rule: other tools ask `start-flag`.
     use_env False: only the rule (the choice that is recorded for the session, see record_model)."""
     env = os.environ.get("AGENT_TASK_MODEL") if use_env else None
     if env is not None:
         return env.strip()
     low = (text or "").lower()
-    return "fable" if any(m in low for m in ("[difícil]", "[dificil]", "[fable]")) else "opus"
+    if any(m in low for m in ("[difícil]", "[dificil]", "[fable]")):
+        return "fable"
+    return "sonnet" if (tier or "").strip().lower() == TIER_ROUTINE else "opus"
 
 
 _FULL = {}
@@ -352,17 +358,17 @@ def resume_flag(c, sid):
     return flag_of(rec) if was else ""
 
 
-def start_flag(c, sid, text=""):
+def start_flag(c, sid, text="", tier=None):
     """`--model <m> ` for a NEW session that starts the task `text`, or "". The one place with the start rule for the
     launchers (a task runner). Env AGENT_TASK_MODEL wins (empty: no flag) and nothing is
     recorded then: a `ran` marker means «Fable at its limit» to resume_flag, so an override must not write one; the
     Stop hook records the model the session really runs. Else task_model on `text`, and Fable at its weekly limit
-    starts on opus (open_model). With `sid` that choice is recorded: the rule's model, with a `ran` marker at the
-    limit. The record is best effort: an error there does not change the flag."""
+    starts on opus (open_model). `tier` routine starts on sonnet (task_model). With `sid` that choice is recorded:
+    the rule's model, with a `ran` marker at the limit. The record is best effort: an error there does not change the flag."""
     env = os.environ.get("AGENT_TASK_MODEL")
     if env is not None:
         return flag_of(env.strip())
-    rec = task_model(text, use_env=False)
+    rec = task_model(text, use_env=False, tier=tier)
     if sid:
         try:
             record_model(c, sid, rec, ran=open_model(rec))
@@ -11115,7 +11121,8 @@ def cli(argv):
             d["handoff_of"] = pos[0]
         print(json.dumps(d))
     elif cmd == "start-flag":  # `--model M` for a new session of the task --text (empty line: none): task launchers
-        print(start_flag(c, (flag(args, "--session") or "").strip(), flag(args, "--text") or "").strip())
+        print(start_flag(c, (flag(args, "--session") or "").strip(), flag(args, "--text") or "",
+                         flag(args, "--tier")).strip())
     elif cmd == "resume-flag":  # `--model M` for a claude --resume of SESSION (empty line: none): used by Polar
         if pos:
             pos[0] = resolve_session(c, pos[0])
