@@ -2908,10 +2908,13 @@ def item_add(c, slug, title, by, lane="small", ref="", source="native", source_r
 def item_holder_move(c, old, new):
     """The session `old` goes on as `new` (handoff, fresh wake, /clear): its unfinished items get `new` as holder.
     Wait fields stay as they are. Call it inside the write that moves the claims and waits. Returns the count."""
-    if not old or old == new:
+    if not old or not new or old == new:
         return 0
-    return c.execute("UPDATE initiative_items SET holder=? WHERE holder=? AND state NOT IN ('done', 'dropped')",
-                     (new, old)).rowcount
+    try:
+        return c.execute("UPDATE initiative_items SET holder=? WHERE holder=? AND state NOT IN ('done', 'dropped')",
+                         (new, old)).rowcount
+    except sqlite3.Error:  # a bus server from before the items table: the handoff itself must still work
+        return 0
 
 
 def item_take(c, iid, sid):
@@ -3212,7 +3215,8 @@ def starter_close(c):
     """Rule «no result»: each start of the last LIVE_DAYS with no closing event, whose session ended or parked (or
     never registered: its tmux is killed and its row ended), gets one event. starter-result when the item is done or
     dropped, has a wait, or has a holder that is not the started session; an edit or a move by someone else is not
-    a result. Else starter-noresult, and the item is free again (open, no holder; not started again today)."""
+    a result. A handoff, fresh wake or /clear of the started session gives the item to its successor: the holder is
+    then not the started session, and that counts as starter-result. Else starter-noresult, and the item is free again (open, no holder; not started again today)."""
     out = []
     for st in starter_starts(c, ago(LIVE_DAYS)):
         s = st["session_id"]

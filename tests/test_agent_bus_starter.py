@@ -419,6 +419,22 @@ class CloseTest(Base):
         it = self.item(a1)
         self.assertEqual((it['state'], it['holder'] or ''), ('open', ''))
 
+    def test_handoff_of_started_session_is_a_result_and_item_follows(self):
+        a1 = self.add('alpha', 'a1')
+        self.set_on(True, max_per_day=1)
+        self.tick()
+        new = self.spawns[0]['sid']
+        succ = 'c' * 8 + '-0000-0000-0000-' + '0' * 12
+        with self.c:
+            bus.item_write(self.c, a1, new, state='doing')
+        code, msg = bus.handoff(self.c, new, 'x', 'n', new_sid=succ, allow_dirty=True, spawn=False)
+        self.assertEqual(code, 0, msg)
+        self.tick()
+        self.assertEqual(len(self.events('starter-result')), 1)
+        self.assertEqual(self.events('starter-noresult'), [])
+        it = self.item(a1)
+        self.assertEqual((it['holder'], it['state']), (succ, 'doing'))
+
     def test_other_holder_is_a_result(self):
         a1 = self.add('alpha', 'a1')
         self.set_on(True, max_per_day=1)

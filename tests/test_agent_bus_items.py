@@ -405,12 +405,38 @@ class HolderFollowsSuccessorTest(Base):
 
     def test_descendant_takes_item_of_ended_parked_ancestor(self):
         i = self.taken()
-        with self.c:  # stranded before the fix: ancestor parked and ended, successor recorded
+        with self.c:  # holder both ended and parked, with a successor: seen after a later re-park of the old id or with a
+        # successor made for a stuck session, not after a normal handoff
             bus.touch(self.c, C)
             self.c.execute('UPDATE sessions SET parked_at=?, ended_at=? WHERE session_id=?', (bus.now(), bus.now(), A))
             self.c.execute('UPDATE sessions SET handoff_from=? WHERE session_id=?', (A, C))
         self.cli('initiative', 'item', 'take', str(i), '--session', C)
         self.assertEqual(self.holder(i), C)
+
+    def test_clear_moves_unfinished_items_to_the_new_id(self):
+        i = self.taken('w', '--waits', 'Alex', '--wait-kind', 'person')
+        before = self.c.execute('SELECT state, waits_on, wait_kind, wait_since FROM initiative_items WHERE id=?',
+                                (i,)).fetchone()
+
+        def start(s, source):
+            bus.hook(json.dumps({'session_id': s, 'hook_event_name': 'SessionStart', 'cwd': self.tmp.name,
+                                 'source': source}), host='server-1', tmux='desk', c=self.c)
+        start(A, 'startup')
+        bus.hook(json.dumps({'session_id': A, 'hook_event_name': 'SessionEnd', 'reason': 'clear'}),
+                 host='server-1', tmux='desk', c=self.c)
+        start(C, 'clear')
+        self.assertEqual(self.holder(i), C)
+        after = self.c.execute('SELECT state, waits_on, wait_kind, wait_since FROM initiative_items WHERE id=?',
+                               (i,)).fetchone()
+        self.assertEqual(tuple(before), tuple(after))
+
+    def test_holder_move_guards_old_server_and_empty_id(self):
+        import sqlite3
+        m = sqlite3.connect(':memory:')
+        self.assertEqual(bus.item_holder_move(m, A, C), 0)  # no initiative_items table: no raise
+        self.assertEqual(bus.item_holder_move(self.c, A, ''), 0)
+        self.assertEqual(bus.item_holder_move(self.c, A, None), 0)
+        self.assertEqual(bus.item_holder_move(self.c, A, A), 0)
 
     def test_unrelated_live_or_parked_holder_still_refuses(self):
         i = self.taken()
