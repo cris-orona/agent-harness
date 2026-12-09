@@ -3762,6 +3762,8 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
         card_sent(c, new, "trust-question-card", polar_trust_card(tab_position(tab) or "0", s["title"] or old[:8]))
     elif got == "question":
         tell_start_question(c, new, f"la pestaña {tab_position(tab) or '0'}", s["title"] or old[:8])
+    elif got == "account":
+        tell_account_move(c, new, s["title"] or old[:8], account_move_dialog(herdr("pane", "read", pane) or ""))
     elif got == "settings":
         tell_settings_error(c, new, f"la pestaña {tab_position(tab) or '0'}", s["title"] or old[:8],
                             screen=herdr("pane", "read", pane) or "")
@@ -5242,6 +5244,8 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
                 about = (wait_rows[0]["about"] if wait_rows else "") or s["title"] or sid[:8]
                 if kind == "trust":
                     card = tell_trust_question(c, sid, about, trust_folder_on_screen(out) or (cwd or ""), name)
+                elif kind == "account":
+                    card = tell_account_move(c, sid, about, account_move_dialog(out), name)
                 else:
                     card = tell_start_question(c, sid, f"una sesión de {SERVER_LABEL}", about, name)
                 show_server_place(c, sid, name, poll)  # the owner answers it there
@@ -6078,7 +6082,7 @@ def wake_prompt(text, cap=1500):
 def claude_ready(out):
     """Claude Code shows its input box. A start question is not «ready»: its select cursor is «❯» too (2026-11-23:
     a resumed session sat 3 hours at such a question and counted as ready). The folder trust question neither."""
-    if start_question(out) or trust_question(out):
+    if start_question(out) or trust_question(out) or account_move_dialog(out):
         return False
     return "❯" in out or "? for shortcuts" in out or "bypass permissions" in out
 
@@ -6139,14 +6143,15 @@ ENTER_AGAIN_S = 10   # s after the command: still sitting unrun at the prompt ->
 
 
 def start_in_pane(pane, cmd, marker, ready_timeout=60, poll=2):
-    """Run `cmd` in a NEW tab's shell and wait for Claude. Return "ready", "trust", "question", "settings" or "none".
+    """Run `cmd` in a NEW tab's shell and wait for Claude. Return "ready", "trust", "question", "account", "settings"
+    or "none".
     A new tab's shell may still be starting: text typed then is echoed, but its Enter can be lost and the command
     sits unrun at the prompt (2026-11-20: a Slack relay to tab 7 never started). So wait for the prompt first, and
     press Enter once more only when the command is still the last thing on the screen (sits_unrun) and no `claude`
     process runs in the pane (pane_claude). A Claude that loads slowly gets no Enter: it could answer a start
     question. A shell prompt with «❯» is not «ready» either.
-    "trust", "question" and "settings": Claude waits at that question or menu (start_screen_kind) on two looks. No
-    key is pressed there."""
+    "trust", "question", "account" and "settings": Claude waits at that question or menu (start_screen_kind) on two
+    looks. No key is pressed there."""
     end = time.time() + min(SHELL_READY_S, ready_timeout)
     while time.time() < end and not (herdr("pane", "read", pane) or "").strip():
         time.sleep(poll)
@@ -6240,6 +6245,7 @@ CARD_RETRY_S = 600                # s before a card that Polar did not take is t
 QUESTION_OPTION = re.compile(r"^[\s│|]*(❯)?\s*(?:\d+\.\s+)?(.*?)[\s│|]*$")
 QUESTION_WORDS = {"trust": "the folder trust question", "question": "a start question",
                   "exit-menu": "the exit menu (background work)",
+                  "account": "the «This session belongs to another account» dialog",
                   "settings": "the «Settings Error» menu (a settings file is broken)"}
 
 
@@ -6254,9 +6260,41 @@ def settings_error_menu(out):
             and ("Files with errors are skipped" in out or "Invalid or malformed JSON" in out))
 
 
+ACCOUNT_MOVE_TITLE = "This session belongs to another account"
+ACCOUNT_MOVE_EXIT = "Exit Claude Code"
+
+
+def account_move_dialog(out):
+    """(started account, logged-in account) when Claude Code 2.1.337 shows «This session belongs to another account»
+    as the open dialog at the BOTTOM of this screen, else None. Either account is '' when its line is not read. A
+    session that started under account X and resumes while the machine is logged in as account Y gets this dialog
+    (2026-12-07). Its cursor row is «❯ Exit Claude Code»: a text typed there, then Enter, would exit Claude. Strict,
+    like limit_menu_rows:
+    - no input box; the last non-blank line is the hint «Enter to confirm · Esc to exit» (_menu_tail);
+    - the title is the last line whose text IS the title, and a row «Exit Claude Code» follows it;
+    - the title is not above a live input box (a quote of the dialog in a message has other lines after its hint).
+    The bus never answers this dialog: it presses no key (the owner gets one card, tell_account_move)."""
+    lines = _menu_tail(out, "exit")
+    if lines is None:
+        return None
+    at = [i for i, l in enumerate(lines) if " ".join(l.strip(MENU_GLYPHS).split()) == ACCOUNT_MOVE_TITLE]
+    if not at:
+        return None
+    body = lines[at[-1] + 1:-1]
+    if not any(QUESTION_OPTION.match(l).group(2) == ACCOUNT_MOVE_EXIT for l in body):
+        return None
+    got = {}
+    for l in body:
+        m = re.match(r"^\s*(Started as|Logged in as)\s+(\S+)\s*$", l)
+        if m:
+            got[m.group(1)] = m.group(2)
+    return got.get("Started as", ""), got.get("Logged in as", "")
+
+
 def question_kind(out):
-    """"trust" or "question" when Claude Code waits at that question on this screen, else None."""
-    return "trust" if trust_question(out) else "question" if start_question(out) else None
+    """"trust", "question" or "account" when Claude Code waits at that question on this screen, else None."""
+    return ("trust" if trust_question(out) else "question" if start_question(out)
+            else "account" if account_move_dialog(out) else None)
 
 
 def start_screen_kind(out):
@@ -6293,10 +6331,11 @@ def limit_menu(out):
 MENU_ROW = re.compile(r"^[\s│|]*(❯)?\s*(\d+)\.\s+(\S.*?)[\s│|]*$")  # a numbered option row, cursor or not
 
 
-def _menu_tail(out):
+def _menu_tail(out, esc="cancel"):
     """The non-blank lines of `out` when it has no input box and its last non-blank line is the hint «Enter to
-    confirm · Esc to cancel». Else None. The hint as the LAST line is what ties a menu to the bottom of the screen: a
-    quoted menu has other lines (the live prompt, a box) after its hint. `tmux capture-pane -p` gives no status bar,
+    confirm · Esc to cancel» (`esc` "exit": «Esc to exit», the hint of the «another account» dialog). Else None. The
+    hint as the LAST line is what ties a menu to the bottom of the screen: a quoted menu has other lines (the live
+    prompt, a box) after its hint. `tmux capture-pane -p` gives no status bar,
     so no line of any kind may follow the hint."""
     out = out or ""
     if has_input_box(out):
@@ -6305,7 +6344,7 @@ def _menu_tail(out):
     if not lines:
         return None
     hint = lines[-1].strip(MENU_GLYPHS).lower()
-    if not (hint.startswith("enter to confirm") and "esc to cancel" in hint):
+    if not (hint.startswith("enter to confirm") and f"esc to {esc}" in hint):
         return None
     return lines
 
@@ -6604,6 +6643,135 @@ def model_limit_sweep(c):
             with c:
                 event(c, row["session_id"] if row else "", "model-switched", {"place": name, "to": "opus"})
     return done
+
+
+# A session that stopped at the limit of an account that is no longer the live one (2026-12-04: four server task
+# sessions sat 3 days at «You've hit your weekly limit» of «alpha»; on 12-05 the live account became «beta»).
+# Nothing told the bus: claude-account watch drops a session that is not live. model_limit_sweep sees only
+# «reached your». old_limit_sweep reads the same screens for «hit your … limit» and, for a session that sits idle
+# there with an old login, inserts the same `refused` event that claude-account sends (hook, StopFailure
+# old_account_limit). refused_restart_sweep then does the rest. Laptop sessions are not scanned: they rely on the
+# continue prompt.
+OLD_LIMIT_LINE = re.compile(r"You've hit your .{0,40}limit")
+OLD_LIMIT_PER_PULL = 3  # sessions that one pull may act on (a key or an event)
+OLD_LIMIT_CHROME_MAX = 4  # non-blank lines under the input box of an idle screen (the status line, the mode line)
+BOX_RULE = re.compile(r"^[\s─━▔]+$")
+
+
+def _box_bounds(lines):
+    """(a, b) of the LAST input box in `lines`: the indexes of its two «────» rules, or None."""
+    rules = [i for i, l in enumerate(lines) if l.strip().startswith("────")]
+    boxes = [(a, b) for a, b in zip(rules, rules[1:])
+             if next((l.strip() for l in lines[a + 1:b] if l.strip()), "").startswith("❯")]
+    return boxes[-1] if boxes else None
+
+
+def old_limit_status_account(out):
+    """The account label that the status line (claude-account statusline) shows under the input box: its first word,
+    when that line has a «%». Else ''."""
+    lines = (out or "").splitlines()
+    box = _box_bounds(lines)
+    for l in lines[box[1] + 1:] if box else []:
+        if l.strip():
+            return l.split()[0] if "%" in l else ""
+    return ""
+
+
+def old_limit_view(out):
+    """"menu", "idle" or None for a server screen that shows a usage limit. Strict: when in doubt, None.
+    "menu": the limit menu is the open menu at the bottom (limit_menu).
+    "idle": all of these hold:
+    - the LAST input box has only a bare «❯» (nothing typed);
+    - the first line above that box, after blank lines, rules and the «/usage-credits …» hint, is the limit line
+      «You've hit your … limit» (it is the last output of the conversation);
+    - no «esc to interrupt» anywhere (a turn runs), no menu hint, no permission words from the limit line down;
+    - at most OLD_LIMIT_CHROME_MAX non-blank lines under the box (the status line and the mode line)."""
+    out = out or ""
+    if limit_menu(out):
+        return "menu"
+    low = out.lower()
+    if "esc to interrupt" in low or "enter to confirm" in low or "esc to cancel" in low:
+        return None
+    lines = out.splitlines()
+    box = _box_bounds(lines)
+    if box is None:
+        return None
+    a, b = box
+    inner = [l.strip() for l in lines[a + 1:b] if l.strip()]
+    if len(inner) != 1 or inner[0].replace("\xa0", " ").strip() != "❯":
+        return None
+    if len([l for l in lines[b + 1:] if l.strip()]) > OLD_LIMIT_CHROME_MAX:
+        return None
+    i = a - 1
+    while i >= 0 and (not lines[i].strip() or BOX_RULE.match(lines[i]) or lines[i].strip().startswith("/usage-credits")):
+        i -= 1
+    if i < 0 or not OLD_LIMIT_LINE.search(lines[i]):
+        return None
+    if any(PERMISSION_MARKS.search(l) for l in lines[i:]):
+        return None
+    return "idle"
+
+
+def old_limit_sweep(c):
+    """server: a session that stopped at a usage limit of an old login gets a `refused` event, so that
+    refused_restart_sweep restarts it. Only when the live account is known, not blocked, and a switch happened.
+    One ssh call finds the tmux sessions whose screen has «hit your … limit» (grep, as model_limit_sweep). Then, for
+    each (at most OLD_LIMIT_PER_PULL acted on per pull):
+    a bus row that is live, a process that started BEFORE the switch (else the live account is at its limit: the
+    router's job) and no `refused` event that refused_restart_sweep can still act on. Then:
+    - the limit menu: Escape (answer_limit_screen: it looks twice); the next pull sees the idle screen;
+    - an idle screen (old_limit_view), the same view on a second capture, and a status line that does not name the
+      live account: insert the event.
+    The release desk is not skipped: refused_restart_sweep restarts it with its own script. Returns report lines."""
+    switch_at, free = account_switch()
+    if not switch_at or not free:
+        return []  # the router acts first; with no free account a restart would stop again
+    rc, out = ssh(f"for s in $({SERVER_TMUX} list-sessions -F '#S' 2>/dev/null); do "
+                  f"{SERVER_TMUX} capture-pane -p -t \"=$s:\" 2>/dev/null | grep -qE 'hit your .{{0,40}}limit' && echo \"$s\"; "
+                  f"done; true")
+    lines, acted = [], 0
+    current = account_state().get("current")
+    for name in (out or "").split() if rc == 0 else []:
+        if acted >= OLD_LIMIT_PER_PULL:
+            break
+        # The database checks come first: they cost no ssh call, and most limit screens fail one of them.
+        s = c.execute("SELECT * FROM sessions WHERE COALESCE(host, 'local')=? AND tmux=? "
+                      "ORDER BY COALESCE(last_seen, started_at) DESC LIMIT 1", (SERVER_LABEL, name)).fetchone()
+        if not s or s["ended_at"] or s["parked_at"]:
+            continue
+        sid = s["session_id"]
+        start = last_start(c, sid, s)
+        if not switch_at > start:
+            continue  # the process has the live login: the live account is at its limit, the router's job
+        # A `refused` event that refused_restart_sweep can still act on: newer than the start and than the last work
+        # (it skips an event older than last_seen), and not older than REFUSED_MAX_AGE (it does not read those). An
+        # event outside these limits is dead, so the scan makes a new one: the session must not stay stuck.
+        since = max(start, s["last_seen"] or "", ago_s(REFUSED_MAX_AGE))
+        if c.execute("SELECT 1 FROM events WHERE session_id=? AND type='refused' AND at>=? LIMIT 1",
+                     (sid, since)).fetchone():
+            continue  # refused_restart_sweep has it, or marked it
+        screen = place_screen(SERVER_LABEL, name)
+        view = old_limit_view(screen)
+        if view == "menu":
+            if answer_limit_screen(SERVER_LABEL, name, screen) == "escape":
+                acted += 1
+                log_line(f"{name}: usage limit menu; Escape (no option chosen)")
+            continue
+        if view != "idle":
+            continue
+        label = old_limit_status_account(screen)
+        if label and label == current:
+            continue
+        # No check for an attached tmux client: a laptop ☁️ viewer pane keeps one attached all day, so such a check
+        # would skip every session that the owner can see. The empty input box on two captures is the guard.
+        if not same_screen_menu(SERVER_LABEL, name, old_limit_view, "idle"):
+            continue  # a screen in motion
+        with c:
+            event(c, sid, "refused", {"error": "old_account_limit", "tmux": name, "source": "scan"})
+        acted += 1
+        log_line(f"{sid[:8]} ({name}): idle at a usage limit with a login older than the account switch; refused event")
+        lines.append(f"{name}: límite de una cuenta anterior; pendiente de reinicio")
+    return lines
 
 
 # A refused login (StopFailure error oauth_org_not_allowed, account_on_hold or billing_error): every prompt typed
@@ -7078,6 +7246,25 @@ def tell_trust_question(c, sid, about, folder, place=None, label=None):
     return card_once(c, sid, "trust-question-card", lambda: polar_trust_card("", about, title=title, body=body))
 
 
+def tell_account_move(c, sid, about, accounts, place=None):
+    """One Polar card for a session that waits at «This session belongs to another account» (card_once gives the
+    result). The bus presses no key. `accounts`: (started, logged in) of account_move_dialog, or None. `place`: the
+    tmux of a server session. The bus does not run `claude-account approve-moves` itself: agent-bus has no
+    pattern to call claude-account on the machine of the session (model_is_full asks only the local one)."""
+    started, logged = accounts or ("", "")
+    who = (f"La sesión empezó con la cuenta {started} y la máquina ahora usa la cuenta {logged}. "
+           if started and logged else "La sesión empezó con otra cuenta que la que usa la máquina ahora. ")
+    where = attach_line(place) if place else "- Dónde: en la pestaña de esa sesión."
+    body = (who + "Claude Code pregunta si continúa. El bus no escribe nada en esa pantalla: la decisión es tuya.\n\n"
+            f"{where}\n- Qué hacer: ejecuta `claude-account approve-moves` en esa máquina. Luego, en esa pestaña, "
+            "presiona ↓ ↓ ↓ y Enter (la opción «Continue, and don't ask again»). Los mensajes en espera entran solos "
+            "después.\n")
+    return card_once(c, sid, "account-move-card", lambda: polar_wake_card(
+        f"Una sesión pide cambiar de cuenta: {clip_text(about, 60)}",
+        f"{clip_text(about, 120)}: Claude pregunta si sigue con otra cuenta.",
+        "Una sesión espera tu respuesta sobre su cuenta.", body))
+
+
 def show_server_place(c, sid, name, poll=2):
     """Open one laptop ☁️ tab for a server session that waits for the owner's key: one per question (told_at).
     On server there is no Herdr: nothing opens and nothing is recorded, so the laptop's next wake opens it."""
@@ -7174,7 +7361,7 @@ def place_screen(host, place):
 
 def question_on_place(c, sid, host, place, about):
     """A live place with no input box: when a question of Claude Code holds it, the owner gets one card. No key is
-    pressed. Returns (kind, card): kind "trust", "question" or None (no known question on the screen); card is
+    pressed. Returns (kind, card): kind "trust", "question", "account" or None (no known question on the screen); card is
     card_once's result, '' when no card went out.
     A laptop pane where no `claude` process runs has no open question: Claude ended there and its last frame stayed
     on the screen above the shell prompt. No card for it, and the caller sends the row to the router."""
@@ -7189,6 +7376,8 @@ def question_on_place(c, sid, host, place, about):
     if kind == "trust":
         card = tell_trust_question(c, sid, about, trust_folder_on_screen(out), place if server else None,
                                    None if server else where)
+    elif kind == "account":
+        card = tell_account_move(c, sid, about, account_move_dialog(out), place if server else None)
     else:
         card = tell_start_question(c, sid, where, about, place if server else None)
     if card == "new":
@@ -7798,6 +7987,8 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
         told = ("trust-question-card", polar_trust_card(tab_position(tab) or label, w["about"]))
     elif got == "question":  # the session runs and keeps the wake text; it starts when the owner answers
         told = ("start-question-card", polar_question_card(f"la pestaña {tab_position(tab) or label}", w["about"]))
+    elif got == "account":
+        tell_account_move(c, sid, w["about"], account_move_dialog(herdr("pane", "read", pane) or ""))
     elif got == "settings":
         tell_settings_error(c, sid, f"la pestaña {tab_position(tab) or label}", w["about"],
                             screen=herdr("pane", "read", pane) or "")
@@ -9254,6 +9445,8 @@ def menu_reason(out):
         return "trust", "Claude espera la confirmación de la carpeta"
     if kind == "question":
         return "question", "Claude espera la respuesta a una pregunta de arranque"
+    if kind == "account":
+        return "account", "Claude pregunta si la sesión sigue con otra cuenta"
     chrome = chrome_menu_cursor(out)
     if chrome == CHROME_KEEP_OFF:
         return "chrome", ("Claude pregunta por la extensión de Chrome; el cursor está en «No, keep browser tools off» "
@@ -9572,6 +9765,12 @@ def pull(c, max_n=5, budget=60.0):
                 out.append(f"{name}: model limit menu; switched to Opus")
         except Exception as e:
             log_line(f"model limit sweep: {e}")
+        try:
+            out.extend(old_limit_sweep(c))
+        except BusOffline:
+            raise
+        except Exception as e:
+            log_line(f"old limit sweep: {e}")
         try:
             out.extend(refused_restart_sweep(c))
         except BusOffline:
