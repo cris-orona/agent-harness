@@ -536,6 +536,8 @@ def connect():
                        ("sessions", "handoff_from TEXT"), ("waits", "waking_at TEXT"), ("waits", "delivery_id INTEGER"),
                        ("deliveries", "place TEXT"), ("deliveries", "live_only INTEGER DEFAULT 0"),
                        ("deliveries", "channel TEXT"), ("deliveries", "kind TEXT"),
+                       ("deliveries", "retargeted_at TEXT"), ("deliveries", "now_card TEXT"),
+                       ("deliveries", "now_at TEXT"), ("deliveries", "now_tried_at TEXT"),
                        ("sessions", "stage TEXT"),
                        ("sessions", "last_prompt_at TEXT"),
                        ("initiatives", "progress_done INTEGER"), ("initiatives", "progress_doing INTEGER"),
@@ -8536,10 +8538,48 @@ def laptop_heartbeat(c, agents=None):
     st = {(a.get("agent_session") or {}).get("value"): a.get("agent_status") for a in agents or []
           if a.get("agent") == "claude" and (a.get("agent_session") or {}).get("value")}
     t = now()
+    # present_since: when the laptop came back (the heartbeat before this one was older than LAPTOP_AWAY_S, or there
+    # was none). The delivery alarm counts a laptop row's wait only from then (2026-12-08 audit: half of the cards
+    # were rows that waited for a sleeping laptop and went in on wake).
+    try:
+        r = c.execute("SELECT seen, data FROM machines WHERE name='laptop'").fetchone()
+        old = json.loads(r["data"] or "{}") if r else {}
+        old = old if isinstance(old, dict) else {}
+        back = (not r) or (not r["seen"]) or r["seen"] < ago_s(LAPTOP_AWAY_S) or not old.get("present_since")
+        since = t if back else old["present_since"]
+    except BusOffline:
+        raise
+    except Exception:
+        old, since = {}, t
+    data = dict(old)
+    data["present_since"] = since
+    if agents is not None:
+        data.update({"at": t, "status": st})
     with c:  # no agent list (a heartbeat during a long wake): the last status stays
         c.execute("INSERT INTO machines(name, seen, data) VALUES('laptop', ?, ?) ON CONFLICT(name) DO UPDATE SET "
-                  "seen=excluded.seen, data=COALESCE(excluded.data, machines.data)",
-                  (t, json.dumps({"at": t, "status": st}) if agents is not None else None))
+                  "seen=excluded.seen, data=excluded.data", (t, json.dumps(data)))
+
+
+def laptop_present_for_s(c):
+    """Seconds the laptop has been present since its last return, or None when it is away (no heartbeat for
+    LAPTOP_AWAY_S). No heartbeat row at all (old laptop code) counts as present for a long time: today's rule."""
+    try:
+        r = c.execute("SELECT seen, data FROM machines WHERE name='laptop'").fetchone()
+    except BusOffline:
+        raise
+    except Exception:
+        return 10 ** 9
+    if not r or not r["seen"]:
+        return 10 ** 9
+    if r["seen"] < ago_s(LAPTOP_AWAY_S):
+        return None
+    try:
+        since = (json.loads(r["data"] or "{}") or {}).get("present_since")
+    except (ValueError, AttributeError):
+        since = None
+    if not since:
+        return 10 ** 9
+    return max(0, int(time.time() - _ts_epoch(since)))
 
 
 def laptop_status(c):
@@ -9298,6 +9338,11 @@ def tell_laptop_lost(c, lost, tied=()):
     return ok
 
 
+DELIVER_RC_MEANING = {2: "usage error", 3: "the owner is typing (draft in the box)",
+                      4: "text typed, Enter did not submit it", 5: "no Claude Code input box on screen",
+                      6: "herdr-deliver did not run", 7: "timed out (the text may be typed)"}
+
+
 def run_deliver(argv, text):
     """Run herdr-deliver. Its exit code, or 6 when it did not run (nothing typed), 7 when it timed out (unknown)."""
     try:
@@ -9327,6 +9372,14 @@ def place_alive(host, place):
     if not isinstance(res.get("panes"), list):
         return True
     return any(p.get("pane_id") == place for p in res["panes"])
+
+
+def _ts_epoch(ts):
+    """Epoch seconds of a bus timestamp (0 when it does not parse)."""
+    try:
+        return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return 0
 
 
 def older_than(ts, seconds):
@@ -9526,6 +9579,37 @@ def laptop_pane(c, sid, pane):
     return live
 
 
+def retarget_delivery(c, d):
+    """Point the row at the live successor of its session (a handoff chain) and return that session id. The row's
+    session_id, host and retargeted_at change in the bus, so every reader (the alarm, the pull's host filter, the
+    back-off) sees the live session. 2026-12-08 audit: about 8 alarm cards were for a stale session id whose row went
+    to the successor. A row whose (session_id, ref) is taken at the successor keeps its old id (unique index)."""
+    sid = successor(c, d["session_id"])
+    if sid == d["session_id"]:
+        return sid
+    s = c.execute("SELECT host FROM sessions WHERE session_id=?", (sid,)).fetchone()
+    host = (s["host"] if s else None) or d.get("host") or "local"
+    with c:
+        n = c.execute("UPDATE OR IGNORE deliveries SET session_id=?, host=?, retargeted_at=? WHERE id=? AND "
+                      "done_at IS NULL", (sid, host, now(), d["id"])).rowcount
+    if n == 1:
+        log_line(f"delivery {d['id']}: re-targeted {d['session_id'][:8]} -> {sid[:8]} (handoff successor)")
+        d["session_id"], d["host"], d["retargeted_at"] = sid, host, now()
+        return sid
+    return d["session_id"]
+
+
+def close_server_session_gone(c, d, sid):
+    """Close the row to the router when its server session has no transcript, tmux or process (2026-11-24: delivery
+    1341 tried 740+ times). Cancels its own wait, writes a delivery-no-session event. Returns the outcome line."""
+    with c:
+        c.execute("UPDATE waits SET cancelled_at=? WHERE delivery_id=? AND woken_at IS NULL AND "
+                  "cancelled_at IS NULL", (now(), d["id"]))
+        event(c, sid, "delivery-no-session", {"delivery": d["id"]})
+    return delivery_to_router(c, d, "no session to wake: no transcript, no tmux and no process of it "
+                                    "on server")
+
+
 def _delivery_try(c, d, again=False):
     did = d["id"]
     if not d["session_id"]:  # a line for the router inbox: the router's machine of now (it may have moved)
@@ -9533,7 +9617,7 @@ def _delivery_try(c, d, again=False):
             return False, f"queued {did}: for the router on {router_host()}"
         append_inbox(d["text"])
         return True, "router inbox"
-    sid = successor(c, d["session_id"])
+    sid = retarget_delivery(c, d)
     s = c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
     if not s:
         return True, delivery_to_router(c, d, "unknown session")
@@ -9583,15 +9667,8 @@ def _delivery_try(c, d, again=False):
             return True, f"met {kind}:{key} of {sid[:8]}; " + "; ".join(res)
         if (host == SERVER_LABEL and older_than(d["created_at"], DELIVERY_NO_BOX_MIN * 60)
                 and not any(r.startswith("later:") for r in res) and server_session_gone(sid)):
-            # 2026-11-24: delivery 1341 tried 740+ times for a session with no transcript, tmux or process on
-            # server, and its met wait made every wake try again. Tell the router once, close the row, cancel
-            # its own wait.
-            with c:
-                c.execute("UPDATE waits SET cancelled_at=? WHERE delivery_id=? AND woken_at IS NULL AND "
-                          "cancelled_at IS NULL", (now(), did))
-                event(c, sid, "delivery-no-session", {"delivery": did})
-            return True, delivery_to_router(c, d, "no session to wake: no transcript, no tmux and no process of it "
-                                                  f"on {SERVER_LABEL}")
+            # Tell the router once, close the row, cancel its own wait (the alarm runs the same close first).
+            return True, close_server_session_gone(c, d, sid)
         return False, (f"queued {did}: met {kind}:{key} of {sid[:8]}; " +
                        ("; ".join(res) or "nothing to wake now (another resume runs?)"))
     if not can_type(host):
@@ -9626,6 +9703,9 @@ def _delivery_try(c, d, again=False):
         return True, f"left in the input box of {sid[:8]} in {place} (Enter did not submit it)"
     if rc == 7:  # it may be typed: never type it again
         return True, delivery_to_router(c, d, f"herdr-deliver timed out for {sid[:8]} in {place}; the text may be there")
+    log_change(f"delivery-rc:{did}:{rc}",  # on the laptop this goes to the slack-watch log; once per code, then backed off
+               f"delivery {did}: {'herdr-deliver' if host != SERVER_LABEL else 'deliver-tmux'} exit {rc} for {sid[:8]} "
+               f"in {place}: {DELIVER_RC_MEANING.get(rc, 'unknown code')}")
     if rc == 3:
         return False, f"queued {did}: the owner is typing in {place}; next try soon"
     if rc == 6:
@@ -9838,11 +9918,21 @@ def _screen_sig(out):
     return hashlib.sha1("\n".join(lines[-15:]).encode()).hexdigest()[:16]
 
 
+def _col(d, key):
+    """d[key] for a dict or a sqlite row; None when the column is not there (an old row dict)."""
+    try:
+        return d[key]
+    except (KeyError, IndexError):
+        return None
+
+
 def delivery_backoff_skip(c, d, t=None):
     """True when pull must not try row `d` now (a back-off wait, or stopped with the pane unchanged). A row with fewer
     than DELIVERY_FREE_TRIES tries is never skipped (its first tries go at once). A stopped row with no place to look
     at waits the last step again and again: it never stops for good, so a resume that delivers it is seen."""
     if (d["tries"] or 0) < DELIVERY_FREE_TRIES:
+        return False
+    if _col(d, "now_at") and not _col(d, "now_tried_at"):  # the owner pressed «Entregar ahora» for it: try at once
         return False
     key = str(d["id"])
     t = time.time() if t is None else t
@@ -10034,6 +10124,16 @@ def pull(c, max_n=5, budget=60.0):
             blocked.add(d["session_id"])  # its later messages wait behind it, as for any queued row
             continue
         done, line = delivery_try(c, d)
+        if _col(d, "now_at") and not _col(d, "now_tried_at") and LEASE_BUSY not in (line or "").lower():
+            write_retry(c, lambda cc: cc.execute("UPDATE deliveries SET now_tried_at=? WHERE id=?", (now(), d["id"])))
+            if not done and _col(d, "now_card"):
+                # The session's later rows wait behind this one (blocked) and are not tried: they share its fate.
+                # Stamp them with its outcome, so the result card says the true reason, not «no answer».
+                write_retry(c, lambda cc: cc.execute(
+                    "UPDATE deliveries SET now_tried_at=?, outcome=? WHERE now_card=? AND done_at IS NULL AND "
+                    "now_tried_at IS NULL", (now(), (line or "")[:500], d["now_card"])))
+            log_line(f"delivery {d['id']}: «Entregar ahora» try on this machine: {'done' if done else 'not done'}: "
+                     f"{flat(line, 200)}")
         if d["session_id"]:
             delivery_backoff_note(c, d, done, line=line)
         if done or log_change(f"pull:{d['id']}", f"{d['id']} {line}"):
@@ -10114,42 +10214,148 @@ ALARM_STATUS_MAX = 10   # polar status calls for each tick, for the answers to t
 ALARM_OPTIONS = (("deliver", "Entregar ahora"), ("later", "Lo veo después"))
 
 
+DELIVERY_ALARM_LATER_MIN = 60     # min: a row whose last outcome is `later:` (the resume budget is full) waits this long
+DELIVERY_ALARM_LAPTOP_MAX_H = 24  # h: a laptop row this old gets its card even while the laptop is away
+ALARM_COOLDOWN_S = 6 * 3600       # s: after the owner answered a session's card, no new card for this long
+
+
+def _outcome_is_later(outcome):
+    """True when the last try of a row ended with a `later:` line (server paces its own resumes: «4 resumes in 10
+    min»). That is the harness waiting for its budget, not a stuck session."""
+    return bool(re.search(r"(^|[;:] )later:", outcome or ""))
+
+
+def alarm_row_due(c, d, host):
+    """(due, reason) for open row `d` of a session on `host`. The wait counts from the row's start or its re-target to
+    the live successor, whichever is later. A row of a laptop session counts only the time the laptop was present
+    (laptop_present_for_s): no card while the laptop sleeps or is off the network, and none until it has been back
+    DELIVERY_ALARM_MIN min. Safety: a laptop row older than DELIVERY_ALARM_LAPTOP_MAX_H gets its card anyway.
+    Server sessions keep the plain rule. A row whose last outcome is `later:` waits DELIVERY_ALARM_LATER_MIN."""
+    later = _outcome_is_later(d.get("outcome"))
+    mins = DELIVERY_ALARM_LATER_MIN if later else DELIVERY_ALARM_MIN
+    base = max(d.get("created_at") or "", d.get("retargeted_at") or "")
+    if not older_than(base, mins * 60):
+        return False, f"row {d['id']} is younger than {mins} min" + (" (later: resume budget)" if later else "")
+    if (host or "local") == SERVER_LABEL:
+        return True, f"server row {d['id']} older than {mins} min"
+    if older_than(d.get("created_at"), DELIVERY_ALARM_LAPTOP_MAX_H * 3600):
+        return True, f"laptop row {d['id']} older than {DELIVERY_ALARM_LAPTOP_MAX_H} h (safety limit)"
+    present = laptop_present_for_s(c)
+    if present is None:
+        return False, f"laptop row {d['id']}: the laptop is away"
+    if present < mins * 60:
+        return False, f"laptop row {d['id']}: the laptop came back {present // 60} min ago (< {mins})"
+    return True, (f"laptop row {d['id']} older than {mins} min with the laptop present " +
+                  ("(no return time recorded yet)" if present >= 10 ** 8 else f"for {present // 60} min"))
+
+
+def alarm_session_blocked(c, sid):
+    """Why session `sid` gets no new «Mensajes sin entregar» card, or ''. One open card per session: a new row creates
+    no second card while the last one has no answer, and none for ALARM_COOLDOWN_S after the owner answered it (any
+    answer, «Lo veo después» included). A card closed because no row was open (delivered by itself) does not block.
+    A card that Polar did not take blocks for CARD_RETRY_S, as before."""
+    rows = [r for r in c.execute("SELECT at, type, data FROM events WHERE session_id=? AND type IN "
+                                 "('delivery-alarm', 'delivery-alarm-answer', 'delivery-alarm-closed') ORDER BY rowid DESC",
+                                 (sid,))]
+    closed, answered = set(), {}
+    for r in rows:
+        try:
+            dd = json.loads(r["data"] or "{}")
+        except ValueError:
+            dd = {}
+        if not isinstance(dd, dict):
+            continue
+        if r["type"] == "delivery-alarm-closed" and dd.get("card"):
+            closed.add(dd["card"])
+        elif r["type"] == "delivery-alarm-answer" and dd.get("card"):
+            answered.setdefault(dd["card"], r["at"])
+    for r in rows:
+        if r["type"] != "delivery-alarm":
+            continue
+        try:
+            dd = json.loads(r["data"] or "{}")
+        except ValueError:
+            dd = {}
+        card = dd.get("card") if isinstance(dd, dict) else None
+        if not isinstance(dd, dict):
+            continue
+        if not dd.get("sent", True):
+            if not older_than(r["at"], CARD_RETRY_S):
+                return "a card that Polar did not take is retried later"
+            continue
+        if card and card in closed:  # closed because its rows delivered: never a cooldown, answered late or not
+            return ""
+        if card and card in answered:
+            if not older_than(answered[card], ALARM_COOLDOWN_S):
+                return f"the owner answered card {card} less than {ALARM_COOLDOWN_S // 3600} h ago"
+            return ""
+        if not older_than(r["at"], ALARM_COOLDOWN_S) or card:
+            return f"card {card or 'sent'} of this session is open"
+        return ""
+    return ""
+
+
 def delivery_alarm(c, now_s=None):
-    """The loud fail (owner, 2026-11-24: «I should know if something is failing. it should loudly fail»). Any message
-    for a session that is still not typed DELIVERY_ALARM_MIN after it came gets ONE Polar card per session and per
-    oldest open message, whatever the reason: a menu, a question, a resume that closed, a bug. On 2026-11-24 five
-    sessions held the owner's answers for hours and he only saw it in a terminal. Returns the session ids told.
-    The card has two options: `deliver` «Entregar ahora» (delivery_alarm_answers tries every open row of the session
-    now and sends one result card) and `later`. Only the option `deliver` is a go; free text on the card is not."""
+    """The loud fail (owner, 2026-11-24: «I should know if something is failing. it should loudly fail»). A message
+    for a session that is still not typed after DELIVERY_ALARM_MIN min gets ONE Polar card per session, whatever the
+    reason: a menu, a question, a resume that closed, a bug. Returns the session ids told.
+    What counts (2026-12-08 audit of 61 cards; most delivered themselves):
+    - a row is judged against its live successor session (retarget_delivery), its age counts from the re-target;
+    - a laptop row counts only laptop-present time, a laptop row older than 24 h gets the card anyway (alarm_row_due);
+    - a row whose last outcome is `later:` waits 60 min (resume budget);
+    - a server row whose session is gone (no tmux, transcript or process) is closed to the router, with no card;
+    - one open card per session, and 6 h of quiet after the owner answered it (alarm_session_blocked).
+    Every decision goes to the bus log in one line. The card has two options: `deliver` «Entregar ahora»
+    (delivery_alarm_answers) and `later`. Only the option `deliver` is a go; free text on the card is not."""
     rows = [dict(r) for r in c.execute(
         "SELECT * FROM deliveries WHERE done_at IS NULL AND session_id<>'' AND created_at<? ORDER BY id",
         (ago_s(DELIVERY_ALARM_MIN * 60),))]
     by = {}
     for d in rows:
-        by.setdefault(d["session_id"], []).append(d)
+        try:
+            sid = retarget_delivery(c, d)
+        except BusOffline:
+            raise
+        except Exception as e:
+            log_line(f"delivery alarm: re-target of {d['id']} failed: {e}")
+            sid = d["session_id"]
+        by.setdefault(sid, []).append(d)
     told = []
     for sid, ds in by.items():
         if len(told) >= DELIVERY_ALARM_MAX:
             break
+        srow = c.execute("SELECT title, host FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        shost = (srow["host"] if srow and srow["host"] else None) or ds[0].get("host") or "local"
+        verdicts = [alarm_row_due(c, d, shost) for d in ds]
+        due = [d for d, v in zip(ds, verdicts) if v[0]]
+        if not due:
+            log_change(f"alarm-skip:{sid}", f"delivery alarm {sid[:8]}: no card: {verdicts[0][1]}")
+            continue
+        if shost == SERVER_LABEL and not _outcome_is_later(due[0].get("outcome")) and server_session_gone(sid):
+            n = 0
+            for d in ds:
+                done = c.execute("SELECT done_at FROM deliveries WHERE id=?", (d["id"],)).fetchone()
+                if done and done["done_at"] is None:
+                    finish_delivery(c, d["id"], True, close_server_session_gone(c, d, sid))
+                    n += 1
+            log_line(f"delivery alarm {sid[:8]}: no card: the server session is gone; {n} row(s) closed to the router")
+            continue
         first = ds[0]["id"]
         sc = stuck_card_for(c, sid, first) or {}
         # a stuck-box card is the owner's card for this episode, unless it died unanswered (discarded, expired, «Pedir cambios»)
-        seen = bool(sc.get("card")) and not stuck_card_dead(c, sid, sc["card"])
-        for r in ([] if seen else c.execute("SELECT at, data FROM events WHERE session_id=? AND type='delivery-alarm' ORDER BY at DESC",
-                           (sid,))):
-            try:
-                dd = json.loads(r["data"] or "{}")
-            except ValueError:
-                dd = {}
-            if dd.get("delivery") == first and (dd.get("sent", True) or not older_than(r["at"], CARD_RETRY_S)):
-                seen = True
-                break
-        if seen:
+        if sc.get("card") and not stuck_card_dead(c, sid, sc["card"]):
+            log_change(f"alarm-skip:{sid}", f"delivery alarm {sid[:8]}: no card: the stuck-box card {sc['card']} is open")
             continue
+        why_blocked = alarm_session_blocked(c, sid)
+        if why_blocked:
+            log_change(f"alarm-skip:{sid}", f"delivery alarm {sid[:8]}: no card: {why_blocked}")
+            continue
+        mins = DELIVERY_ALARM_LATER_MIN if _outcome_is_later(due[0].get("outcome")) else DELIVERY_ALARM_MIN
+        log_line(f"delivery alarm {sid[:8]}: card: {next(v[1] for v in verdicts if v[0])}")
         s = c.execute("SELECT title FROM sessions WHERE session_id=?", (sid,)).fetchone()
         title = (s["title"] if s else "") or sid[:8]
         d0 = ds[0]
-        host = d0["host"] or SERVER_LABEL
+        host = shost
         place = d0["place"] or ("task-w" + sid[:8] if host == SERVER_LABEL else "")
         screen = ""
         if place:
@@ -10172,7 +10378,8 @@ def delivery_alarm(c, now_s=None):
                 stopped = ("\n**El bus dejó de reintentar** hasta que cambie la pantalla.\n" +
                            (f"\nÚltimas líneas de la pantalla cuando paró:\n```\n{sd.get('screen', '')}\n```\n"
                             if not screen and sd.get("screen") else ""))
-        body = (f"Tengo {len(ds)} mensaje(s) para esta sesión sin entregar desde hace más de {DELIVERY_ALARM_MIN} min. "
+        body = (f"Tengo {len(ds)} mensaje(s) para esta sesión sin entregar desde hace más de {mins} min"
+                f"{' con la laptop encendida' if host != SERVER_LABEL else ''}. "
                 "El bus sigue intentando, pero algo la bloquea.\n\n"
                 f"**Sesión:** {clip_text(title, 120)}\n\n**Mensajes en espera:**\n{msgs}\n\n"
                 f"**Último resultado del bus:** `{flat(d0['outcome'] or 'sin intento todavía', 240)}`\n\n" +
@@ -10181,8 +10388,8 @@ def delivery_alarm(c, now_s=None):
                 (f"**Lo que muestra la pantalla:**\n```\n{screen}\n```\n" if screen else "**Pantalla:** no la pude leer.\n") +
                 f"\nSi el bus no los entrega en {DELIVERY_EXPIRE_DAYS} días, pasan al router.\n")
         sent = polar_wake_card(f"Mensajes sin entregar: {clip_text(title, 60)}",
-                               f"{clip_text(title, 120)}: tus mensajes no entran desde hace más de {DELIVERY_ALARM_MIN} min.",
-                               f"Una sesión no recibe tus mensajes desde hace más de {DELIVERY_ALARM_MIN} min.",
+                               f"{clip_text(title, 120)}: tus mensajes no entran desde hace más de {mins} min.",
+                               f"Una sesión no recibe tus mensajes desde hace más de {mins} min.",
                                body + "\n- **Entregar ahora:** intento escribirlos otra vez ya, sin esperar, y te digo cómo salió.\n"
                                       "- **Lo veo después:** no hago nada.\n",
                                options=ALARM_OPTIONS)
@@ -10194,7 +10401,7 @@ def delivery_alarm(c, now_s=None):
         log_line(f"delivery alarm {sid[:8]}: {len(ds)} open, card {'sent' if sent else 'NOT sent'}")
         if not sent:  # the card is the only way the owner learns of stuck messages: use the channel that needs no Polar
             harness_alarm("agent-bus:delivery-alarm-card:" + sid[:8], "Undelivered messages and Polar does not take the card",
-                          f"{clip_text(title, 80)}: {len(ds)} message(s) older than {DELIVERY_ALARM_MIN} min")
+                          f"{clip_text(title, 80)}: {len(ds)} message(s) older than {mins} min")
         told.append(sid)
     return told
 
@@ -10243,10 +10450,70 @@ def deliver_now(c, sid, card="", budget=None, clock=None):
         done, line = delivery_try(c, d)
         with c:
             event(c, sid, "deliver-now-tried", {"card": card, "delivery": d["id"], "done": bool(done)})
+        if not done and _needs_laptop(line):
+            # 2026-12-08 audit: this runs on server, which cannot type into a laptop pane, so «Entregar ahora» did
+            # nothing for a laptop session. Hand the request to the laptop: mark the open rows; the laptop's next pull
+            # tries them at once (no back-off) and stamps now_tried_at; _alarm_laptop_results sends the true result.
+            with c:
+                c.execute("UPDATE deliveries SET now_card=?, now_at=?, now_tried_at=NULL WHERE session_id=? AND "
+                          "done_at IS NULL", (card, now(), sid))
+                event(c, sid, "delivery-alarm-pending", {"card": card, "at": now()})
+            break
         if not done:
             break
         done_n += 1
     return done_n, len(rows) - done_n, line, cut
+
+
+def _needs_laptop(line):
+    """True when a try's outcome line says only the laptop can do it (this machine cannot type into its pane)."""
+    low = (line or "").lower()
+    return "the laptop types it" in low or "the laptop resumes it" in low or "runs on the laptop" in low
+
+
+DELIVER_NOW_LAPTOP_WAIT_S = 1800  # s: no laptop try by then -> the owner gets a card that says the laptop did not answer
+
+
+def _alarm_laptop_results(c):
+    """The result cards of «Entregar ahora» answers that the laptop had to do (rows marked by deliver_now). When every
+    marked row was tried (or is done), one card says the truth: delivered, or why not (the laptop's own outcome line).
+    After DELIVER_NOW_LAPTOP_WAIT_S without a laptop try, one card says the laptop did not answer and the rows stay in
+    the queue. A card that Polar does not take is sent again on the next tick."""
+    pend = _alarm_events(c, "delivery-alarm-pending")
+    results = _alarm_events(c, "delivery-alarm-result")
+    out = []
+    for card, (sid, data) in pend.items():
+        if card in results:
+            continue
+        rows = [dict(r) for r in c.execute("SELECT * FROM deliveries WHERE now_card=? ORDER BY id", (card,))]
+        waiting = [r for r in rows if r["done_at"] is None and not r["now_tried_at"]]
+        late = older_than(data.get("at"), DELIVER_NOW_LAPTOP_WAIT_S)
+        if waiting and not late:
+            continue
+        title = _alarm_title(c, sid)
+        done_n = sum(1 for r in rows if r["done_at"] is not None)
+        left = len(rows) - done_n
+        tried_open = [r for r in rows if r["done_at"] is None and r["now_tried_at"]]
+        if waiting:
+            res_title = f"La laptop no respondió: {title}"
+            text = (f"Pedí a la laptop que entregue {left} mensaje(s) y no los intentó en {DELIVER_NOW_LAPTOP_WAIT_S // 60} "
+                    "min: está apagada, dormida o sin red. Siguen en cola y los entrega sola cuando vuelva.")
+        elif left == 0:
+            res_title, text = f"Entregado: {title}", f"La laptop entregó {done_n} mensaje(s) a la sesión."
+        else:
+            last = (tried_open[-1]["outcome"] if tried_open else "") or ""
+            res_title = f"No pude entregar: {title}"
+            text = (f"La laptop entregó {done_n} y quedan {left} sin entregar. Motivo: {alarm_reason_es(last)}. "
+                    "Sigo intentando solo.")
+        cid = polar_wake_card(res_title, text, text, text + "\n", options=RESULT_OPTIONS)
+        log_line(f"delivery alarm {sid[:8]}: laptop result for card {card}: {done_n} done, {left} left"
+                 f"{' (laptop did not answer)' if waiting else ''}; result card {'sent' if cid else 'NOT sent'}")
+        if cid:
+            with c:
+                event(c, sid, "delivery-alarm-result", {"card": card, "result": cid if isinstance(cid, str) else "",
+                                                        "done": done_n, "left": left, "laptop": True})
+            out.append(f"{sid[:8]}: laptop deliver now: {done_n} done, {left} left")
+    return out
 
 
 def alarm_reason_es(line):
@@ -10315,7 +10582,9 @@ def deliver_now_recover(c):
     taken as cut. Returns the lines done."""
     answers = _alarm_events(c, "delivery-alarm-answer")
     results = _alarm_events(c, "delivery-alarm-result")
-    pending = [(card, sid) for card, (sid, a) in answers.items() if a.get("choice") == "deliver" and card not in results]
+    handed = _alarm_events(c, "delivery-alarm-pending")  # handed to the laptop: _alarm_laptop_results owns them
+    pending = [(card, sid) for card, (sid, a) in answers.items()
+               if a.get("choice") == "deliver" and card not in results and card not in handed]
     if not pending:
         return []
     out = []
@@ -10416,6 +10685,7 @@ def delivery_alarm_answers(c, limit=ALARM_STATUS_MAX, budget=ALARM_STATUS_BUDGET
         return []
     try:
         out = deliver_now_recover(c)  # first: an answer of an earlier tick with no result card
+        out.extend(_alarm_laptop_results(c))
         answers = _alarm_events(c, "delivery-alarm-answer")
         closed = _alarm_events(c, "delivery-alarm-closed")
         cards, seen = [], set()
@@ -10432,13 +10702,26 @@ def delivery_alarm_answers(c, limit=ALARM_STATUS_MAX, budget=ALARM_STATUS_BUDGET
             cards.append((r["session_id"], card))
         open_sids = {r[0] for r in c.execute("SELECT DISTINCT session_id FROM deliveries WHERE done_at IS NULL "
                                              "AND session_id<>''")}
-        live = []
+        live, late_cards, seen_closed_polled = [], [], set()
         for sid, card in cards:
             if sid in open_sids:
                 live.append((sid, card))
                 continue
             with c:
                 event(c, sid, "delivery-alarm-closed", {"card": card, "why": "no open message for the session"})
+        # 2026-12-08 audit: 15 of 19 «Entregar ahora» answers left no event: the card was closed (its rows delivered by
+        # themselves) before the owner pressed the button, and a closed card was never read again. Read closed cards of
+        # the last day too, after the live ones, so the press gets its answer event and a card that says the truth.
+        for r in c.execute("SELECT session_id, data FROM events WHERE type='delivery-alarm-closed' AND at>? "
+                           "ORDER BY rowid DESC", (ago_s(86400),)):
+            try:
+                dd = json.loads(r["data"] or "{}")
+            except ValueError:
+                continue
+            card = dd.get("card") if isinstance(dd, dict) else None
+            if card and card not in answers and card not in seen_closed_polled:
+                seen_closed_polled.add(card)
+                late_cards.append((r["session_id"], card))
         poll_p = os.path.join(state_dir(), "alarm-poll.json")
         try:
             with open(poll_p) as fh:
@@ -10448,8 +10731,9 @@ def delivery_alarm_answers(c, limit=ALARM_STATUS_MAX, budget=ALARM_STATUS_BUDGET
             polled = {}
         seq = int(polled.get("_seq", 0)) + 1
         live.sort(key=lambda x: polled.get(x[1], 0))  # stable: never polled (0) first, then newest first
+        late_cards.sort(key=lambda x: polled.get(x[1], 0))
         t0, n = clock(), 0
-        for sid, card in live:
+        for sid, card in live + late_cards:
             if n >= limit or clock() - t0 > budget:
                 break  # the rest are polled first on the next tick
             n += 1
@@ -10467,7 +10751,7 @@ def delivery_alarm_answers(c, limit=ALARM_STATUS_MAX, budget=ALARM_STATUS_BUDGET
                                                         "status": status})
             if go:
                 out.extend(_alarm_deliver_now(c, sid, card))
-        keep = {card for _, card in live}
+        keep = {card for _, card in live + late_cards}
         polled = {k: v for k, v in polled.items() if k in keep}
         polled["_seq"] = seq
         _save_json_atomic(poll_p, polled)
@@ -10480,6 +10764,10 @@ def _alarm_deliver_now(c, sid, card):
     """The owner pressed «Entregar ahora» on `card`: deliver_now, then one result card and its marker."""
     title = _alarm_title(c, sid)
     n, left, line, cut = deliver_now(c, sid, card)
+    if card in _alarm_events(c, "delivery-alarm-pending"):
+        log_line(f"delivery alarm {sid[:8]}: owner chose deliver now: {n} done here, {left} left for the laptop; "
+                 "its next pull tries them and the result card follows")
+        return [f"{sid[:8]}: deliver now: handed to the laptop ({left} row(s))"]
     if n == 0 and left == 0:
         res_title, text = f"Nada que entregar: {title}", "Ya no tenía mensajes en espera: se entregaron solos o se cerraron."
     elif left == 0:

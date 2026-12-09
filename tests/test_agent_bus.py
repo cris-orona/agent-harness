@@ -2,7 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _isolate  # noqa: F401,E402  (role local, temp bus.db)
-import sqlite3, importlib.machinery, importlib.util, shlex, shutil, io, json, os, subprocess, sys, tempfile, unittest
+import time, sqlite3, importlib.machinery, importlib.util, shlex, shutil, io, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -1701,6 +1701,15 @@ class LimitMenuTest(DeliverBase):
         prose = '⏺ Options: Stop and wait for limit to reset, or switch.\n  What do you want to do?\n  ❯ 1. Yes\n  Esc to cancel\n'
         self.assertFalse(bus.limit_menu(prose))
 
+    def test_a_failed_laptop_try_logs_the_herdr_deliver_exit_code_and_its_meaning(self):
+        self.set_session(host='local', pane='w4:p1')
+        logged = []
+        bus.place_screen = lambda host, place: ''
+        self.rc = 5
+        with mock.patch.object(bus, 'log_line', lambda m: logged.append(m)):
+            bus.deliver(self.c, A, 'continue')
+        self.assertTrue(any('herdr-deliver exit 5' in m and 'no Claude Code input box' in m for m in logged), logged)
+
     def test_a_delivery_closes_the_menu_on_the_laptop_and_the_next_try_types_the_text(self):
         self.set_session(host='local', pane='w4:p1')
         screens, keys = [LIMIT_MENU], []
@@ -2101,6 +2110,45 @@ class GoneSessionTest(DeliverBase):
         self.assertEqual(self.inbox, [])
 
 
+class LaptopNowTest(DeliverBase):
+    """«Entregar ahora» for laptop rows: the laptop pull tries them at once and stamps them (review 2026-12-08)."""
+    PATCHED = DeliverBase.PATCHED + ('place_screen', 'polar_wake_card', '_backoff_load')
+
+    def setUp(self):
+        super().setUp()
+        self.cards = []
+        bus.polar_wake_card = lambda title, ctx, plain, body=None, **k: self.cards.append((title, body)) or 'res1'
+        bus.place_screen = lambda host, place: ''
+        self.set_session(host='local', pane='w4:p1')
+        with self.c:
+            for txt in ('uno', 'dos'):
+                self.c.execute("INSERT INTO deliveries(session_id, host, text, ref, created_at, tries, now_card, now_at) "
+                               "VALUES(?,?,?,?,?,9,'card1',?)", (A, 'local', txt, txt, minutes_ago(50), bus.now()))
+            bus.event(self.c, A, 'delivery-alarm-pending', {'card': 'card1', 'at': bus.now()})
+        ids = [r[0] for r in self.c.execute('SELECT id FROM deliveries')]
+        bus._backoff_load = lambda: {str(i): {'n': 1, 'at': time.time()} for i in ids}  # every row is in back-off
+
+    def test_pull_skips_the_backoff_takes_the_lease_and_stamps_the_row(self):
+        self.rc = 5
+        bus.pull(self.c)
+        self.assertEqual(self.pane_calls[0][1], 'uno')
+        r = self.c.execute("SELECT * FROM deliveries ORDER BY id").fetchall()
+        self.assertEqual(r[0]['tries'], 10)  # the lease/try counter moved: the row was tried
+        self.assertTrue(r[0]['now_tried_at'])
+
+    def test_a_second_marked_row_that_is_never_tried_does_not_give_a_false_no_answer_card(self):
+        self.rc = 5
+        bus.pull(self.c)
+        self.assertEqual(len(self.pane_calls), 1)  # the second row waits behind the first
+        rows = self.c.execute("SELECT now_tried_at, outcome FROM deliveries ORDER BY id").fetchall()
+        self.assertTrue(all(r['now_tried_at'] for r in rows))
+        self.assertEqual(rows[0]['outcome'], rows[1]['outcome'])
+        bus.delivery_alarm_answers(self.c)
+        self.assertEqual(len(self.cards), 1)
+        self.assertTrue(self.cards[0][0].startswith('No pude entregar'), self.cards)
+        self.assertNotIn('no respondió', self.cards[0][0])
+
+
 class DeliveryAlarmTest(DeliverBase):
     """A message not typed after 30 min: one Polar card per session and oldest message, whatever the reason."""
     PATCHED = DeliverBase.PATCHED + ('place_screen', 'polar_wake_card', 'delivery_try', 'polar_card_row')
@@ -2112,15 +2160,17 @@ class DeliveryAlarmTest(DeliverBase):
         bus.polar_wake_card = lambda title, ctx, plain, body=None, **k: self.cards.append((title, ctx, body)) or 'card1'
         bus.place_screen = lambda host, place: MODEL_LIMIT_MENU
 
-    def add(self, sid, text, mins):
+    def add(self, sid, text, mins, srv=False):
         with self.c:
             self.c.execute("INSERT INTO deliveries(session_id, host, text, ref, created_at, tries, outcome, place) "
                            "VALUES(?,?,?,?,?,?,?,?)", (sid, 'server', text, text, bus.ago_s(mins * 60), 9,
                                                        'queued: box is not free', 'task-wx'))
+            if srv:  # the session runs on the server (else its test row is a laptop row, as before)
+                self.c.execute("UPDATE sessions SET host='server' WHERE session_id=?", (sid,))
 
     def test_one_card_per_session_then_quiet(self):
         self.set_session(title='Caso Ejemplo')
-        self.add(A, 'ok', 45)
+        self.add(A, 'ok', 45, srv=True)
         self.add(A, 'otra', 40)
         self.add(B, 'nuevo', 5)  # younger than 30 min: no card
         self.assertEqual(bus.delivery_alarm(self.c), [A])
@@ -2146,6 +2196,161 @@ class DeliveryAlarmTest(DeliverBase):
         self.add(A, 'ok', 45)
         bus.pull(self.c)  # role local in tests
         self.assertEqual(self.cards, [])
+
+    # ---- causes of a card that fired for nothing (2026-12-08 audit of 61 cards) ----
+    def laptop_row(self, sid=A, text='ok', mins=45, outcome='queued 1: A runs on the laptop; the laptop types it'):
+        with self.c:
+            self.c.execute("INSERT INTO deliveries(session_id, host, text, ref, created_at, tries, outcome) "
+                           "VALUES(?,?,?,?,?,?,?)", (sid, 'local', text, text, bus.ago_s(mins * 60), 3, outcome))
+            self.c.execute("UPDATE sessions SET host='local' WHERE session_id=?", (sid,))
+
+    def heartbeat(self, seen_s_ago=5, present_min=None):
+        since = bus.ago_s((present_min if present_min is not None else 600) * 60)
+        with self.c:
+            self.c.execute("INSERT OR REPLACE INTO machines(name, seen, data) VALUES('laptop', ?, ?)",
+                           (bus.ago_s(seen_s_ago), json.dumps({'present_since': since})))
+
+    def test_laptop_away_gets_no_card(self):
+        self.laptop_row()
+        self.heartbeat(seen_s_ago=bus.LAPTOP_AWAY_S + 60)
+        self.assertEqual(bus.delivery_alarm(self.c), [])
+        self.assertEqual(self.cards, [])
+
+    def test_laptop_back_for_less_than_the_alarm_time_gets_no_card_then_one(self):
+        self.laptop_row(mins=300)
+        self.heartbeat(present_min=5)
+        self.assertEqual(bus.delivery_alarm(self.c), [])
+        self.heartbeat(present_min=bus.DELIVERY_ALARM_MIN + 1)
+        self.assertEqual(bus.delivery_alarm(self.c), [A])
+
+    def test_laptop_row_older_than_24_hours_gets_a_card_even_when_the_laptop_is_away(self):
+        self.laptop_row(mins=bus.DELIVERY_ALARM_LAPTOP_MAX_H * 60 + 5)
+        self.heartbeat(seen_s_ago=bus.LAPTOP_AWAY_S + 60)
+        self.assertEqual(bus.delivery_alarm(self.c), [A])
+
+    def test_server_rows_keep_the_plain_rule_even_when_the_laptop_is_away(self):
+        self.heartbeat(seen_s_ago=bus.LAPTOP_AWAY_S + 60)
+        self.add(A, 'ok', 45, srv=True)
+        self.assertEqual(bus.delivery_alarm(self.c), [A])
+
+    def test_heartbeat_records_when_the_laptop_came_back(self):
+        bus.laptop_heartbeat(self.c)
+        first = json.loads(self.c.execute("SELECT data FROM machines WHERE name='laptop'").fetchone()[0])['present_since']
+        bus.laptop_heartbeat(self.c)
+        self.assertEqual(json.loads(self.c.execute("SELECT data FROM machines WHERE name='laptop'").fetchone()[0])['present_since'], first)
+        with self.c:
+            self.c.execute("UPDATE machines SET seen=? WHERE name='laptop'", (bus.ago_s(bus.LAPTOP_AWAY_S + 100),))
+        self.assertIsNone(bus.laptop_present_for_s(self.c))
+        bus.laptop_heartbeat(self.c)
+        self.assertIsNotNone(bus.laptop_present_for_s(self.c))
+        self.assertLess(bus.laptop_present_for_s(self.c), 30)
+
+    def test_stale_session_id_is_retargeted_and_judged_at_the_successor(self):
+        self.add(A, 'ok', 45, srv=True)
+        with self.c:
+            self.c.execute("UPDATE sessions SET handoff_from=? WHERE session_id=?", (A, B))
+            self.c.execute("UPDATE sessions SET host='server' WHERE session_id=?", (B,))
+        self.assertEqual(bus.delivery_alarm(self.c), [])  # the age counts from the re-target: new
+        r = self.c.execute("SELECT session_id, retargeted_at FROM deliveries").fetchone()
+        self.assertEqual(r['session_id'], B)
+        self.assertTrue(r['retargeted_at'])
+        with self.c:
+            self.c.execute("UPDATE deliveries SET retargeted_at=?", (bus.ago_s(45 * 60),))
+        self.assertEqual(bus.delivery_alarm(self.c), [B])  # the card names the live session, not the stale one
+
+    def test_try_retargets_the_row(self):
+        with self.c:
+            self.c.execute("UPDATE sessions SET handoff_from=? WHERE session_id=?", (A, B))
+        self.add(A, 'ok', 5, srv=True)
+        d = dict(self.c.execute("SELECT * FROM deliveries").fetchone())
+        self.assertEqual(bus.retarget_delivery(self.c, d), B)
+        self.assertEqual(self.c.execute("SELECT session_id FROM deliveries").fetchone()[0], B)
+
+    def test_later_outcome_waits_60_minutes(self):
+        self.add(A, 'ok', 45, srv=True)
+        with self.c:
+            self.c.execute("UPDATE deliveries SET outcome=?", ('queued 1: met task:x of aaaaaaaa; later: aaaaaaaa: the resume '
+                                                              'budget is full (4 resumes in 10 min)',))
+        self.assertEqual(bus.delivery_alarm(self.c), [])
+        with self.c:
+            self.c.execute("UPDATE deliveries SET created_at=?", (bus.ago_s(65 * 60),))
+        self.assertEqual(bus.delivery_alarm(self.c), [A])
+
+    def test_gone_server_session_is_closed_to_the_router_with_no_card(self):
+        self.add(A, 'ok', 45, srv=True)
+        bus.ssh = lambda cmd, timeout=40: (0, 'gone-check\n')
+        inbox = []
+        with mock.patch.object(bus, 'append_inbox', lambda line: inbox.append(line)):
+            self.assertEqual(bus.delivery_alarm(self.c), [])
+        self.assertEqual(self.cards, [])
+        r = self.c.execute("SELECT done_at, outcome FROM deliveries").fetchone()
+        self.assertIsNotNone(r['done_at'])
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='delivery-no-session'").fetchone()[0], 1)
+
+    def test_a_server_session_that_answers_ssh_with_a_tmux_is_not_gone(self):
+        self.add(A, 'ok', 45, srv=True)
+        bus.ssh = lambda cmd, timeout=40: (0, 'gone-check\ntmux\n')
+        self.assertEqual(bus.delivery_alarm(self.c), [A])
+
+    def test_new_rows_make_no_second_card_while_one_is_open(self):
+        self.add(A, 'uno', 45, srv=True)
+        self.assertEqual(bus.delivery_alarm(self.c), [A])
+        self.add(A, 'dos', 40, srv=True)
+        with self.c:  # the oldest row delivered: the key «oldest open row» changes
+            self.c.execute("UPDATE deliveries SET done_at=? WHERE text='uno'", (bus.now(),))
+        self.assertEqual(bus.delivery_alarm(self.c), [])
+        self.assertEqual(len(self.cards), 1)
+
+    def test_answered_later_means_quiet_for_6_hours_then_a_new_card(self):
+        self.add(A, 'uno', 45, srv=True)
+        bus.delivery_alarm(self.c)
+        with self.c:
+            bus.event(self.c, A, 'delivery-alarm-answer', {'card': 'card1', 'choice': 'none', 'status': 'chosen'})
+        self.add(A, 'dos', 40, srv=True)
+        self.assertEqual(bus.delivery_alarm(self.c), [])
+        with self.c:
+            self.c.execute("UPDATE events SET at=? WHERE type='delivery-alarm-answer'", (bus.ago_s(bus.ALARM_COOLDOWN_S + 60),))
+        self.assertEqual(bus.delivery_alarm(self.c), [A])
+
+    def test_a_card_closed_because_rows_delivered_does_not_block_a_later_episode(self):
+        self.add(A, 'uno', 45, srv=True)
+        bus.delivery_alarm(self.c)
+        with self.c:
+            bus.event(self.c, A, 'delivery-alarm-closed', {'card': 'card1', 'why': 'no open message for the session'})
+            self.c.execute("UPDATE deliveries SET done_at=?", (bus.now(),))
+        self.add(A, 'dos', 40, srv=True)
+        self.assertEqual(bus.delivery_alarm(self.c), [A])
+
+    def test_a_late_press_on_a_card_closed_because_rows_delivered_starts_no_cooldown(self):
+        self.add(A, 'uno', 45)
+        bus.delivery_alarm(self.c)
+        with self.c:
+            bus.event(self.c, A, 'delivery-alarm-closed', {'card': 'card1', 'why': 'no open message for the session'})
+            bus.event(self.c, A, 'delivery-alarm-answer', {'card': 'card1', 'choice': 'deliver', 'status': 'chosen'})
+            self.c.execute("UPDATE deliveries SET done_at=?", (bus.now(),))
+        self.add(A, 'dos', 40)
+        self.assertEqual(bus.delivery_alarm(self.c), [A])
+
+    def test_a_gone_session_is_closed_to_the_router_even_while_a_card_blocks_it(self):
+        self.add(A, 'uno', 45, srv=True)
+        self.assertEqual(bus.delivery_alarm(self.c), [A])  # card open: blocks new cards
+        self.add(A, 'dos', 40)
+        bus.ssh = lambda cmd, timeout=40: (0, 'gone-check\n')
+        with mock.patch.object(bus, 'append_inbox', lambda line: None):
+            bus.delivery_alarm(self.c)
+        self.assertEqual(self.c.execute("SELECT count(*) FROM deliveries WHERE done_at IS NULL").fetchone()[0], 0)
+
+    def test_every_decision_is_one_log_line(self):
+        logged = []
+        self.laptop_row()
+        self.heartbeat(seen_s_ago=bus.LAPTOP_AWAY_S + 60)
+        with mock.patch.object(bus, 'log_line', lambda m: logged.append(m)):
+            bus.delivery_alarm(self.c)
+            self.assertTrue(any('no card' in m and 'laptop is away' in m for m in logged), logged)
+            logged.clear()
+            self.heartbeat(present_min=bus.DELIVERY_ALARM_MIN + 5)
+            bus.delivery_alarm(self.c)
+        self.assertTrue(any(': card: ' in m for m in logged), logged)
 
     # ---- the owner's answer on the card: «Entregar ahora» ----
     def answer_setup(self, row):
@@ -2278,7 +2483,8 @@ class DeliveryAlarmTest(DeliverBase):
         bus.polar_card_row = lambda card: polled.append(card) or {'status': 'shown'}
         bus.delivery_alarm_answers(self.c)
         bus.delivery_alarm_answers(self.c)
-        self.assertEqual(polled, ['card1', 'card1'])  # B's card2 is never polled
+        # live cards first; a closed card is still read (for 24 h) so a late «Entregar ahora» press gets its answer
+        self.assertEqual(polled, ['card1', 'card2', 'card1', 'card2'])
         self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='delivery-alarm-closed'").fetchone()[0], 1)
 
     def many_cards(self, n=25):
@@ -2410,15 +2616,70 @@ class DeliveryAlarmTest(DeliverBase):
             self.server_pull()
         self.assertIn('uno', self.tried)  # the risk the first step closes
 
-    def test_laptop_session_seen_from_the_server_gives_the_true_reason(self):
+    def test_laptop_session_seen_from_the_server_is_handed_to_the_laptop(self):
+        """«Entregar ahora» for a laptop session: the server cannot type; it marks the rows, the laptop tries them."""
+        self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
+        bus.delivery_try = lambda c, d: (False, f'queued 7: {A[:8]} runs on the laptop; the laptop types it')
+        out = bus.delivery_alarm_answers(self.c)
+        self.assertEqual(self.cards, [])  # no false result card now
+        self.assertTrue(any('handed to the laptop' in l for l in out), out)
+        rows = self.c.execute("SELECT now_card, now_at, now_tried_at FROM deliveries WHERE session_id=?", (A,)).fetchall()
+        self.assertTrue(all(r['now_card'] == 'card1' and r['now_at'] and not r['now_tried_at'] for r in rows))
+        self.assertIsNone(self.c.execute("SELECT now_card FROM deliveries WHERE session_id=?", (B,)).fetchone()[0])
+        self.assertEqual(bus.delivery_alarm_answers(self.c), [])  # still waiting: no card, no second run
+        self.assertEqual(self.cards, [])
+        # the laptop pull tries the rows at once and stamps them
+        with self.c:
+            self.c.execute("UPDATE deliveries SET done_at=?, now_tried_at=? WHERE session_id=?", (bus.now(), bus.now(), A))
+        bus.delivery_alarm_answers(self.c)
+        self.assertEqual(len(self.cards), 1)
+        self.assertTrue(self.cards[0][0].startswith('Entregado'), self.cards)
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='delivery-alarm-result'").fetchone()[0], 1)
+        bus.delivery_alarm_answers(self.c)
+        self.assertEqual(len(self.cards), 1)  # once
+
+    def test_laptop_result_says_why_when_the_laptop_could_not_type(self):
         self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
         bus.delivery_try = lambda c, d: (False, f'queued 7: {A[:8]} runs on the laptop; the laptop types it')
         bus.delivery_alarm_answers(self.c)
-        title, ctx, body = self.cards[0]
-        self.assertTrue(title.startswith('No pude entregar'), title)
-        self.assertIn('vive en la laptop', body)
-        self.assertNotIn('no aceptó el mensaje', body)
-        self.assertIn('vive en la laptop', bus.alarm_reason_es('queued 3: met polar:x of abcd; the laptop resumes it'))
+        with self.c:
+            self.c.execute("UPDATE deliveries SET now_tried_at=?, outcome=? WHERE session_id=?",
+                           (bus.now(), 'queued 7: no free input box in w4:p1 (a menu or a question?); next try soon', A))
+        bus.delivery_alarm_answers(self.c)
+        self.assertTrue(self.cards[0][0].startswith('No pude entregar'), self.cards)
+        self.assertIn('caja de entrada', self.cards[0][2])
+
+    def test_laptop_that_never_answers_gets_one_honest_card(self):
+        self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})
+        bus.delivery_try = lambda c, d: (False, f'queued 7: {A[:8]} runs on the laptop; the laptop types it')
+        bus.delivery_alarm_answers(self.c)
+        with self.c:
+            self.c.execute("UPDATE events SET data=replace(data, '\"at\": \"', '\"at\": \"2020-01-01T00:00:00Z\", \"x\": \"') "
+                           "WHERE type='delivery-alarm-pending'")
+        bus.delivery_alarm_answers(self.c)
+        self.assertTrue(self.cards[0][0].startswith('La laptop no respondió'), self.cards)
+
+    def test_pull_on_the_laptop_tries_a_requested_row_at_once_and_stamps_it(self):
+        self.add(A, 'uno', 45)
+        with self.c:
+            self.c.execute("UPDATE deliveries SET now_card='card1', now_at=?, tries=9", (bus.now(),))
+        d = dict(self.c.execute("SELECT * FROM deliveries").fetchone())
+        with mock.patch.object(bus, '_backoff_load', lambda: {str(d['id']): {'n': 1, 'at': time.time()}}):
+            self.assertFalse(bus.delivery_backoff_skip(self.c, d))  # requested: no back-off wait
+            d['now_at'] = None
+            self.assertTrue(bus.delivery_backoff_skip(self.c, d))
+
+    def test_answer_on_a_card_that_closed_first_still_gets_an_answer_event(self):
+        """15 of 19 «Entregar ahora» presses left no event: the rows had delivered themselves and the card was closed."""
+        self.answer_setup({'status': 'shown'})
+        with self.c:
+            self.c.execute("UPDATE deliveries SET done_at=? WHERE session_id=?", (bus.now(), A))
+        bus.delivery_alarm_answers(self.c)  # closes card1
+        self.row = {'status': 'chosen', 'chosen_option': 'deliver'}
+        bus.delivery_alarm_answers(self.c)
+        ans = self.c.execute("SELECT data FROM events WHERE type='delivery-alarm-answer' AND session_id=?", (A,)).fetchall()
+        self.assertEqual(len(ans), 1)
+        self.assertTrue(self.cards[0][0].startswith('Nada que entregar'), self.cards)
 
     def test_result_card_polar_did_not_take_gives_one_interrupted_card_later(self):
         self.answer_setup({'status': 'chosen', 'chosen_option': 'deliver'})

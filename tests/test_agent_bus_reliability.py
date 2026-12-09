@@ -149,7 +149,8 @@ class StuckBoxTest(Base):
     def setUp(self):
         super().setUp()
         self.saved = {k: getattr(bus, k) for k in ('place_screen', 'stuck_send_card', 'polar_card_choice',
-                                                    'handoff_spawn_remote')}
+                                                    'handoff_spawn_remote', 'ssh')}
+        bus.ssh = lambda cmd, timeout=40: (1, '')  # the alarm checks «session gone» over ssh: no network in a test
         self.screen, self.cards, self.status, self.spawned = DRAFT, [], ('shown', None), []
         bus.place_screen = lambda host, place: self.screen
         bus.stuck_send_card = lambda title, ctx, body: self.cards.append((title, ctx, body)) or 'card%d' % len(self.cards)
