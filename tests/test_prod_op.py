@@ -261,12 +261,17 @@ class LanesTest(unittest.TestCase):
             return {'id': cid}
 
         P.polar, P.own_requester = polar, (lambda: 'sid tmux')
-        self.env = os.environ.pop('PROD_OP_LANES', None)
+        self.tmux_env = {}
+        P.tmux_global = lambda name: self.tmux_env.get(name, '')   # never read a real tmux server
+        self.saved_env = {k: os.environ.pop(k, None) for k in self.ENV_KEYS}
+
+    ENV_KEYS = ('PROD_OP_LANES', 'PROD_OP_STANDING', 'PROD_OP_S_ORG', 'PROD_OP_S_DAILY_MAX', 'PROD_OP_DRY_TIMEOUT')
 
     def tearDown(self):
-        os.environ.pop('PROD_OP_LANES', None)
-        if self.env is not None:
-            os.environ['PROD_OP_LANES'] = self.env
+        for k, v in self.saved_env.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
         self.tmp.cleanup()
 
     def req(self, *extra):
@@ -471,6 +476,517 @@ class LanesTest(unittest.TestCase):
     def test_list_by_lane(self):
         self.assertEqual(self.req('toy', '--word', 'off'), 0)
         self.assertEqual(self.P.main(['list', '--lane', 'A']), 0)
+
+
+def blob(data):
+    import hashlib
+    return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
+
+
+SAFE_RUN = ('#!/bin/bash\nset -euo pipefail\nMODE=${1:-dry}\n'
+            'case "$MODE" in\n  dry) echo "would set enabled=true on 3 rows" ;;\n'
+            '  apply) echo applied; touch "$HOME_MARK/applied" ;;\n  undo) echo undone; touch "$HOME_MARK/undone" ;;\n'
+            '  *) exit 2 ;;\nesac\n')
+ORG = 'acme-org'
+
+
+class StandingTest(LanesTest):
+    """Lane S (standing go for reviewed scripts), in process, with a fake gh, a fake Polar and a fake tmux."""
+
+    def setUp(self):
+        super().setUp()
+        P = self.P
+        os.environ['PROD_OP_S_ORG'] = ORG
+        os.environ['HOME_MARK'] = str(self.t)
+        self.addCleanup(os.environ.pop, 'HOME_MARK', None)
+        self.gh_calls = []
+        # Fake GitHub: one merged PR in <org>/supply; files are what the PR merge commit holds.
+        self.pr = {'merged': True, 'state': 'closed', 'merge_commit_sha': 'a' * 40, 'merged_at': '2026-12-08T10:00:00Z',
+                   'base': {'ref': 'staging', 'repo': {'full_name': f'{ORG}/supply'}}}
+        self.repo_files = {}     # repo path -> bytes at the merge commit
+        self.pr_files = None     # None: the PR changed every file in repo_files
+        self.gh_fail = False
+
+        def gh_api(path):
+            self.gh_calls.append(path)
+            if self.gh_fail:
+                raise P.Refuse('gh error (exit 1): HTTP 502')
+            base = path.split('?')[0]
+            if base.endswith('/pulls/7'):
+                return self.pr
+            if base.endswith('/pulls/7/files'):
+                names = self.pr_files if self.pr_files is not None else list(self.repo_files)
+                return [{'filename': n, 'status': 'added'} for n in names]
+            if '/contents/' in base:
+                rel = base.split('/contents/', 1)[1]
+                if rel not in self.repo_files:
+                    raise P.Refuse('gh error (exit 1): HTTP 404')
+                return {'type': 'file', 'sha': blob(self.repo_files[rel])}
+            raise P.Refuse('gh error: unexpected ' + path)
+        P.gh_api = gh_api
+
+    # helpers
+    def script(self, name='seed-s', run=SAFE_RUN, extra=None, explain=True, in_pr=True):
+        d = self.P.SCRIPT_ROOT / name
+        d.mkdir()
+        files = {'run.sh': run, **(extra or {})}
+        if explain:
+            files['explain.md'] = '# What it does\nSends no messages and touches no payments.\n'
+        for rel, text in files.items():
+            (d / rel).write_text(text)
+            if in_pr and rel != 'explain.md':
+                self.repo_files[f'ops/{name}/{rel}'] = text.encode()
+        return d
+
+    def req_s(self, name='seed-s', pr='supply#7', path=None):
+        args = ['script', '--name', name]
+        if pr:
+            args += ['--pr', pr, '--path', path or f'ops/{name}']
+        return self.req(*args)
+
+    def req(self, *extra):
+        before = {d.name for d in self.P.OPS.iterdir()}
+        rc = super().req(*extra)
+        new = [d.name for d in self.P.OPS.iterdir() if d.name not in before]
+        self.last_id = new[0] if new else None
+        return rc
+
+    def last(self):
+        return json.loads((self.P.OPS / self.last_id / 'op.json').read_text())
+
+    def assert_c(self, reason_part):
+        op = self.last()
+        self.assertIn(op['spec']['lane'], ('B', 'C'))
+        self.assertEqual(op['state'], 'pending')
+        self.assertFalse((self.t / 'applied').exists())
+        self.assertIn(reason_part, op['spec']['lane_rule'])
+        self.assertIn(reason_part, op['spec']['standing']['reason'])
+        return op
+
+    # --- the good case ---
+    def test_safe_script_in_merged_pr_runs_at_once_with_notice_and_undo(self):
+        P = self.P
+        self.script()
+        self.assertEqual(self.req_s(), 0)
+        op = self.last()
+        spec = op['spec']
+        self.assertEqual((spec['lane'], op['state']), ('S', 'done'))
+        self.assertEqual(spec['lane_rule'], P.S_RULE)
+        self.assertTrue((self.t / 'applied').exists())
+        st = spec['standing']
+        self.assertEqual(st['pr']['repo'], f'{ORG}/supply')
+        self.assertEqual(st['pr']['merge_commit'], 'a' * 40)
+        self.assertEqual(st['pr']['files'], {'run.sh': 'same'})       # explain.md is exempt
+        self.assertTrue(st['dry']['dry_ok'])
+        self.assertEqual(st['dry']['exit'], 0)
+        self.assertIn('secs', st['dry'])
+        self.assertEqual(st['content'], 'ok')
+        dry = (P.OPS / op['id'] / 'dry.out').read_text()
+        self.assertIn('would set enabled=true on 3 rows', dry)
+        card = self.st['cards'][op['notice_id']]
+        self.assertIn('(S, ran)', card['title'])
+        self.assertTrue(card['title'].endswith(op['hash'][:10]))
+        self.assertEqual(card['options'], ['ok:Looks fine', 'undo:Undo'])
+        self.assertEqual(card['label'], 'prod-op S script')
+        text = (P.OPS / op['id'] / 'card.md').read_text()
+        for part in ('Lane S (standing go)', f'{ORG}/supply#7 in staging', 'Run by prod-op on the pinned copy',
+                     'Last line: would set enabled=true on 3 rows', 'It passed', 'applied'):
+            self.assertIn(part, text)
+        rows = P.ledger_rows()
+        req = [r for r in rows if r['event'] == 'request'][0]
+        self.assertEqual((req['lane'], req['rule']), ('S', P.S_RULE))
+        self.assertEqual(req['checks']['content'], 'ok')
+        self.assertTrue(req['checks']['dry']['dry_ok'])
+        self.assertEqual(req['checks']['pr']['number'], 7)
+        self.assertEqual([r['event'] for r in rows], ['request', 'start', 'done', 'notice'])
+        self.assertEqual(P.main(['run', op['id']]), 2)        # never through run
+        self.assertEqual(P.main(['undo', op['id']]), 2)       # no Undo yet
+        card.update(status='chosen', chosen_option='undo')
+        self.assertEqual(P.main(['undo', op['id']]), 0)
+        self.assertTrue((self.t / 'undone').exists())
+        self.assertEqual(P.main(['undo', op['id']]), 2)       # once
+
+    def test_spanish_notice_text(self):
+        import importlib.machinery, importlib.util
+        os.environ['AGENT_BUS_LANG'] = 'es'
+        self.addCleanup(os.environ.pop, 'AGENT_BUS_LANG', None)
+        loader = importlib.machinery.SourceFileLoader('prod_op_es', str(TOOL))
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader('prod_op_es', loader))
+        loader.exec_module(m)
+        self.assertIn('Deshacer', m.TEXTS['es']['s_res_undo'])
+        self.assertEqual(m.txt('s_ok_title'), 'Producción (S, ya corrió): ')
+
+    def test_undo_mode_needs_a_case_label_not_a_comment(self):
+        P = self.P
+        self.assertTrue(P.has_undo_mode('case "$1" in\n  dry) echo d ;;\n  apply) echo a ;;\n  undo) echo u ;;\nesac\n'))
+        self.assertTrue(P.has_undo_mode('case "$1" in\n  "undo"|revert) echo u ;;\nesac\n'))
+        self.assertTrue(P.has_undo_mode('if [ "$1" = "undo" ]; then echo u; fi\n'))
+        # a comment or a sentence that names undo is not an undo mode: Undo would run the default case
+        self.assertFalse(P.has_undo_mode('# modes: dry | apply (there is no undo)\ncase "$1" in\n  dry) echo d ;;\n  *) echo a ;;\nesac\n'))
+        self.assertFalse(P.has_undo_mode('echo "this step has no undo)"\ncase "$1" in\n  dry) echo d ;;\n  *) echo a ;;\nesac\n'))
+
+    def test_script_without_undo_mode_gets_check_button(self):
+        self.script(run=SAFE_RUN.replace('  undo) echo undone; touch "$HOME_MARK/undone" ;;\n', ''))
+        self.assertEqual(self.req_s(), 0)
+        op = self.last()
+        self.assertEqual(op['spec']['lane'], 'S')
+        self.assertEqual(self.st['cards'][op['notice_id']]['options'], ['ok:Looks fine', 'revisar:I will check it'])
+        self.st['cards'][op['notice_id']].update(status='chosen', chosen_option='undo')
+        self.assertEqual(self.P.main(['undo', op['id']]), 2)
+
+    def test_comment_that_names_undo_gives_no_undo_button(self):
+        self.script(run=SAFE_RUN.replace('  undo) echo undone; touch "$HOME_MARK/undone" ;;\n', '')
+                    .replace('case', '# (there is no undo)\ncase', 1))
+        self.assertEqual(self.req_s(), 0)
+        op = self.last()
+        self.assertFalse(op['spec']['standing']['undo'])
+        self.assertNotIn('undo:Undo', self.st['cards'][op['notice_id']]['options'])
+
+    # --- review evidence ---
+    def test_no_organisation_means_lane_s_is_off(self):
+        os.environ.pop('PROD_OP_S_ORG')
+        self.script()
+        self.req_s()
+        self.assert_c('PROD_OP_S_ORG is not set')
+        self.assertEqual(self.gh_calls, [])
+
+    def test_no_pr_is_a_card_lane_with_reason(self):
+        self.script()
+        self.assertEqual(self.req_s(pr=None), 0)
+        op = self.assert_c('not in a merged PR')
+        self.assertEqual(self.gh_calls, [])
+        self.assertNotIn('dry', op['spec']['standing'])     # no dry run without review evidence
+
+    def test_pr_without_path_is_refused(self):
+        self.script()
+        self.assertEqual(self.req('script', '--name', 'seed-s', '--pr', 'supply#7'), 2)
+
+    def test_unmerged_pr(self):
+        self.script()
+        self.pr.update(merged=False, state='open', merge_commit_sha=None)
+        self.req_s()
+        self.assert_c('not in a merged PR')
+
+    def test_closed_unmerged_pr(self):
+        self.script()
+        self.pr.update(merged=False, state='closed')
+        self.req_s()
+        self.assert_c('not merged')
+
+    def test_pr_in_another_organisation(self):
+        self.script()
+        self.req_s(pr='other-org/supply#7')
+        self.assert_c('outside the organisation')
+        self.assertEqual(self.gh_calls, [])
+
+    def test_pr_repo_that_github_reports_in_another_org(self):
+        self.script()
+        self.pr['base']['repo']['full_name'] = 'someone/supply'   # a transferred or renamed repo
+        self.req_s()
+        self.assert_c('outside the organisation')
+
+    def test_pr_merged_into_another_branch(self):
+        self.script()
+        self.pr['base']['ref'] = 'feature-x'
+        self.req_s()
+        self.assert_c('not staging or main')
+
+    def test_file_changed_by_one_byte_after_merge(self):
+        d = self.script()
+        (d / 'run.sh').write_text(SAFE_RUN + ' ')
+        self.req_s()
+        op = self.assert_c('differs from ops/seed-s/run.sh')
+        self.assertEqual(op['spec']['standing']['pr']['files']['run.sh'], 'different')
+
+    def test_snapshot_file_not_in_the_pr(self):
+        self.script(extra={'body.sql': 'select 1;\n'})
+        del self.repo_files['ops/seed-s/body.sql']
+        self.req_s()
+        self.assert_c('body.sql is not in merged PR')
+
+    def test_file_at_merge_commit_but_not_changed_by_the_pr(self):
+        self.script()
+        self.pr_files = []
+        self.req_s()
+        self.assert_c('is not in merged PR')
+
+    def test_wrong_path(self):
+        self.script()
+        self.req_s(path='ops/other')
+        self.assert_c('is not in merged PR')
+
+    def test_bad_path_and_bad_pr(self):
+        self.script()
+        self.req_s(path='../x')
+        self.assert_c('not a plain folder path')
+        self.req_s(name='seed-s', pr='supply#x')
+        self.assert_c('is not <repo>#<number>')
+
+    def test_gh_error(self):
+        self.script()
+        self.gh_fail = True
+        self.req_s()
+        self.assert_c('gh error')
+
+    def test_explain_md_named_by_the_script_is_a_script_file(self):
+        self.script(run=SAFE_RUN.replace('dry) echo', 'dry) cat explain.md; echo'))
+        self.req_s()
+        self.assert_c('explain.md')
+
+    # --- dry run by prod-op ---
+    def test_dry_run_exit_non_zero(self):
+        self.script(run=SAFE_RUN.replace('dry) echo "would set enabled=true on 3 rows"', 'dry) echo boom; exit 3'))
+        self.req_s()
+        op = self.assert_c('dry run failed (exit 3')
+        self.assertEqual(op['spec']['standing']['dry']['exit'], 3)
+        self.assertIn('boom', (self.P.OPS / op['id'] / 'dry.out').read_text())
+
+    def test_no_dry_mode(self):
+        self.script(run='#!/bin/bash\ncase "$1" in apply) touch "$HOME_MARK/applied" ;; *) exit 2 ;; esac\n')
+        self.req_s()
+        self.assert_c('dry run failed (exit 2')
+
+    def test_dry_run_timeout(self):
+        os.environ['PROD_OP_DRY_TIMEOUT'] = '1'
+        self.script(run=SAFE_RUN.replace('dry) echo "would set enabled=true on 3 rows"', 'dry) sleep 20'))
+        import time
+        t0 = time.monotonic()
+        self.req_s()
+        self.assertLess(time.monotonic() - t0, 10)
+        op = self.assert_c('dry run timed out')
+        self.assertTrue(op['spec']['standing']['dry']['timeout'])
+
+    def test_dry_run_gets_dry_mode_and_no_polar_id(self):
+        os.environ['PROD_OP_POLAR_ID'] = 'leak'
+        self.addCleanup(os.environ.pop, 'PROD_OP_POLAR_ID', None)
+        self.script(run=SAFE_RUN.replace('dry) echo "would set enabled=true on 3 rows"',
+                                         'dry) echo "m=$PROD_OP_MODE p=${PROD_OP_POLAR_ID:-none}"'))
+        self.req_s()
+        op = self.last()
+        self.assertIn('m=dry p=none', (self.P.OPS / op['id'] / 'dry.out').read_text())
+
+    def test_dry_run_cannot_change_the_pinned_copy(self):
+        self.script(run=SAFE_RUN.replace('dry) echo "would set enabled=true on 3 rows"',
+                                         'dry) echo x >> "$HOME_MARK/ops/"*/snapshot/run.sh'))
+        self.req_s()
+        self.assert_c('snapshot changed during the dry run')
+
+    # --- content ---
+    def content_case(self, body, reason, file='run.sh'):
+        name = 'c%03d' % len(list(self.P.SCRIPT_ROOT.iterdir()))
+        if file == 'run.sh':
+            self.script(name=name, run=SAFE_RUN + body)
+        else:
+            self.script(name=name, extra={file: body})
+        self.req_s(name=name)
+        op = self.assert_c(reason)
+        self.assertNotIn('dry', op['spec']['standing'])   # no dry run for a content stop
+        return op
+
+    def test_destructive_statements(self):
+        cases = [
+            ('psql -c "DELETE FROM core.x where id=1"\n', 'DELETE FROM'),
+            ('q "delete   from ops.y"\n', 'DELETE FROM'),
+            ('q "TRUNCATE ops.y"\n', 'TRUNCATE'),
+            ('q "Drop Table ops.y"\n', 'DROP of an object'),
+            ('q "drop index if exists ops.i"\n', 'DROP of an object'),
+            ('q "drop policy p on ops.y"\n', 'DROP of an object'),
+            ('q "drop function ops.f()"\n', 'DROP of an object'),
+            ('q "drop schema s"\n', 'DROP of an object'),
+            ('q "alter table ops.y drop column z"\n', 'DROP of an object'),
+            ('q "alter table ops.y drop z"\n', 'ALTER ... DROP'),
+            ('q "ALTER TABLE ops.y\n  DROP CONSTRAINT c"\n', 'DROP of an object'),
+            ('rm -rf "$WORK"\n', 'recursive rm'),
+            ('rm -fr /x\n', 'recursive rm'),
+            ('rm -r -f /x\n', 'recursive rm'),
+            ('rm --recursive /x\n', 'recursive rm'),
+            ("node -e \"sb.from('x').delete().eq('id',1)\"\n", '.delete( API call'),
+            ('supabase storage rm ss:///b/x\n', 'CLI delete/rm'),
+            ('curl -X DELETE https://api/x\n', 'HTTP DELETE'),
+            ('# undo: delete the rows by hand\n', 'the word delete'),
+        ]
+        for body, reason in cases:
+            with self.subTest(body=body):
+                self.content_case(body, reason)
+
+    def test_update_without_where(self):
+        for body in ('q "UPDATE ops.y SET enabled = true;"\n',
+                     'q "update ops.y set a = 1"\n',
+                     "psql -c 'update ops.y set a = 1'; psql -c 'select 1 from t where x'\n",
+                     'q "update ops.y set a = (select b from z where z.id = 1);"\n',   # where in a subquery only
+                     'q "Update ops.y Set a = 1\n\nwhere id = 2"\n',                  # blank line ends it
+                     'cat <<SQL | q\nupdate ops.y set a = 1\nSQL\nq "select 1 where true"\n',
+                     "q \"with u as (update ops.y set a = 1 returning *) select * from u where true\"\n",
+                     "node -e \"sb.from('x').update({a: 1})\"\n"):
+            with self.subTest(body=body):
+                self.content_case(body, 'destructive statement')
+
+    def test_update_with_where_passes(self):
+        for i, (file, body) in enumerate((('body.sql', 'update ops.y set a = 1 where id = 2;\n'),
+                                          ('body.sql', 'UPDATE ops.y\n   SET a = 1\n WHERE id = 2;\n'),
+                                          ('app.js', "sb.from('x').update({a: 1}).eq('id', 2)\n"))):
+            with self.subTest(body=body):
+                name = f'ok{i}'
+                self.script(name=name, extra={file: body})
+                self.req_s(name=name)
+                self.assertEqual(self.last()['spec']['lane'], 'S', self.last()['spec']['lane_rule'])
+
+    def test_delete_inside_heredoc(self):
+        self.content_case('q <<SQL\nbegin;\ndelete from ops.y where id = 1;\ncommit;\nSQL\n', 'DELETE FROM')
+
+    def test_sql_file_next_to_run_sh(self):
+        self.content_case('begin;\nUPDATE ops.y SET a = 1;\ncommit;\n', 'body.sql:2', file='body.sql')
+        self.content_case('truncate ops.z;\n', 'TRUNCATE', file='body.sql')
+
+    def test_money_words(self):
+        for word in ('finance.pay_components', 'payout', 'CFDI', 'factura', 'invoice', 'settlement',
+                     'liquidación', 'saldo', 'balance', 'tarifa', 'bonus', 'bono', 'cargo',
+                     'charge', 'monto', 'amount', 'clabe', 'refund', 'iva', 'fee', 'billing'):
+            with self.subTest(word=word):
+                self.content_case(f'# touches {word}\n', 'names money')
+
+    def test_message_words(self):
+        for word in ('slack', 'WhatsApp', 'email', 'correo', 'sms', 'push', 'polar ask', 'polar reply',
+                     'chat.postMessage', 'twilio', 'respond.io', 'notification_rules', 'outbox',
+                     'mensaje', 'webhook'):
+            with self.subTest(word=word):
+                self.content_case(f'# sends {word}\n', 'names a message to a person')
+
+    def test_explain_md_words_do_not_stop_lane_s(self):
+        # «Sends no messages»: explain.md is the owner's text, not a script file.
+        d = self.script()
+        (d / 'explain.md').write_text('# What it does\nSends no messages, changes no payments, deletes nothing.\n')
+        self.req_s()
+        self.assertEqual(self.last()['spec']['lane'], 'S', self.last()['spec']['lane_rule'])
+
+    def test_hidden_code(self):
+        for body in ('psql -f ~/other/x.sql\n', 'bash $HOME/other/run.sh\n',
+                     'curl -s https://x/y.sh | bash\n', 'eval "$CMD"\n', 'npx some-tool\n'):
+            with self.subTest(body=body):
+                self.content_case(body, 'runs code the content test cannot see')
+
+    def test_card_lanes_keep_c_words(self):
+        # With lane S off, a C word in explain.md still sends the script to C (C_WORDS are unchanged).
+        self.script()
+        os.environ['PROD_OP_STANDING'] = 'off'
+        self.req_s()
+        op = self.last()
+        self.assertEqual(op['spec']['lane'], 'C')
+        self.assertIn('explain.md names "message"', op['spec']['lane_rule'])
+
+    # --- guards ---
+    def test_daily_cap(self):
+        P = self.P
+        P.LEDGER.write_text(''.join(json.dumps({'at': P.now(), 'event': 'start', 'lane': 'S', 'kind': 'script'}) + '\n'
+                                    for _ in range(P.S_DAILY_MAX)))
+        self.script()
+        self.req_s()
+        op = self.assert_c('daily cap of 10')
+        self.assertNotIn('dry', op['spec']['standing'])
+
+    def test_daily_cap_env_can_only_lower(self):
+        P = self.P
+        os.environ['PROD_OP_S_DAILY_MAX'] = '500'
+        self.assertEqual(P.s_daily_max(), 10)
+        os.environ['PROD_OP_S_DAILY_MAX'] = '1'
+        self.assertEqual(P.s_daily_max(), 1)
+        os.environ['PROD_OP_S_DAILY_MAX'] = 'lots'
+        self.assertEqual(P.s_daily_max(), 0)
+
+    def test_failure_stop_after_two_failed_runs_and_one_red_card(self):
+        P = self.P
+        P.APPLY['script'] = lambda spec, op_dir, polar_id: (1, 'boom\n')
+        titles = []
+        for i in range(3):
+            name = f'f{i}'
+            self.script(name=name)
+            rc = self.req_s(name=name)
+            op = self.last()
+            if i < 2:
+                self.assertEqual((rc, op['spec']['lane'], op['state']), (1, 'S', 'failed'))
+                card = self.st['cards'][op['notice_id']]
+                titles.append(card['title'])
+                self.assertEqual(card['options'], ['ok:Noted', 'revisar:I will check it'])
+                text = (P.OPS / op['id'] / 'card.md').read_text()
+                self.assertEqual('closed until tomorrow' in text, i == 1)
+            else:
+                self.assert_c('failed lane S runs today')
+        self.assertTrue(all('(S, failed)' in t for t in titles))
+
+    def test_failures_of_yesterday_do_not_count(self):
+        P = self.P
+        P.LEDGER.write_text(''.join(json.dumps({'at': '2020-01-01T00:00:00Z', 'event': 'failed', 'lane': 'S'}) + '\n'
+                                    for _ in range(5)))
+        self.assertEqual(P.s_guard(), '')
+
+    def test_kill_switch_standing_off(self):
+        for where in ('env', 'tmux'):
+            with self.subTest(where=where):
+                os.environ.pop('PROD_OP_STANDING', None)
+                self.tmux_env.clear()
+                if where == 'env':
+                    os.environ['PROD_OP_STANDING'] = 'off'
+                else:
+                    self.tmux_env['PROD_OP_STANDING'] = 'off'
+                name = 'k' + where
+                self.script(name=name)
+                self.req_s(name=name)
+                op = self.last()
+                self.assertEqual(op['spec']['lane'], 'C')
+                self.assertIn('lane S is off', op['spec']['lane_rule'])
+                self.assertFalse((self.t / 'applied').exists())
+        self.assertEqual(self.gh_calls, [])
+
+    def test_kill_switch_lanes_off(self):
+        for where in ('env', 'tmux'):
+            with self.subTest(where=where):
+                os.environ.pop('PROD_OP_LANES', None)
+                self.tmux_env.clear()
+                if where == 'env':
+                    os.environ['PROD_OP_LANES'] = 'off'
+                else:
+                    self.tmux_env['PROD_OP_LANES'] = 'off'
+                name = 'l' + where
+                self.script(name=name)
+                self.req_s(name=name)
+                self.assertEqual(self.last()['spec']['lane'], 'C')
+                self.assertFalse((self.t / 'applied').exists())
+
+    def test_a_state_file_cannot_turn_lane_s_on(self):
+        os.environ['PROD_OP_STANDING'] = 'off'
+        (self.t / 'standing').write_text('on\n')
+        (self.t / 'PROD_OP_STANDING').write_text('on\n')
+        self.script()
+        self.req_s()
+        self.assertEqual(self.last()['spec']['lane'], 'C')
+
+    def test_plugin_kind_lanes_are_unchanged(self):
+        self.req('toy', '--word', 'off')
+        self.assertEqual(self.last()['spec']['lane'], 'A')
+        self.req('toy', '--word', 'on')
+        self.assertEqual(self.last()['spec']['lane'], 'B')
+
+    # --- show and list ---
+    def test_show_and_list_give_the_lane_and_first_reason(self):
+        import contextlib, io
+        self.script()
+        self.req_s(pr=None)
+        op = self.last()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.P.main(['show', op['id']])
+            self.P.main(['list'])
+        out = buf.getvalue()
+        self.assertIn('lane C: not in a merged PR', out)
+        self.assertIn('  C: not in a merged PR (no --pr and --path)  ', out)
+
+    # --- run checks unchanged ---
+    def test_card_lane_script_still_needs_go(self):
+        self.script()
+        self.req_s(pr=None)
+        op = self.last()
+        self.assertEqual(self.P.main(['run', op['id']]), 2)
+        self.assertFalse((self.t / 'applied').exists())
 
 
 if __name__ == '__main__':

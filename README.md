@@ -82,8 +82,23 @@ paths) in your own config file, not in this repo.
 ```
 prod-op request script --name backfill-orders --why "fill 120 missing rows" --explain-file why.md   # needs $PROD_OP_SCRIPT_ROOT/backfill-orders/run.sh dry|apply
 prod-op run <id>          # only after Go; refuses a second run
-prod-op show <id> | list
+prod-op show <id> | list [--lane A|S|B|C]
+prod-op undo <id>         # lane A or S, after the owner picks Undo on the notice card
 ```
+
+Lane S (standing go). The owner allows reviewed scripts in advance, so a script runs at once and the owner gets
+a notice card (Undo only when `run.sh` has a real `undo` case; a comment that names undo does not count). It is off
+until `PROD_OP_S_ORG` names a GitHub organisation. A script runs in lane S only when prod-op itself sees all of
+these: `--pr <repo>#<n> --path <folder>` names a PR merged into `staging` or `main` of a repo of that organisation,
+and every script file (all but `explain.md`) is a changed file of that PR and byte-identical (git blob hash) at its
+merge commit; no destructive statement (DELETE, TRUNCATE, DROP, ALTER ... DROP, UPDATE with no WHERE, recursive
+rm, API or CLI delete), no money word, no message word and no hidden code (a file outside the folder, `curl | sh`,
+`eval`, `npx`) in the script files; and `bash run.sh dry`, run by prod-op on a copy of the pinned folder, exits 0
+within 300 s. A failed check gives the card lane of today, and `prod-op show` / `list` print the first reason. At
+most 10 S runs a day; after 2 failed S runs in a UTC day lane S is closed until the next day. Kill switch:
+`PROD_OP_STANDING=off` or `PROD_OP_LANES=off`, in the environment or in the tmux global environment
+(`tmux set-environment -g PROD_OP_STANDING off`). A file in the state folder cannot change it. `prod-op run` refuses
+lane S ops.
 
 ### polar-notify
 No model, runs every few seconds from cron/launchd/systemd. It reads decided approval cards and types the owner's
@@ -171,6 +186,10 @@ POLAR_BIN=~/polar/bin/polar
 | `POLAR_BIN` | approval app CLI (agent-bus, polar-notify and prod-op) | `polar` |
 | `PROD_OP_SCRIPT_ROOT` | folder of prod-op script folders | `~/.local/share/agent-tasks` |
 | `PROD_OP_PLUGINS` | folder of prod-op plugins (`*.py`, see prod-op) | none |
+| `PROD_OP_S_ORG` | GitHub organisation whose merged PRs prod-op lane S trusts; unset turns lane S off | none |
+| `PROD_OP_STANDING` | `off` turns prod-op lane S off (also read from the tmux global environment) | on |
+| `PROD_OP_S_DAILY_MAX` | lowers the lane S daily cap (it cannot go above 10) | `10` |
+| `PROD_OP_DRY_TIMEOUT` | seconds that prod-op waits for the lane S dry run (1 to 1800) | `300` |
 | `PROD_OP_SECRET_EXTRA` | one more regex that prod-op hides in output | none |
 | `PROD_OP_TMUX` | tmux path for prod-op when it is not on PATH | `tmux` |
 | `AGENT_BUS_LANG` | `en` or `es`: the fixed owner-facing texts (attach line, two-copies and taken-over notices, prod-op card) | `en` |

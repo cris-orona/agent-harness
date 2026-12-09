@@ -1,15 +1,26 @@
 #!/usr/bin/env python3
 """prod-op: production steps that a session runs only after the owner's Go in the approval app (Polar).
 
-  prod-op request script --name DIR --why "..." --explain-file FILE   # $PROD_OP_SCRIPT_ROOT/DIR/run.sh, modes: dry | apply
+  prod-op request script --name DIR [--pr REPO#N --path FOLDER] --why "..." --explain-file FILE
+                                                     # $PROD_OP_SCRIPT_ROOT/DIR/run.sh, modes: dry | apply [| undo]
   prod-op run ID                                     # only after Go in Polar; runs once
-  prod-op undo ID                                    # lane A only, after the owner picks Undo on its notice card
-  prod-op show ID | list [--lane A|B|C]
+  prod-op undo ID                                    # lane A or S, after the owner picks Undo on its notice card
+  prod-op show ID | list [--lane A|S|B|C]
 
 Lanes (fixed rules in prod-op; the agent cannot choose one; PROD_OP_LANES=off puts every step in C):
   A  runs at once, then the owner gets a notice card with Undo. Only a plugin kind can be lane A: it registers a
      `lane` function that answers "A" and an `undo` function (see Plugins). At most A_DAILY_MAX a day (counted
      under a lock); A_FAIL_MAX failed A runs of one kind in 7 days send that kind back to a card lane.
+  S  standing go (the owner allows it once, in advance): a reviewed script runs at once, then the owner gets a
+     notice card like lane A. It is on only when PROD_OP_S_ORG names a GitHub organisation. prod-op itself must see
+     ALL of: --pr names a PR merged into staging or main of a repo of that organisation, and every script file (all
+     but explain.md) is in that PR under --path and byte-identical at its merge commit; no destructive statement,
+     money word, message word or hidden code in the script files (content_stop); `bash run.sh dry`, run by prod-op
+     on the pinned copy, exits 0 within PROD_OP_DRY_TIMEOUT (300 s). At most S_DAILY_MAX (10) S runs a day
+     (PROD_OP_S_DAILY_MAX can only lower it); S_FAIL_MAX (2) failed S runs in a UTC day close lane S until the next
+     day. PROD_OP_STANDING=off or PROD_OP_LANES=off, in the environment or in the tmux global environment, turns
+     S off. A failed check gives the lane without S, with the reason in lane_rule (prod-op show / list). A notice
+     card offers Undo only when run.sh has a real `undo` case.
   B  one Go card per step, marked "(B)" so the approval app can group them: a plugin kind whose `lane` function says
      B, and a script folder with a CARRIL file that says B and an `undo` mode in run.sh.
   C  one Go card, as before: everything else, and always a step whose spec or files name money, messages or
@@ -28,7 +39,8 @@ the hash still matches, and that the op did not run before. Each run is logged i
 build_<kind> and apply_<kind> function and registering them in BUILD and APPLY.
 
 Environment: POLAR_BIN (approval app CLI, default `polar`), PROD_OP_SCRIPT_ROOT (default ~/.local/share/agent-tasks),
-PROD_OP_PLUGINS (a folder of *.py plugins, see below), PROD_OP_SECRET_EXTRA (one more regex to hide in output),
+PROD_OP_PLUGINS (a folder of *.py plugins, see below), PROD_OP_S_ORG (GitHub organisation for lane S; unset =
+lane S off), PROD_OP_STANDING, PROD_OP_S_DAILY_MAX, PROD_OP_DRY_TIMEOUT (lane S), PROD_OP_SECRET_EXTRA (one more regex to hide in output),
 PROD_OP_TMUX (tmux path if it is not on PATH), AGENT_BUS_LANG (en or es: the owner-facing card text).
 
 Plugins: PROD_OP_PLUGINS=<dir>. prod-op imports each <dir>/*.py in name order and calls its `register(op)`.
@@ -51,6 +63,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -99,6 +112,55 @@ GO_HOURS = 12            # a Go older than this does not run
 A_DAILY_MAX = 20
 A_FAIL_MAX = 2           # failed A runs of one kind in 7 days: that kind goes to a card lane
 NOTICE_HOURS = 24
+# ---------- lane S (standing go) constants ----------
+S_RULE = 'standing go (owner decision)'
+S_DAILY_MAX = 10          # PROD_OP_S_DAILY_MAX may only lower it; a higher cap is a reviewed source change
+S_FAIL_MAX = 2            # failed S runs in one UTC day: lane S is off until the next day
+S_DRY_TIMEOUT = 300       # seconds; PROD_OP_DRY_TIMEOUT, clamped to 1..1800
+S_BASES = ('staging', 'main')
+S_EXPLAIN = 'explain.md'  # the owner's text in the folder; exempt from the PR match and the content test
+PR_RE = re.compile(r'^(?:([A-Za-z0-9][A-Za-z0-9-]{0,38})/)?([A-Za-z0-9_.-]{1,100})#([1-9][0-9]{0,6})$')
+PATH_RE = re.compile(r'^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$')
+
+# Content test of lane S. Case-insensitive, on the raw text of every script file (comments, heredocs and .sql
+# files included). Each entry: (class, label, pattern). A hit sends the script to its card lane.
+_I = re.I | re.M
+S_DESTRUCTIVE = [
+    ('delete', 'DELETE FROM', re.compile(r'\bdelete\s+from\b', _I)),
+    ('delete', 'TRUNCATE', re.compile(r'\btruncate\b', _I)),
+    ('delete', 'DROP of an object', re.compile(
+        r'\bdrop\s+(?:if\s+exists\s+)?(?:table|column|schema|index|function|procedure|policy|constraint|view|'
+        r'materialized|trigger|type|sequence|extension|database|role|owned|publication|rule|aggregate|domain|'
+        r'not\s+null|default)\b', _I)),
+    ('delete', 'ALTER ... DROP', re.compile(r'\balter\b[^;]*?\bdrop\b', _I | re.S)),
+    ('delete', 'MERGE ... THEN DELETE', re.compile(r'\bthen\s+delete\b', _I)),
+    ('delete', 'recursive rm', re.compile(r'\brm\s+(?:-[A-Za-z]*\s+)*(?:-[A-Za-z]*[rR][A-Za-z]*|--recursive)\b', _I)),
+    ('delete', '.delete( API call', re.compile(r'\.\s*delete\s*\(', _I)),
+    ('delete', '.remove( API call', re.compile(r'\.\s*remove\s*\(', _I)),
+    ('delete', 'HTTP DELETE', re.compile(r'(?:-X\s*|--request\s+|method\s*[:=]\s*[\'"]?)delete\b', _I)),
+    ('delete', 'CLI delete/rm', re.compile(
+        r'\b(?:supabase|gh|doppler|railway|vercel|kubectl|gcloud|aws|stripe|psql)\b[^\n]*\b(?:delete|destroy|rm)\b', _I)),
+    ('delete', 'the word delete', re.compile(r'\bdelete\b', _I)),
+]
+# Money words: the money part of C_WORDS plus common billing, bank and price words.
+S_MONEY = re.compile(
+    r'(pay|pago|payout|cfdi|factur|invoice|settle|liquid|finance|transfer|cobro|cargo|charge|'
+    r'deduc|penal|retenc|hold|balance|saldo|tarif|billing|refund|reembols|devoluci|amount|monto|importe|bank|banco|'
+    r'clabe|debit|credit|abono|bonus|bonif|\bbonos?\b|comision|commission|price|precio|pricing|costo|\bcost\b|'
+    r'\bcosts\b|\bfees?\b|\biva\b|\brates?\b|currency|\bmxn\b|receivable|payable|wallet|adeudo|deuda|\bdebt|'
+    r'descuento|discount|subtotal|ledger)', re.I)
+# Messages to a person. «notif» stays a stop: a notification table can decide who gets an alert, so a read of it
+# cannot be told from a change.
+S_MESSAGE = re.compile(
+    r'(slack|whatsapp|wa_send|twilio|respond\.?io|respond_io|\bsms\b|e-?mail|correo|sendgrid|mailgun|smtp|resend|'
+    r'\bpush\b|\bfcm\b|exp\.host|expo_push|onesignal|apns|telegram|discord|webhook|polar\s+(?:ask|reply|report|'
+    r'notify|send)|polar-notify|chat\.postmessage|chat_postmessage|send_?message|sendmessage|notif|outbox|'
+    r'broadcast|blast|reoffer|mensaje|message|envia|enviar|reenv)', re.I)
+# A script that runs code the content test cannot see (a file outside its folder, code from the network, eval).
+S_HIDDEN = re.compile(
+    r'((?:~|\$HOME|\$\{HOME\}|/Users/|/private/|/tmp/|/var/|/opt/)[^\s"\']*\.(?:sql|sh|bash|py|js|mjs|cjs|ts|rb)\b|'
+    r'\b(?:curl|wget)\b[^\n]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|\b(?:curl|wget)\b[^\n]*\|\s*(?:psql|python3?|node)\b|'
+    r'\beval\b|\bnpx\b|\bpnpm\s+dlx\b|\bbunx\b)', re.I)
 C_WORDS = re.compile(
     r'(pay|pago|payout|invoice|factur|settle|liquid|transfer|cobro|cargo|charge|refund|deduc|penal|retenc|hold|'
     r'balance|saldo|whatsapp|twilio|sms|e-?mail|correo|chat\.postmessage|chat_postmessage|slack_send|send_message|'
@@ -125,7 +187,18 @@ TEXTS = {
            'r_off': 'lanes are off (PROD_OP_LANES=off)', 'r_words': 'names "{w}" (money, messages or deletion)',
            'r_script_b': 'script with CARRIL B and an undo mode', 'r_script_c': 'script without CARRIL B or without an undo mode',
            'r_no_rule': 'kind without a lane rule', 'r_a_needs_undo': 'lane A needs an undo function',
-           'r_closed': 'lane A is closed: {why}', 'cap': 'cap of {n} A steps today', 'fails': '{n} failed A runs of {kind} in 7 days'},
+           'r_closed': 'lane A is closed: {why}', 'cap': 'cap of {n} A steps today', 'fails': '{n} failed A runs of {kind} in 7 days',
+           'r_s_no': 'lane S not used: {why} · {rule}', 's_pr_line': '; PR {repo}#{number}',
+           's_ok_title': 'Production (S, ran): ', 's_fail_title': 'Production (S, failed): ',
+           's_ok_line': 'Ran without a card by the standing go', 's_fail_line': 'Failed under the standing go; check it',
+           's_section': '## Lane S (standing go)\nWhat ran: {what}',
+           's_what': 'Script {name} (files: {names}).\n\n## Merged PR\n{repo}#{number} in {base}, commit {commit}; the {n} '
+                     'script files are identical to {path}/ at that commit.',
+           's_dry': '## Dry run\nRun by prod-op on the pinned copy: passed, exit {exit}, {secs} s.\nLast line: {last}',
+           's_res_ok': 'It passed. ', 's_res_undo': '"Undo" runs the undo mode of the script.',
+           's_res_noundo': 'This script has no undo mode: if something looks wrong, pick "I will check it".',
+           's_res_fail': 'It failed: read the output.',
+           's_stopped': ' This is failure {n} of today: lane S is closed until tomorrow (UTC); the next steps need a card.'},
     'es': {'title': 'Producción: ', 'exact': 'Cambio exacto: ', 'go': 'Correr en producción', 'no': 'No correr',
            'why_err': '--why: one plain line in Spanish for the owner',
            'script_detail': 'Script {name}, archivos: {names}. Ver antes: prod-op show ID',
@@ -140,7 +213,19 @@ TEXTS = {
            'r_script_b': 'script con CARRIL B y modo undo', 'r_script_c': 'script sin CARRIL B o sin modo undo',
            'r_no_rule': 'tipo sin regla de carril', 'r_a_needs_undo': 'el carril A necesita una función undo',
            'r_closed': 'el carril A está cerrado: {why}', 'cap': 'tope de {n} pasos A hoy',
-           'fails': '{n} fallos A de {kind} en 7 días'},
+           'fails': '{n} fallos A de {kind} en 7 días',
+           'r_s_no': 'carril S no: {why} · {rule}', 's_pr_line': '; PR {repo}#{number}',
+           's_ok_title': 'Producción (S, ya corrió): ', 's_fail_title': 'Producción (S, falló): ',
+           's_ok_line': 'Corrió sin card por el go permanente', 's_fail_line': 'Falló en el go permanente; revisa',
+           's_section': '## Carril S (go permanente)\nQué corrió: {what}',
+           's_what': 'Script {name} (archivos: {names}).\n\n## PR fusionado\n{repo}#{number} en {base}, commit {commit}; '
+                     'los {n} archivos del script son idénticos a {path}/ en ese commit.',
+           's_dry': '## Prueba en seco\nLa corrió prod-op con la copia fijada: salió bien, exit {exit}, {secs} s.\n'
+                    'Última línea: {last}',
+           's_res_ok': 'Salió bien. ', 's_res_undo': '«Deshacer» corre el modo undo del script.',
+           's_res_noundo': 'Este script no tiene modo undo: si algo se ve mal, elige «Lo reviso».',
+           's_res_fail': 'Falló: revisa la salida.',
+           's_stopped': ' Es el fallo {n} de hoy: el carril S queda apagado hasta mañana (UTC); los pasos siguientes piden card.'},
 }
 
 
@@ -236,8 +321,8 @@ def build_script(a, op_dir):
     spec = {'kind': 'script', 'name': a.name, 'files': files}
     names = ', '.join(sorted(files))
     detail = txt('script_detail', name=a.name, names=names)
-    note = ('prod-op does not run the script before the Go. Run `bash run.sh dry` yourself first and put '
-            'its result in --why.\nFiles: ' + names + '\n')
+    note = ('prod-op runs `bash run.sh dry` itself only for a lane S check (--pr and --path). Otherwise run it '
+            'yourself first and put its result in --why.\nFiles: ' + names + '\n')
     return spec, f'script {a.name}', note, detail
 
 
@@ -251,9 +336,15 @@ def apply_script(spec, op_dir, polar_id):
 
 BUILD = {'script': build_script}
 APPLY = {'script': apply_script}
-ARGS = {'script': lambda k: k.add_argument('--name', required=True)}
+def _script_args(k):
+    k.add_argument('--name', required=True)
+    k.add_argument('--pr', help='merged PR that holds the script folder: <repo>#<n> (org from PROD_OP_S_ORG)')
+    k.add_argument('--path', help='folder of the script in that repo (with --pr)')
+
+
+ARGS = {'script': _script_args}
 LANE = {}   # kind -> lane(spec, op_dir) from a plugin; the script kind has its own rule in choose_lane
-UNDO = {}   # kind -> undo(spec, op_dir, polar_id); a kind needs one to be lane A
+UNDO = {}   # kind -> undo(spec, op_dir, polar_id); a plugin kind needs one to be lane A
 
 
 def register_kind(name, build, apply, add_args=None, lane=None, undo=None):
@@ -322,8 +413,346 @@ def a_guard(kind, rows=None):
     return ''
 
 
+# ---------- lane S: standing go ----------
+
+def _off(value):
+    return (value or '').strip().lower() in ('off', '0', 'no', 'false')
+
+
+def s_org():
+    """The GitHub organisation whose merged PRs lane S trusts (PROD_OP_S_ORG), or '' when none is set."""
+    return (os.environ.get('PROD_OP_S_ORG') or '').strip()
+
+
+def tmux_global(name):
+    """The value of NAME in the tmux server's global environment, or ''. The owner sets a kill switch there
+    (tmux set-environment -g PROD_OP_STANDING off), so sessions that are running already see it too."""
+    tmux = shutil.which('tmux') or os.environ.get('PROD_OP_TMUX') or 'tmux'
+    try:
+        p = subprocess.run([tmux, 'show-environment', '-g', name], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ''
+    line = (p.stdout or '').strip()
+    return line.split('=', 1)[1] if p.returncode == 0 and line.startswith(name + '=') else ''
+
+
+def standing_on():
+    """Lane S is on when an organisation is set and neither PROD_OP_LANES nor PROD_OP_STANDING says off, in this
+    process's environment or in the tmux global environment. Any «off» wins; no file under the state folder can
+    turn it on or off."""
+    if not lanes_on() or not s_org():
+        return False
+    for name in ('PROD_OP_STANDING', 'PROD_OP_LANES'):
+        if _off(os.environ.get(name)) or _off(tmux_global(name)):
+            return False
+    return True
+
+
+def s_daily_max():
+    raw = os.environ.get('PROD_OP_S_DAILY_MAX')
+    if raw is None:
+        return S_DAILY_MAX
+    try:
+        return max(0, min(S_DAILY_MAX, int(raw)))
+    except ValueError:
+        return 0
+
+
+def s_dry_timeout():
+    try:
+        return max(1.0, min(1800.0, float(os.environ.get('PROD_OP_DRY_TIMEOUT') or S_DRY_TIMEOUT)))
+    except ValueError:
+        return float(S_DRY_TIMEOUT)
+
+
+def s_fails_today(rows=None):
+    rows = ledger_rows() if rows is None else rows
+    today = now()[:10]
+    return sum(1 for r in rows if r.get('event') == 'failed' and r.get('lane') == 'S'
+               and str(r.get('at', ''))[:10] == today)
+
+
+def s_guard(rows=None):
+    """'' when lane S is open today, else why it is closed (daily cap, or the failure stop)."""
+    rows = ledger_rows() if rows is None else rows
+    today = now()[:10]
+    ran = sum(1 for r in rows if r.get('event') == 'start' and r.get('lane') == 'S' and str(r.get('at', ''))[:10] == today)
+    cap = s_daily_max()
+    if ran >= cap:
+        return f'daily cap of {cap} lane S runs reached'
+    fails = s_fails_today(rows)
+    if fails >= S_FAIL_MAX:
+        return f'{fails} failed lane S runs today; lane S is off until tomorrow (UTC)'
+    return ''
+
+
+def git_blob_sha(data):
+    return hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest()
+
+
+def gh_api(path):
+    """One read of the GitHub REST API through the server's `gh` login. Raises Refuse on any error."""
+    try:
+        p = subprocess.run(['gh', 'api', '-H', 'Accept: application/vnd.github+json', path],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Refuse(f'gh error: {e!r}')
+    if p.returncode != 0:
+        raise Refuse(f'gh error (exit {p.returncode}) on {path.split("?")[0]}: {tail(p.stderr, 2)}')
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        raise Refuse(f'gh error: no JSON for {path.split("?")[0]}')
+
+
+def is_script_file(rel, texts):
+    """Every snapshot file is a script file, except a root explain.md that no other file names (a file that is
+    named by the script could be run or read by it)."""
+    if rel.lower() != S_EXPLAIN:
+        return True
+    return any(re.search(r'explain\.md', t, re.I) for r2, t in texts.items() if r2 != rel)
+
+
+def _line_of(text, pos):
+    return text.count('\n', 0, pos) + 1
+
+
+def update_without_where(text):
+    """(line, snippet) of the first SQL UPDATE ... SET whose statement has no WHERE at its own level, else None.
+    The statement ends at «;», at a double quote, at a single quote that ends a line, at a blank line, at a line
+    with one word only (a heredoc end), at a «)» that closes a paren opened before it, or at the end of the text.
+    A WHERE inside parentheses (a subquery) does not count. Doubt means a hit."""
+    for m in re.finditer(r'\bupdate\s+(?:only\s+)?[\w."]+(?:\s+(?:as\s+)?\w+)?\s+set\b', text, re.I):
+        i, depth, n = m.end(), 0, len(text)
+        found = False
+        while i < n:
+            c = text[i]
+            if c == ';' or c == '"':
+                break
+            if c == "'" and re.match(r"'[ \t]*(\n|$)", text[i:i + 50]):
+                break
+            if c == '\n':
+                rest = text[i + 1:].split('\n', 1)[0]
+                if not rest.strip() or re.match(r'^\s*[A-Za-z_]+\s*$', rest):
+                    break
+            if c == '(':
+                depth += 1
+            elif c == ')':
+                depth -= 1
+                if depth < 0:
+                    break
+            elif depth == 0 and (c in 'wW') and re.match(r'where\b', text[i:i + 6], re.I) \
+                    and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == '_')):
+                found = True
+                break
+            i += 1
+        if not found:
+            return _line_of(text, m.start()), m.group(0)
+    return None
+
+
+API_UPDATE_FILTER = re.compile(r'\.\s*(eq|neq|match|in_?|filter|lt|lte|gt|gte|is_?|like|ilike|contains)\s*\(', re.I)
+
+
+def api_update_without_filter(text):
+    """(line, snippet) of a client `.update(` call with no filter (.eq(, .match(, ...) before its statement ends."""
+    for m in re.finditer(r'\.\s*update\s*\(', text, re.I):
+        end = re.search(r';|\n\s*\n', text[m.end():])
+        stmt = text[m.end():m.end() + (end.start() if end else 2000)]
+        if not API_UPDATE_FILTER.search(stmt):
+            return _line_of(text, m.start()), m.group(0)
+    return None
+
+
+def content_stop(texts):
+    """The content rule of lane S on the script files only: '' when no file has a destructive statement, a money
+    word, a message to a person, or code the test cannot see; else the first reason, with file and line."""
+    for rel in sorted(texts):
+        if not is_script_file(rel, texts):
+            continue
+        t = texts[rel]
+        for _cls, label, pat in S_DESTRUCTIVE:
+            m = pat.search(t)
+            if m:
+                return f'{rel}:{_line_of(t, m.start())} destructive statement ({label}: «{m.group(0)[:40]}»)'
+        hit = update_without_where(t)
+        if hit:
+            return f'{rel}:{hit[0]} destructive statement (UPDATE without WHERE: «{hit[1][:40]}»)'
+        hit = api_update_without_filter(t)
+        if hit:
+            return f'{rel}:{hit[0]} destructive statement (API update without a filter)'
+        m = S_MONEY.search(t)
+        if m:
+            return f'{rel}:{_line_of(t, m.start())} names money («{m.group(0)}»)'
+        m = S_MESSAGE.search(t)
+        if m:
+            return f'{rel}:{_line_of(t, m.start())} names a message to a person («{m.group(0)}»)'
+        m = S_HIDDEN.search(t)
+        if m:
+            return f'{rel}:{_line_of(t, m.start())} runs code the content test cannot see («{m.group(0)[:40]}»)'
+    return ''
+
+
+def pr_check(pr, path, snap, texts):
+    """(result dict, reason). reason '' when the PR is merged into staging or main of a repo of the lane S
+    organisation and every script file of the snapshot is in the PR's changed files and byte-identical at the
+    merge commit."""
+    m = PR_RE.match(pr or '')
+    if not m:
+        return {}, f'--pr {pr!r} is not <repo>#<number> or <org>/<repo>#<number>'
+    org, repo, number = (m.group(1) or s_org()), m.group(2), int(m.group(3))
+    if org.lower() != s_org().lower():
+        return {}, f'PR repo {org}/{repo} is outside the organisation {s_org()}'
+    path = (path or '').strip().strip('/')
+    if not PATH_RE.match(path) or any(p in ('.', '..') for p in path.split('/')):
+        return {}, f'--path {path!r} is not a plain folder path in the repo'
+    try:
+        info = gh_api(f'repos/{org}/{repo}/pulls/{number}')
+        full = str(((info.get('base') or {}).get('repo') or {}).get('full_name') or '')
+        res = {'repo': full or f'{org}/{repo}', 'number': number, 'base': (info.get('base') or {}).get('ref'),
+               'merged': bool(info.get('merged')), 'merge_commit': info.get('merge_commit_sha'),
+               'merged_at': info.get('merged_at'), 'path': path, 'files': {}}
+        if full.split('/')[0].lower() != s_org().lower():
+            return res, f'PR repo {full or "?"} is outside the organisation {s_org()}'
+        if not res['merged'] or not re.match(r'^[0-9a-f]{40}$', res['merge_commit'] or ''):
+            return res, f'not in a merged PR ({full}#{number} is {info.get("state")}, not merged)'
+        if res['base'] not in S_BASES:
+            return res, f'PR {full}#{number} is merged into {res["base"]}, not staging or main'
+        changed, page = set(), 1
+        while True:
+            rows = gh_api(f'repos/{full}/pulls/{number}/files?per_page=100&page={page}')
+            if not isinstance(rows, list):
+                raise Refuse('gh error: PR file list is not a list')
+            changed |= {r.get('filename') for r in rows if r.get('status') != 'removed'}
+            if len(rows) < 100 or page >= 30:
+                break
+            page += 1
+        first = ''
+        for rel in sorted(texts):
+            if not is_script_file(rel, texts):
+                continue
+            repo_path = f'{path}/{rel}'
+            local = git_blob_sha((snap / rel).read_bytes())
+            if repo_path not in changed:
+                res['files'][rel] = 'not in the PR'
+            else:
+                meta = gh_api(f'repos/{full}/contents/{repo_path}?ref={res["merge_commit"]}')
+                same = isinstance(meta, dict) and meta.get('type') == 'file' and meta.get('sha') == local
+                res['files'][rel] = 'same' if same else 'different'
+            if res['files'][rel] != 'same' and not first:
+                first = (f'{rel} is not in merged PR {full}#{number} under {path}/' if res['files'][rel] == 'not in the PR'
+                         else f'{rel} differs from {path}/{rel} at the merge commit of {full}#{number}')
+        if not res['files']:
+            first = 'no script file to compare'
+        return res, first
+    except Refuse as e:
+        return {'repo': f'{org}/{repo}', 'number': number}, str(e)
+
+
+def dry_run(op_dir, snap):
+    """Run `bash run.sh dry` on a copy of the pinned snapshot, with the session's own environment (the same as
+    apply gets) and a timeout. Returns (result dict, output)."""
+    work = op_dir / 'dry-snapshot'
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.copytree(snap, work, symlinks=True)
+    env = dict(os.environ, PROD_OP_MODE='dry')
+    env.pop('PROD_OP_POLAR_ID', None)
+    raw = op_dir / 'dry.raw'
+    limit, t0, timed_out = s_dry_timeout(), time.monotonic(), False
+    with open(raw, 'wb') as fh:
+        p = subprocess.Popen(['bash', 'run.sh', 'dry'], cwd=work, env=env, stdout=fh, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            rc = p.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(p.pid, 9)
+            except OSError:
+                pass
+            rc = p.wait()
+    secs = round(time.monotonic() - t0, 1)
+    out = redact(raw.read_bytes()[:SCRIPT_MAX_BYTES].decode(errors='replace'))
+    raw.unlink()
+    shutil.rmtree(work, ignore_errors=True)
+    return {'dry_ok': rc == 0 and not timed_out, 'exit': rc, 'secs': secs, 'timeout': timed_out,
+            'timeout_limit': limit}, out
+
+
+def has_undo_mode(run_sh):
+    """True when run.sh has an `undo` case label at the start of a line, or tests its first argument against undo.
+    A comment line does not count: «(there is no undo)» must not give the owner an Undo button, because a
+    script with a `*)` default case would then run that default. Doubt means no undo."""
+    code = '\n'.join(l for l in run_sh.splitlines() if not l.lstrip().startswith('#'))
+    label = re.search(r'^\s*(?:[\w"\'*-]+\s*\|\s*)*["\']?undo["\']?(?:\s*\|\s*[\w"\'*-]+)*\s*\)', code, re.M)
+    return bool(label or re.search(r'\$\{?1\}?"?\s*==?\s*["\']?undo\b', code))
+
+
+def standing_checks(a, spec, op_dir):
+    """The lane S checks for a script, before the lane lock (the dry run can take minutes). Returns the record
+    that goes into the spec, and the dry-run output ('' when it did not run). The order: switch, --pr, content,
+    PR, guard, dry run; the first failure is the reason and the later checks do not run."""
+    rec = {'rule': S_RULE, 'ok': False, 'reason': ''}
+    snap = op_dir / 'snapshot'
+    texts = {rel: (snap / rel).read_text(errors='replace') for rel in spec['files']}
+    rec['undo'] = has_undo_mode(texts.get('run.sh', ''))
+    if not s_org():
+        rec['reason'] = 'lane S is off (PROD_OP_S_ORG is not set)'
+        return rec, ''
+    if not standing_on():
+        rec['reason'] = 'lane S is off (PROD_OP_STANDING or PROD_OP_LANES)'
+        return rec, ''
+    if not getattr(a, 'pr', None):
+        rec['reason'] = 'not in a merged PR (no --pr and --path)'
+        return rec, ''
+    stop = content_stop(texts)
+    rec['content'] = stop or 'ok'
+    if stop:
+        rec['reason'] = stop
+        return rec, ''
+    pr, why = pr_check(a.pr, a.path, snap, texts)
+    rec['pr'] = pr
+    if why:
+        rec['reason'] = why
+        return rec, ''
+    why = s_guard()
+    if why:
+        rec['reason'] = why
+        return rec, ''
+    try:
+        dry, out = dry_run(op_dir, snap)
+    except Exception as e:
+        rec['dry'] = {'dry_ok': False, 'error': repr(e)}
+        rec['reason'] = f'dry run could not start: {e!r}'
+        return rec, ''
+    rec['dry'] = dry
+    if snapshot_files(snap) != spec['files']:
+        rec['reason'] = 'the snapshot changed during the dry run'
+        return rec, out
+    if not dry['dry_ok']:
+        rec['reason'] = (f'dry run timed out after {dry["timeout_limit"]:.0f} s' if dry['timeout']
+                         else f'dry run failed (exit {dry["exit"]}; a script needs a "dry" mode that exits 0)')
+        return rec, out
+    rec['ok'] = True
+    return rec, out
+
+
 def choose_lane(spec, op_dir):
-    """(lane, rule) from fixed rules. A step that fits no rule of A or B is C."""
+    """(lane, rule) from fixed rules. A step that fits no rule of A, S or B is C."""
+    lane, rule = _choose_lane_today(spec, op_dir)
+    if spec['kind'] == 'script' and 'standing' in spec:
+        st = spec['standing']
+        if st.get('ok'):
+            why = s_guard() if standing_on() else 'lane S is off (PROD_OP_STANDING or PROD_OP_LANES)'
+            if not why:
+                return 'S', S_RULE
+            st['ok'], st['reason'] = False, why
+        return lane, txt('r_s_no', why=st.get('reason', '?'), rule=rule)
+    return lane, rule
+
+
+def _choose_lane_today(spec, op_dir):
+    """(lane, rule) from the fixed rules of lanes A, B and C (lane S sits on top of them)."""
     if not lanes_on():
         return 'C', txt('r_off')
     kind = spec['kind']
@@ -447,9 +876,16 @@ def cmd_request(a):
     lock = None
     try:
         spec, summary, dry, detail = BUILD[a.kind](a, d)
+        if a.kind == 'script':
+            spec['standing'], s_out = standing_checks(a, spec, d)
+            if 'dry' in spec['standing']:
+                dry = (dry + '\n--- prod-op ran `bash run.sh dry` on the pinned copy: '
+                       + ('OK' if spec['standing']['dry'].get('dry_ok') else 'NOT OK')
+                       + f' (exit {spec["standing"]["dry"].get("exit")}, {spec["standing"]["dry"].get("secs")} s)\n'
+                       + s_out)
         lock = lane_lock()
         lane, rule = choose_lane(spec, d)
-        if lane != 'A':
+        if lane not in ('A', 'S'):
             lock.close()
             lock = None
         spec['lane'], spec['lane_rule'] = lane, rule
@@ -458,6 +894,8 @@ def cmd_request(a):
         requester = f'prod-op {op_id} {a.requester or own_requester()}'.strip()
         if lane == 'A':
             return lane_a(a, d, op_id, spec, h, summary, dry, detail, explain, why, requester, lock)
+        if lane == 'S':
+            return lane_s(a, d, op_id, spec, h, summary, dry, detail, explain, why, requester, lock)
         title = f'{txt("title")[:-2]}{" (B)" if lane == "B" else ""}: {summary} · {h[:10]}'
         detail = detail.replace('prod-op show ID', f'prod-op show {op_id}')
         line2 = txt('exact') + detail
@@ -501,8 +939,8 @@ def cmd_run(a):
         raise Refuse(f'the request is older than {GO_HOURS} h; make a new request')
     if spec_hash(op['spec']) != op['hash']:
         raise Refuse('the stored request changed after the Polar card; make a new request')
-    if op['spec'].get('lane') == 'A' or not op.get('polar_id'):
-        raise Refuse('a lane A op runs only from its request; make a new request')
+    if op['spec'].get('lane') in ('A', 'S') or not op.get('polar_id'):
+        raise Refuse('a lane A or S op runs only from its request; make a new request')
     st = polar(['status', op['polar_id']])
     if not str(st.get('title', '')).endswith(op['hash'][:10]):
         raise Refuse('the Polar card title does not carry this request hash')
@@ -596,12 +1034,86 @@ def lane_a(a, d, op_id, spec, h, summary, dry, detail, explain, why, requester, 
     return 0 if ok else 1
 
 
+def s_dry_lines(op_dir):
+    """The last line of the dry-run output that prod-op ran, for the notice."""
+    try:
+        text = (op_dir / 'dry.out').read_text()
+        out = text.split('--- prod-op ran', 1)[-1].split('\n', 1)[-1]
+    except OSError:
+        out = ''
+    return next((l.strip() for l in reversed(out.splitlines()) if l.strip()), txt('no_output'))[:200]
+
+
+def lane_s(a, d, op_id, spec, h, summary, dry, detail, explain, why, requester, lock=None):
+    """Lane S (standing go): run now through `execute`, then one notice card. Undo only when run.sh has an
+    `undo` mode."""
+    op = {'id': op_id, 'state': 'pending', 'created_at': now(), 'summary': summary, 'hash': h, 'polar_id': None,
+          'spec': spec}
+    save(d, op)
+    st = spec.get('standing') or {}
+    ledger({'at': now(), 'event': 'request', 'id': op_id, 'polar_id': None, 'hash': h, 'summary': summary,
+            'kind': spec['kind'], 'lane': 'S', 'rule': S_RULE,
+            'checks': {'pr': st.get('pr'), 'content': st.get('content'), 'dry': st.get('dry'),
+                       'undo': st.get('undo')}})
+    rc, out = execute(d, op, 'lane-S ' + op_id)
+    stopped = rc != 0 and s_fails_today() >= S_FAIL_MAX
+    if lock is not None:
+        lock.close()   # the S run is in the ledger; the daily cap counts it
+    ok = rc == 0
+    undo = ok and bool(st.get('undo'))
+    pr = st.get('pr') or {}
+    title = f'{txt("s_ok_title" if ok else "s_fail_title")}{summary} · {h[:10]}'
+    line2 = txt('s_ok_line' if ok else 's_fail_line') + txt('s_pr_line', repo=pr.get('repo'), number=pr.get('number'))
+    context = why[:279 - len(line2) - 1] + '\n' + line2
+    what = txt('s_what', name=spec['name'], names=', '.join(sorted(spec['files'])), repo=pr.get('repo'),
+               number=pr.get('number'), base=pr.get('base'), commit=str(pr.get('merge_commit'))[:9],
+               n=sum(1 for v in (pr.get('files') or {}).values() if v == 'same'), path=pr.get('path'))
+    dry_ = st.get('dry') or {}
+    result = (txt('s_res_ok') + txt('s_res_undo' if undo else 's_res_noundo') if ok
+              else txt('s_res_fail') + (txt('s_stopped', n=S_FAIL_MAX) if stopped else ''))
+    text = (explain + '\n\n' + txt('s_section', what=what) + '\n\n'
+            + txt('s_dry', exit=dry_.get('exit'), secs=dry_.get('secs'), last=s_dry_lines(d)) + '\n\n'
+            + txt('a_result') + '\n' + result + '\n```\n' + (tail(out, 20) or txt('no_output')) + '\n```\n\n'
+            + txt('see') + f' {op_id}\n')
+    (d / 'card.md').write_text(text)
+    opts = (['--option', 'ok:' + txt('ok')] + (['--option', 'undo:' + txt('undo')] if undo else ['--option', 'revisar:' + txt('check')])
+            if ok else ['--option', 'ok:' + txt('noted'), '--option', 'revisar:' + txt('check')])
+    try:
+        card = polar(['ask', 'decision', '--text-file', str(d / 'card.md'), '--title', title, '--context', context,
+                      '--force-context', '--expires-hours', str(NOTICE_HOURS), '--requester', requester,
+                      '--requester-label', a.requester_label or f'prod-op S {spec["kind"]}'] + opts)
+        op['notice_id'] = card['id']
+    except Exception as e:
+        op['notice_error'] = str(e) if isinstance(e, Refuse) else repr(e)
+        print(f'prod-op: the notice card failed: {op["notice_error"]}', file=sys.stderr)
+    save(d, op)
+    ledger({'at': now(), 'event': 'notice', 'id': op_id, 'polar_id': op.get('notice_id'), 'lane': 'S'})
+    print(f'op {op_id}: lane S ({S_RULE}): {op["state"]} (exit {rc}) without a card. Notice card '
+          f'{op.get("notice_id")}.' + (f' If the owner picks Undo: prod-op undo {op_id}' if undo else '')
+          + f'\n{tail(out)}')
+    return 0 if ok else 1
+
+
+def undo_script(spec, op_dir, polar_id):
+    snap = op_dir / 'snapshot'
+    if snapshot_files(snap) != spec['files']:
+        raise Refuse('the script copy changed after the request; undo it with a normal request')
+    return run_cmd(['bash', 'run.sh', 'undo'], cwd=snap,
+                   env=dict(os.environ, PROD_OP_MODE='undo', PROD_OP_POLAR_ID=polar_id))
+
+
+UNDO['script'] = undo_script   # only a lane S script op reaches it (see cmd_undo)
+
+
 def cmd_undo(a):
     d, op = load(a.id)
     if spec_hash(op['spec']) != op['hash']:
         raise Refuse('the stored request changed after the lane A run; undo it with a normal request')
-    if op['spec'].get('lane') != 'A' or op['state'] != 'done':
-        raise Refuse('undo is only for a lane A op that is done')
+    if op['spec'].get('lane') not in ('A', 'S') or op['state'] != 'done':
+        raise Refuse('undo is only for a lane A or S op that is done')
+    if op['spec']['kind'] == 'script' and not (op['spec'].get('lane') == 'S'
+                                               and (op['spec'].get('standing') or {}).get('undo')):
+        raise Refuse('this script has no undo mode')
     if op.get('undo_state') == 'done':
         raise Refuse('this op was undone already')
     retry = op.get('undo_state') in ('failed', 'interrupted')
@@ -621,8 +1133,18 @@ def cmd_undo(a):
     return 0 if rc == 0 else 1
 
 
+def lane_line(spec):
+    """«S» or «C: <first reason>»: the lane and, for a script that did not get lane S, why."""
+    lane = spec.get('lane', '-')
+    st = spec.get('standing') or {}
+    if spec.get('kind') == 'script' and lane != 'S' and st.get('reason'):
+        return f'{lane}: {st["reason"]}'
+    return lane
+
+
 def cmd_show(a):
     d, op = load(a.id)
+    print(f'lane {lane_line(op["spec"])} ({op["spec"].get("lane_rule", "")})')
     print(json.dumps(op, indent=2, ensure_ascii=False))
     for f in ('dry.out', 'run.out'):
         if (d / f).exists():
@@ -640,7 +1162,7 @@ def cmd_list(a):
             lane = op['spec'].get('lane', '-')
             if getattr(a, 'lane', None) and lane != a.lane:
                 continue
-            rows.append((op['created_at'], op['id'], lane, op['state'] + ('/undone' if op.get('undo_state') == 'done' else ''),
+            rows.append((op['created_at'], op['id'], lane_line(op['spec']), op['state'] + ('/undone' if op.get('undo_state') == 'done' else ''),
                          op.get('polar_id') or op.get('notice_id') or '-', op['summary']))
         except Exception:
             continue
@@ -667,8 +1189,11 @@ def main(argv=None):
         s = sub.add_parser(name)
         s.add_argument('id')
     ls = sub.add_parser('list')
-    ls.add_argument('--lane', choices=('A', 'B', 'C'))
+    ls.add_argument('--lane', choices=('A', 'S', 'B', 'C'))
     a = p.parse_args(argv)
+    if a.cmd == 'request' and a.kind == 'script' and bool(a.pr) != bool(a.path):
+        print('prod-op: --pr and --path go together', file=sys.stderr)
+        return 2
     try:
         return {'request': cmd_request, 'run': cmd_run, 'show': cmd_show, 'list': cmd_list, 'undo': cmd_undo}[a.cmd](a)
     except Refuse as e:
