@@ -8596,6 +8596,19 @@ def place_hint(host, hint):
     return hint if re.fullmatch(r"w\d+:p\w+", hint) else ""
 
 
+def laptop_pane(c, sid, pane):
+    """The pane of laptop session `sid` on this machine: its live pane in Herdr when listed, else `pane`
+    (sessions.pane). A tab the owner moves by hand gets a new pane id and leaves sessions.pane stale; herdr-deliver
+    then finds no box (exit 5) and the text went to the router. A changed pane is written back to the column."""
+    live = live_agent_panes().get(sid)
+    if not live:
+        return pane
+    if live != pane:
+        with c:
+            c.execute("UPDATE sessions SET pane=? WHERE session_id=?", (live, sid))
+    return live
+
+
 def _delivery_try(c, d, again=False):
     did = d["id"]
     if not d["session_id"]:  # a line for the router inbox: the router's machine of now (it may have moved)
@@ -8676,7 +8689,8 @@ def _delivery_try(c, d, again=False):
                     tell_taken_over(c, sid)
             return res
         return False, f"queued {did}: {sid[:8]} runs on the laptop; the laptop types it"
-    place = (s["tmux"] if host == SERVER_LABEL else s["pane"]) or place_hint(host, d.get("place"))
+    # can_type: a laptop session gets here only on the laptop, where Herdr lists its live pane.
+    place = (s["tmux"] if host == SERVER_LABEL else laptop_pane(c, sid, s["pane"])) or place_hint(host, d.get("place"))
     if not place:
         return True, delivery_to_router(c, d, f"the bus has no {'tmux' if host == SERVER_LABEL else 'pane'} "
                                               f"for {sid[:8]}")
@@ -8893,7 +8907,10 @@ def _row_place(c, d):
     s = c.execute("SELECT host, tmux, pane FROM sessions WHERE session_id=?", (d["session_id"],)).fetchone()
     row = dict(d)  # d may be a sqlite3.Row, which has no .get
     host = (s["host"] if s else None) or row.get("host") or "local"
-    place = ((s["tmux"] if host == SERVER_LABEL else s["pane"]) if s else "") or row.get("place") or ""
+    pane = s["pane"] if s else ""
+    if s and host != SERVER_LABEL and runs_here(host):  # Herdr runs here: the live pane, as _delivery_try types into
+        pane = laptop_pane(c, d["session_id"], pane)
+    place = ((s["tmux"] if host == SERVER_LABEL else pane) if s else "") or row.get("place") or ""
     return host, place
 
 

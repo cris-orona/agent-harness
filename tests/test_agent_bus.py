@@ -2534,6 +2534,38 @@ class DeliverTest(DeliverBase):
         self.assertIsNone(r['lease_at'])
         self.assertEqual(r['tries'], 1)
 
+    def live_herdr(self, live):
+        """The fake Herdr lists the Claude sessions of `live` ({session id: pane}) with their panes."""
+        bus.herdr = lambda *a, timeout=15: json.dumps({'result': {
+            'panes': [{'pane_id': p} for p in self.panes],
+            'agents': [{'agent_session': {'value': s}, 'pane_id': p} for s, p in live.items()]}})
+
+    def test_stale_pane_after_a_tab_move_is_typed_into_the_live_pane(self):
+        self.set_session(host='local', pane='w4:p1')  # the owner moved the tab: Herdr gave it a new pane id
+        self.panes = ['w4:p1', 'w7:p3']
+        self.live_herdr({A: 'w7:p3'})
+        out = bus.deliver(self.c, A, 'hi')
+        self.assertTrue(out.startswith('delivered'), out)
+        self.assertEqual(self.pane_calls, [('w7:p3', 'hi')])
+        pane = self.c.execute('SELECT pane FROM sessions WHERE session_id=?', (A,)).fetchone()['pane']
+        self.assertEqual(pane, 'w7:p3')
+
+    def test_no_live_pane_keeps_the_stored_pane(self):
+        self.set_session(host='local', pane='w4:p1')
+        self.live_herdr({B: 'w7:p3'})  # Herdr lists another session only
+        out = bus.deliver(self.c, A, 'hi')
+        self.assertTrue(out.startswith('delivered'), out)
+        self.assertEqual(self.pane_calls, [('w4:p1', 'hi')])
+        pane = self.c.execute('SELECT pane FROM sessions WHERE session_id=?', (A,)).fetchone()['pane']
+        self.assertEqual(pane, 'w4:p1')
+
+    def test_row_place_gives_the_live_pane(self):
+        self.set_session(host='local', pane='w4:p1')
+        self.live_herdr({A: 'w7:p3'})
+        self.assertEqual(bus._row_place(self.c, {'session_id': A, 'host': 'local', 'place': ''}), ('local', 'w7:p3'))
+        self.live_herdr({})
+        self.assertEqual(bus._row_place(self.c, {'session_id': A, 'host': 'local', 'place': ''}), ('local', 'w7:p3'))
+
     def test_live_server_session_is_typed_into_its_tmux(self):
         self.set_session(host='server', tmux='task-wx', pane='w9:p9')
         out = bus.deliver(self.c, A, 'hello')
