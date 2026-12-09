@@ -15,7 +15,7 @@ loader.exec_module(bus)
 
 def sid(ch):
     return ch * 8 + '-0000-0000-0000-' + '0' * 12
-A, B = sid('a'), sid('b')
+A, B, C = sid('a'), sid('b'), sid('c')
 
 
 class Base(unittest.TestCase):
@@ -57,7 +57,7 @@ class Base(unittest.TestCase):
 class WhoTest(Base):
     def test_who_for_each_case(self):
         o = self.add('o', '--waits', 'Cris', '--wait-kind', 'owner')
-        p = self.add('p', '--waits', 'Laura', '--wait-kind', 'person')
+        p = self.add('p', '--waits', 'Alex', '--wait-kind', 'person')
         a = self.add('a')
         self.cli('initiative', 'item', 'take', str(a), '--session', A)
         g = self.add('g')
@@ -362,6 +362,65 @@ class ReviewFixTest(Base):
         # an unknown session still joins; the add must not leave a half-done state either way
         n = self.c.execute("SELECT count(*) FROM initiative_items").fetchone()[0]
         self.assertEqual(n, 1 if r.returncode == 0 else 0, r.stdout + r.stderr)
+
+
+class HolderFollowsSuccessorTest(Base):
+    """An item holder follows the session that continues its holder (handoff, fresh wake, /clear)."""
+    def holder(self, iid):
+        return self.c.execute('SELECT holder FROM initiative_items WHERE id=?', (iid,)).fetchone()[0]
+
+    def taken(self, title='x', *extra):
+        i = self.add(title, *extra)
+        self.cli('initiative', 'item', 'take', str(i), '--session', A)
+        return i
+
+    def handoff(self):
+        code, msg = bus.handoff(self.c, A, 'x', 'n', new_sid=C, allow_dirty=True, spawn=False)
+        self.assertEqual(code, 0, msg)
+
+    def test_handoff_moves_open_items_and_keeps_wait_fields(self):
+        i = self.taken('w', '--waits', 'Alex', '--wait-kind', 'person')
+        before = self.c.execute('SELECT waits_on, wait_kind, wait_since FROM initiative_items WHERE id=?', (i,)).fetchone()
+        self.handoff()
+        self.assertEqual(self.holder(i), C)
+        after = self.c.execute('SELECT waits_on, wait_kind, wait_since FROM initiative_items WHERE id=?', (i,)).fetchone()
+        self.assertEqual(tuple(before), tuple(after))
+        self.assertEqual(after['waits_on'], 'Alex')
+
+    def test_fresh_wake_moves_open_items(self):
+        i = self.taken()
+        with self.c:
+            self.c.execute('UPDATE sessions SET parked_at=? WHERE session_id=?', (bus.now(), A))
+            bus.touch(self.c, C)
+            bus.event(self.c, A, 'fresh-pending', {'new': C})
+        bus.fresh_finish(self.c, A, C, [], 7200, 'found running')
+        self.assertEqual(self.holder(i), C)
+
+    def test_done_and_dropped_keep_their_holder(self):
+        d, x = self.taken('d'), self.taken('x')
+        self.cli('initiative', 'item', 'done', str(d), '--session', A)
+        self.cli('initiative', 'item', 'drop', str(x), '--why', 'no', '--session', A)
+        self.handoff()
+        self.assertEqual((self.holder(d), self.holder(x)), (A, A))
+
+    def test_descendant_takes_item_of_ended_parked_ancestor(self):
+        i = self.taken()
+        with self.c:  # stranded before the fix: ancestor parked and ended, successor recorded
+            bus.touch(self.c, C)
+            self.c.execute('UPDATE sessions SET parked_at=?, ended_at=? WHERE session_id=?', (bus.now(), bus.now(), A))
+            self.c.execute('UPDATE sessions SET handoff_from=? WHERE session_id=?', (A, C))
+        self.cli('initiative', 'item', 'take', str(i), '--session', C)
+        self.assertEqual(self.holder(i), C)
+
+    def test_unrelated_live_or_parked_holder_still_refuses(self):
+        i = self.taken()
+        with self.c:
+            bus.touch(self.c, C)
+        self.cli('initiative', 'item', 'take', str(i), '--session', C, code=2)
+        with self.c:
+            self.c.execute('UPDATE sessions SET parked_at=? WHERE session_id=?', (bus.now(), A))
+        self.cli('initiative', 'item', 'take', str(i), '--session', C, code=2)
+        self.assertEqual(self.holder(i), A)
 
 
 class OldServerTest(Base):

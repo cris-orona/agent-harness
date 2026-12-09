@@ -2007,6 +2007,7 @@ def move_cleared(c, sid, p, host, place, t):
     f = c.execute("UPDATE followups SET session_id=? WHERE session_id=? AND delivered_at IS NULL AND cancelled_at IS NULL",
                   (sid, o)).rowcount
     overlap_move(c, o, sid)
+    item_holder_move(c, o, sid)
     c.execute("UPDATE sessions SET ended_at=COALESCE(ended_at, ?), parked_at=NULL WHERE session_id=?", (t, o))
     event(c, o, "cleared-into", {"to": sid, "place": place, "waits": w, "deliveries": d, "followups": f,
                                  "source": p.get("source")})
@@ -2904,13 +2905,22 @@ def item_add(c, slug, title, by, lane="small", ref="", source="native", source_r
     return {"id": cur.lastrowid}
 
 
+def item_holder_move(c, old, new):
+    """The session `old` goes on as `new` (handoff, fresh wake, /clear): its unfinished items get `new` as holder.
+    Wait fields stay as they are. Call it inside the write that moves the claims and waits. Returns the count."""
+    if not old or old == new:
+        return 0
+    return c.execute("UPDATE initiative_items SET holder=? WHERE holder=? AND state NOT IN ('done', 'dropped')",
+                     (new, old)).rowcount
+
+
 def item_take(c, iid, sid):
     if not sid:
         raise ItemError("no session id (use --session or CLAUDE_SESSION_ID).")
     r = item_get(c, iid)
     if r["state"] in ("done", "dropped"):
         raise ItemError(f"item {r['id']} is {r['state']}.")
-    if r["holder"] and r["holder"] != sid and r["holder"] in item_alive_set(c):
+    if r["holder"] and r["holder"] != sid and r["holder"] in item_alive_set(c) and sid not in lineage(c, r["holder"]):
         raise ItemError(f"item {r['id']} is held by session {r['holder'][:8]}, which is live or parked.")
     with c:
         item_write(c, r["id"], sid, guard=("open doing".split(), r["holder"] or ""), holder=sid, state="doing")
@@ -3680,6 +3690,7 @@ def handoff(c, sid, about, note, new_sid=None, allow_dirty=False, spawn=True):
                   (new, t, t, sid))
         nc = c.execute("UPDATE claims SET session_id=? WHERE session_id=? AND released_at IS NULL", (new, sid)).rowcount
         overlap_move(c, sid, new)
+        item_holder_move(c, sid, new)
         nw = c.execute("UPDATE waits SET session_id=? WHERE session_id=? AND met_at IS NULL AND cancelled_at IS NULL", (new, sid)).rowcount
         c.execute("UPDATE sessions SET ended_at=?, parked_at=NULL WHERE session_id=?", (t, sid))
         for s_ in (sid, new):
@@ -8146,6 +8157,7 @@ def fresh_finish(c, sid, new, used_ids, parked_s, msg, sets=None):
         cc.execute("UPDATE sessions SET handoff_from=?, ended_at=CASE WHEN parked_at IS NULL AND ended_at=started_at "
                    "THEN NULL ELSE ended_at END WHERE session_id=?", (sid, new))
         overlap_move(cc, sid, new)
+        item_holder_move(cc, sid, new)
         for k, v in (sets or {}).items():
             cc.execute(f"UPDATE sessions SET {k}=? WHERE session_id=? AND COALESCE({k}, '')=''", (v, new))
         event(cc, sid, "handoff", {"to": new, "claims": counts["claims"], "waits": counts["waits"], "fresh": True})
