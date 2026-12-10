@@ -2260,15 +2260,21 @@ def log_change(key, msg):
     return True
 
 
-def harness_alarm(key, title, text=""):
+def harness_alarm(key, title, text="", wait=True):
     """Loud failure channel that does not depend on Polar (the harness-alarm tool). Never raises.
-    True when a channel took it. HARNESS_ALARM=0 turns it off; HARNESS_ALARM_BIN sets the tool path."""
+    True when a channel took it. HARNESS_ALARM=0 turns it off; HARNESS_ALARM_BIN sets the tool path.
+    wait=False starts it and returns True at once: for a caller that must not hold a delivery for the alarm's
+    60 s (its result is then only in the alarm's own log)."""
     if os.environ.get("HARNESS_ALARM") == "0":
         return False
     bin_ = (os.environ.get("HARNESS_ALARM_BIN") or shutil.which("harness-alarm")
             or os.path.expanduser("~/.local/bin/harness-alarm"))
     try:
         cmd = [bin_, "--key", key, "--title", title] + (["--text", text[:300]] if text else [])
+        if not wait:
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+            return True
         return subprocess.run(cmd, capture_output=True, timeout=60).returncode == 0
     except Exception:
         return False
@@ -9421,7 +9427,38 @@ def router_note(c, line):
     return f"router inbox (queued for {router_host()})"
 
 
+# Why a message went to the router inbox, in the owner's words: (a piece of the English reason, Spanish).
+ROUTER_WHY_ES = (("timed out", "la entrega tardó demasiado; puede que el texto sí haya llegado"),
+                 ("was cancelled", "su sesión ya no esperaba esa respuesta"),
+                 ("not delivered in", "pasaron varios días sin poder entregarla"),
+                 ("agent machine", "su sesión corre en una máquina donde el bus no escribe"),
+                 ("", "su sesión no tiene dónde recibirla"))  # no pane, no tmux, no input box, unknown
+
+
+def owner_answer_lost(d, why):
+    """Tell the owner that his own Polar message went to the router inbox and not to a session. Never raises.
+    A row from Polar (a card answer, a change request, a follow-up he started, a reply on a task) that is not
+    --if-live carries words of the owner. In the router inbox the row is done and the bus does not try again;
+    the router can pass the line on, but nothing makes it. So the notice says why, and to send the message again
+    only if no answer comes. One harness_alarm for each row, not waited for (a slow alarm must not hold the
+    delivery or Polar's call)."""
+    try:
+        if not (d["source"] or "").lower().startswith("polar") or d.get("live_only"):
+            return
+        m = re.search(r"«[^»]{1,100}»", d["text"] or "")
+        what = m.group(0) if m else f"«{flat(d['text'], 100)}»"
+        why_es = next(es for piece, es in ROUTER_WHY_ES if piece in why)
+        ok = harness_alarm(f"polar-answer-no-session:{d['id']}", "Tu respuesta en Polar no llegó a su sesión",
+                           f"{what}: {why_es}. Quedó en la bandeja del enrutador. "
+                           "Si no ves respuesta, mándala otra vez en Polar.", wait=False)
+        log_line(f"owner message of delivery {d['id']} went to the router inbox ({why}): "
+                 + ("the alarm for the owner was started" if ok else "NO alarm for the owner (off, or not started)"))
+    except Exception as e:
+        log_line(f"owner_answer_lost failed: {type(e).__name__}: {e}")
+
+
 def delivery_to_router(c, d, why):
+    owner_answer_lost(d, why)
     return router_note(c, f"- {now()} agent-bus deliver {d['id']} ({d['source'] or 'cli'}) for session "
                           f"{d['session_id']}: {why}. Text: {flat(d['text'], 400)}") + f": {why}"
 

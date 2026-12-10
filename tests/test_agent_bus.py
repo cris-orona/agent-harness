@@ -3046,6 +3046,66 @@ class DeliverTest(DeliverBase):
         self.assertIn('lost', self.inbox[0])
         self.assertIsNotNone(self.rows()[0]['done_at'])
 
+    GONE = 'f' * 8 + '-0000-0000-0000-' + '0' * 12
+    ANSWER = 'Polar (respuesta): on card 3cd374d8bd38 «Liberar la semana 49» the owner chose aprobar.'
+
+    def router_alarms(self, **kw):
+        alarms = []
+        with mock.patch.object(bus, 'harness_alarm', lambda k, t, x='', wait=True: alarms.append((k, t, x, wait))):
+            out = bus.deliver(self.c, self.GONE, **kw)
+        self.assertIn('router inbox', out)
+        return alarms
+
+    def test_owner_answer_that_goes_to_the_router_inbox_tells_the_owner(self):
+        # 2026-12-06..09: 4 answers of the owner ended in the router inbox and he got no notice
+        alarms = self.router_alarms(text=self.ANSWER, ref='polar:3cd374d8bd38:chosen', source='polar-notify')
+        self.assertEqual(len(alarms), 1)
+        key, title, text, wait = alarms[0]
+        self.assertEqual(key, f"polar-answer-no-session:{self.rows()[0]['id']}")
+        self.assertIn('no llegó', title)
+        self.assertIn('«Liberar la semana 49»: su sesión no tiene dónde recibirla', text)
+        self.assertIn('Si no ves respuesta', text)
+        self.assertFalse(wait)  # the delivery does not wait for the alarm
+        self.assertEqual(len(self.inbox), 1)  # the inbox line is still written
+
+    def test_owner_reply_on_a_task_that_goes_to_the_router_inbox_tells_the_owner(self):
+        alarms = self.router_alarms(text='Cambia el título', ref='polar-steer:77', source='Polar')
+        self.assertEqual(len(alarms), 1)
+        self.assertIn('«Cambia el título»', alarms[0][2])
+        # the same ref again is the same row (the bus keeps one row for a ref): no second notice
+        self.assertEqual(self.router_alarms(text='Cambia el título', ref='polar-steer:77', source='polar'), [])
+
+    def test_owner_notice_gives_the_reason_and_never_raises(self):
+        said = []
+        d = {'id': 9, 'source': 'polar-notify', 'text': self.ANSWER, 'ref': 'polar:3cd374d8bd38:chosen', 'live_only': 0}
+        with mock.patch.object(bus, 'harness_alarm', lambda k, t, x='', wait=True: said.append(x)):
+            bus.owner_answer_lost(d, 'herdr-deliver timed out for aaaaaaaa in w1:p1; the text may be there')
+            bus.owner_answer_lost(d, 'its wait polar:x of aaaaaaaa was cancelled (unpark)')
+            bus.owner_answer_lost(d, 'not delivered in 3 days')
+        self.assertIn('puede que el texto sí haya llegado', said[0])
+        self.assertIn('ya no esperaba esa respuesta', said[1])
+        self.assertIn('pasaron varios días', said[2])
+        with mock.patch.object(bus, 'harness_alarm', lambda k, t, x='', wait=True: said.append(x)):
+            bus.owner_answer_lost(d, 'the bus has no pane for aaaaaaaa')  # a live session with no pane
+        self.assertIn('no tiene dónde recibirla', said[3])
+        self.assertTrue(all(len(x) <= 300 for x in said), [len(x) for x in said])
+
+        def boom(*a, **k):
+            raise OSError('no alarm')
+        with mock.patch.object(bus, 'harness_alarm', boom):
+            bus.owner_answer_lost(d, 'unknown session')
+            bus.owner_answer_lost({}, 'unknown session')
+        with mock.patch.dict(os.environ, {'HARNESS_ALARM': '1', 'HARNESS_ALARM_BIN': '/nonexistent/alarm'}):
+            self.assertFalse(bus.harness_alarm('k', 't', 'x', wait=False))
+
+    def test_other_messages_that_go_to_the_router_inbox_tell_nobody(self):
+        self.assertEqual(self.router_alarms(text='lost'), [])
+        self.assertEqual(self.router_alarms(text='x is in production', ref='gh:r#1', source='coord-tick'), [])
+        self.assertEqual(self.router_alarms(text='m', ref='slack:C1:5.1', source='router'), [])
+        # a plain «ok» on a report asks nothing of the session (polar-notify sends it --if-live)
+        self.assertEqual(self.router_alarms(text=self.ANSWER, ref='polar:3cd374d8bd38:chosen', source='polar-notify',
+                                            live_only=True), [])
+
     def test_session_without_pane_goes_to_router(self):
         self.set_session(host='local', pane=None)
         out = bus.deliver(self.c, A, 'x')
