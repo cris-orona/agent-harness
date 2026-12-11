@@ -36,6 +36,9 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       production or a CI run is due; SPEC: «tomorrow 9:00», «+3d 9:00», «30-nov 10:00», prod:<repo>#<n>, ci:<repo>#<n>;
       times in AGENT_BUS_TZ, default UTC; 3 open per session, 15 deliveries per day)
   agent-bus name <session_id> [--set <Name>]   (the session's first name; assigned once, kept through handoffs; --set renames)
+  agent-bus pin [label words] [--initiative <slug>] [--session ID] | unpin [--session ID] | pins [--ids]   (a hand-watched
+                                   session, table session_pins: a tool that tidies idle sessions can skip it; pin renames the
+                                   Herdr tab «📌 label», unpin gives it back its number; pins lists the live ones)
   agent-bus overlaps [--all] [--json]   (sessions that edited the same file within 48 h: open rows; --all: also the
                                    rows settled in the last 48 h; `due` tells each live side once)
   agent-bus overlap show <id> | overlap settle <id> --text "<who does what>"   (id or unique prefix; settle: exit 2
@@ -402,6 +405,7 @@ CREATE TABLE IF NOT EXISTS router_log(id INTEGER PRIMARY KEY AUTOINCREMENT, at T
 CREATE INDEX IF NOT EXISTS router_log_at ON router_log(at);
 CREATE INDEX IF NOT EXISTS deliveries_open ON deliveries(done_at, host);
 CREATE TABLE IF NOT EXISTS session_names(session_id TEXT PRIMARY KEY, name TEXT NOT NULL, at TEXT);
+CREATE TABLE IF NOT EXISTS session_pins(session_id TEXT PRIMARY KEY, label TEXT, at TEXT);
 CREATE TABLE IF NOT EXISTS machines(name TEXT PRIMARY KEY, seen TEXT, data TEXT);
 CREATE TABLE IF NOT EXISTS initiatives(slug TEXT PRIMARY KEY, title TEXT, pmo TEXT, state TEXT, next_step TEXT,
   waits_on TEXT, created_at TEXT, updated_at TEXT, updated_by TEXT, progress_done INTEGER, progress_doing INTEGER,
@@ -8504,6 +8508,7 @@ def clip_text(t, n):
 DELIVERY_LEASE = 300        # s: a try that died frees its row after this
 DELIVERY_NO_BOX_MIN = 30    # min: a live session with no input box on screen (a menu, a question) this long -> router
 DELIVERY_PARK_SETTLE = 60   # s: a session parked this recently may still close its tab or tmux; wait before a wake
+SUCCESSOR_START_S = 600     # s: a handoff successor this young may not have its pane or tmux yet; the row waits
 DELIVERY_EXPIRE_DAYS = 3    # a row not delivered by then -> router note, done
 DELIVERY_KEEP_DAYS = 14     # done rows are deleted after this
 DELIVERY_SLOW_TRIES = 20    # tries of a session's oldest open row: from here a pull takes that session last
@@ -9435,11 +9440,20 @@ ROUTER_WHY_ES = (("timed out", "la entrega tardó demasiado; puede que el texto 
                  ("", "su sesión no tiene dónde recibirla"))  # no pane, no tmux, no input box, unknown
 
 
+# Pieces of a reason after which a second try is wrong or gives the same result: the text may be typed (a second
+# copy), the owner cancelled the wait (unpark: do not resume the session for it), the row is past its 3 days, the bus
+# cannot type or resume on that machine, or the session is not known or has nothing to resume. `redeliver` refuses
+# these rows.
+NO_REDELIVER = ("timed out", "was cancelled", "not delivered in", "agent machine", "unknown session",
+                "no session to wake")
+
+
 def owner_answer_lost(d, why):
     """Tell the owner that his own Polar message went to the router inbox and not to a session. Never raises.
     A row from Polar (a card answer, a change request, a follow-up he started, a reply on a task) that is not
     --if-live carries words of the owner. In the router inbox the row is done and the bus does not try again;
-    the router can pass the line on, but nothing makes it. So the notice says why, and to send the message again
+    a router run can pass the line on with `agent-bus redeliver`. `redeliver` refuses a NO_REDELIVER reason, so the
+    notice promises the second try only for the other reasons. The notice says why, and to send the message again
     only if no answer comes. One harness_alarm for each row, not waited for (a slow alarm must not hold the
     delivery or Polar's call)."""
     try:
@@ -9448,8 +9462,9 @@ def owner_answer_lost(d, why):
         m = re.search(r"«[^»]{1,100}»", d["text"] or "")
         what = m.group(0) if m else f"«{flat(d['text'], 100)}»"
         why_es = next(es for piece, es in ROUTER_WHY_ES if piece in why)
+        again = "" if any(piece in why for piece in NO_REDELIVER) else ", que la pasa otra vez en unos minutos"
         ok = harness_alarm(f"polar-answer-no-session:{d['id']}", "Tu respuesta en Polar no llegó a su sesión",
-                           f"{what}: {why_es}. Quedó en la bandeja del enrutador. "
+                           f"{what}: {why_es}. Quedó en la bandeja del enrutador{again}. "
                            "Si no ves respuesta, mándala otra vez en Polar.", wait=False)
         log_line(f"owner message of delivery {d['id']} went to the router inbox ({why}): "
                  + ("the alarm for the owner was started" if ok else "NO alarm for the owner (off, or not started)"))
@@ -9739,8 +9754,13 @@ def _delivery_try(c, d, again=False):
     # can_type: a laptop session gets here only on the laptop, where Herdr lists its live pane.
     place = (s["tmux"] if host == SERVER_LABEL else laptop_pane(c, sid, s["pane"])) or place_hint(host, d.get("place"))
     if not place:
-        return True, delivery_to_router(c, d, f"the bus has no {'tmux' if host == SERVER_LABEL else 'pane'} "
-                                              f"for {sid[:8]}")
+        what = "tmux" if host == SERVER_LABEL else "pane"
+        if s["handoff_from"] and not older_than(s["started_at"], SUCCESSOR_START_S):
+            # A handoff writes the successor row first and its pane or tmux when the new Claude runs (19 to 71 s
+            # later). A message that comes in that gap waits; a successor that never starts goes to the router at
+            # the first try after SUCCESSOR_START_S (with the back-off of a queued row).
+            return False, f"queued {did}: successor {sid[:8]} starts now and has no {what} yet; next try soon"
+        return True, delivery_to_router(c, d, f"the bus has no {what} for {sid[:8]}")
     # Text left in the box (a draft, a stray key) must not hold a message for hours: after STASH_AFTER_S of
     # «typing», set the draft aside, send, and type it back.
     stash = "the owner is typing" in (d["outcome"] or "") and older_than(d["created_at"], STASH_AFTER_S)
@@ -9844,6 +9864,36 @@ def deliver(c, sid, text, ref=None, wait=None, source=None, place=None, live_onl
         if not done:
             break
     return outcome
+
+
+def redeliver(c, did):
+    """Send a row again that ended in the router inbox: its full text (the inbox line holds 400 characters), to its
+    session or the handoff successor. Returns (exit code, outcome line). Ref `inbox:<id>`: the same id twice gives
+    «duplicate of …». A row that must not go again (NO_REDELIVER, --if-live) gives «not needed: …»."""
+    r = c.execute("SELECT * FROM deliveries WHERE id=?", (did,)).fetchone()
+    if not r:
+        return 1, f"agent-bus: redeliver: unknown delivery {did}"
+    if not r["session_id"]:
+        return 1, f"agent-bus: redeliver: delivery {did} is a router note, not a message for a session"
+    if not r["done_at"]:
+        return 0, f"not needed: delivery {did} is still queued; the bus tries it"
+    outcome = r["outcome"] or ""
+    if not outcome.startswith("router inbox"):
+        return 0, f"not needed: delivery {did} ended as: {outcome[:120]}"
+    if any(piece in outcome for piece in NO_REDELIVER):  # a second try is wrong for these: see NO_REDELIVER
+        return 0, f"not needed: delivery {did} must not go again: {outcome[:120]}"
+    if r["live_only"]:  # --if-live: worth a live box at that moment, never a resume days later
+        return 0, f"not needed: delivery {did} was for a live box only (--if-live)"
+    ref = f"inbox:{did}"
+    # The unique (session_id, ref) rule sees one session. After a second handoff the successor is another id, so
+    # look at every session: the text went again once, to whichever session.
+    old = c.execute("SELECT id, session_id FROM deliveries WHERE ref=? ORDER BY id LIMIT 1", (ref,)).fetchone()
+    if old:
+        return 0, f"duplicate of {old['id']}: delivery {did} went again before, to {old['session_id'][:8]}"
+    text = (r["text"] or "").rstrip("\n") + (f"\n[Sent again by the router: the first try at {r['created_at']} "
+                                             "found no place for the session.]")
+    return 0, deliver(c, successor(c, r["session_id"]), text, ref, r["wait"], "router", None, False,
+                      r["channel"], r["kind"])
 
 
 # ---- back-off for a row that does not go in (2026-12-03) --------------------------------------------------------------
@@ -11219,6 +11269,33 @@ def resolve_session(c, text):
     return rows[0] if rows else text
 
 
+def caller_session(c):
+    """The session of the process that runs `agent-bus pin`. The env ids go stale: POLAR_SESSION_ID is set when the
+    session starts and CLAUDE_SESSION_ID is not always set, and after `/clear` the live id is a new one (the process
+    file ~/.claude/sessions/<pid>.json, which polar also reads, has it). So: the process file first, then the env ids,
+    each only if the bus holds it as a live row; else the live session of this Herdr pane; else the first id found."""
+    ids = []
+    for f in (session_from_pids, lambda: os.environ.get("CLAUDE_SESSION_ID"), lambda: os.environ.get("POLAR_SESSION_ID")):
+        try:
+            v = f()
+        except Exception:
+            v = None
+        if v and v not in ids:
+            ids.append(v)
+    for v in ids:
+        if c.execute("SELECT 1 FROM sessions WHERE session_id=? AND ended_at IS NULL", (v,)).fetchone():
+            return v
+    pane = os.environ.get("HERDR_PANE_ID", "")
+    if pane:
+        try:
+            for sid, p in live_agent_panes().items():
+                if p == pane:
+                    return sid
+        except Exception:
+            pass
+    return ids[0] if ids else None
+
+
 def need_session(args):
     sid = my_session(flag(args, "--session"))
     if not sid:
@@ -11235,7 +11312,7 @@ def positional(args):
                    "--tmux", "--new-session", "--text-file", "--text", "--ref", "--from", "--budget", "--summary", "--place",
                    "--days", "--pmo", "--state", "--next", "--waits", "--progress", "--doing", "--source", "--channel", "--kind", "--who", "--outcome",
                    "--sender", "--thread", "--ts", "--name", "--lane", "--source-ref", "--wait-kind", "--on", "--why",
-                   "--before", "--by", "--skip-items"):
+                   "--before", "--by", "--skip-items", "--initiative"):
             skip = True
         elif not a.startswith("--"):
             out.append(a)
@@ -11424,6 +11501,71 @@ def cli(argv):
                     sys.exit("agent-bus: name --set needs a non-empty name")
                 c.execute("UPDATE session_names SET name=? WHERE session_id=?", (new_name.strip()[:16].strip(), sid))
             print(session_name(c, sid))
+    elif cmd == "pin":
+        me = caller_session(c)
+        sid = flag(args, "--session") or me
+        if not sid:
+            sys.exit("agent-bus: no session id (use --session or CLAUDE_SESSION_ID)")
+        sid = resolve_session(c, sid)
+        label = " ".join(pos).strip()[:60]
+        if not label:
+            label = session_name(c, sid, create=False) or ""
+        slug = flag(args, "--initiative")
+        if slug:  # join first: an unknown slug fails here and no pin row is written
+            code, msg = initiative_set(c, slug, sid, join=True)
+            if code:
+                print(msg, file=sys.stderr)
+                sys.exit(code)
+        with c:
+            c.execute("INSERT INTO session_pins(session_id, label, at) VALUES(?,?,?) ON CONFLICT(session_id) "
+                      "DO UPDATE SET label=excluded.label", (sid, label, now()))
+        out = {"pinned": sid, "label": label}
+        if slug:
+            out["initiative"] = slug
+        if label:
+            own = sid == me
+            try:  # best effort: a Herdr problem never fails the pin
+                pane = live_agent_panes().get(sid, "") or (os.environ.get("HERDR_PANE_ID", "") if own else "")
+                tab = tab_of_pane(pane) if pane else None
+                if tab:
+                    herdr("tab", "rename", tab, "\U0001F4CC " + label)
+                elif not own:
+                    out["tab"] = "not renamed"
+            except Exception:
+                if not own:
+                    out["tab"] = "not renamed"
+        print(json.dumps(out, ensure_ascii=False))
+    elif cmd == "unpin":
+        sid = flag(args, "--session") or caller_session(c)
+        if not sid:
+            sys.exit("agent-bus: no session id (use --session or CLAUDE_SESSION_ID)")
+        sid = resolve_session(c, sid)
+        own = sid == caller_session(c)
+        with c:
+            n = c.execute("DELETE FROM session_pins WHERE session_id=?", (sid,)).rowcount
+        out = {"unpinned": sid, "removed": n}
+        try:  # best effort: a Herdr problem never fails the unpin. herdr-renumber turns the "0" into the tab number
+            pane = live_agent_panes().get(sid, "") or (os.environ.get("HERDR_PANE_ID", "") if own else "")
+            tab = tab_of_pane(pane) if pane else None
+            if tab:
+                cur = next((t.get("label") or "" for t in herdr_json("tab", "list").get("tabs", []) if t.get("tab_id") == tab), "")
+                if cur.startswith("\U0001F4CC"):
+                    herdr("tab", "rename", tab, "0")
+                    out["tab"] = "renamed"
+        except Exception:
+            pass
+        print(json.dumps(out, ensure_ascii=False))
+    elif cmd == "pins":
+        rows = [dict(r) for r in c.execute(
+            "SELECT p.session_id, p.label, p.at, s.host FROM session_pins p JOIN sessions s ON s.session_id=p.session_id "
+            "WHERE s.ended_at IS NULL ORDER BY p.at")]
+        if "--ids" in args:
+            for d in rows:
+                print(d["session_id"])
+        else:
+            for d in rows:
+                d["id"], d["machine"], d["since"] = d["session_id"][:8], d["host"] or "local", d["at"]
+            print(table(rows, ["id", "label", "machine", "since"]))
     elif cmd == "lineage":
         print(json.dumps(lineage(c, resolve_session(c, pos[0]))))
     elif cmd == "initiatives":
@@ -11598,6 +11740,12 @@ def cli(argv):
         if not str(out).startswith(("not delivered", "router inbox")):  # --sender/--thread: the same-person memory
             route_remember(c, successor(c, target) if target else "", flag(args, "--ref"), flag(args, "--sender"),
                            flag(args, "--thread"))
+    elif cmd == "redeliver":
+        if len(pos) != 1 or not pos[0].isdigit():
+            sys.exit("agent-bus: redeliver needs <delivery id>")
+        code, out = redeliver(c, int(pos[0]))
+        print(out, file=sys.stderr if code else sys.stdout)
+        sys.exit(code)
     elif cmd == "router-log":
         outcome = flag(args, "--outcome") or ""
         if outcome not in ROUTER_OUTCOMES:

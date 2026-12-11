@@ -50,8 +50,18 @@ agent-bus park --wait person:Alex --wait time:+3h --wait ci:my-repo#42 \
                --about "reply on tariff" --note-file note.md
 agent-bus handoff --note-file - --about "continue the import"
 agent-bus initiatives                         # the owner's top-level goals
+agent-bus pin "watch this"                   # mark this session as hand-watched; `unpin`, `pins` undo and list
+agent-bus redeliver 123                       # send a row again that ended in the router inbox
 agent-bus hook < hook.json                    # Claude Code hook entry point
 ```
+A message with no place for its session ends as a done row with a line in the router inbox. `redeliver <id>` sends
+its full text again to the session or its handoff successor. It refuses a row that must not go twice (the text may
+already be typed, the wait was cancelled, past its 3 days, an agent machine, an unknown session, or a `--if-live`
+row). A handoff successor that starts now has no pane yet: a message for it stays queued for up to 10 minutes
+(`SUCCESSOR_START_S`) and does not go to the inbox.
+A pinned session (`pin [label] [--initiative <slug>]`, table `session_pins`) is marked as hand-watched, so a tool that
+tidies idle sessions can skip it. `pin` renames the Herdr tab to «📌 label» (best effort); `unpin` gives the tab its
+number back when the label still starts with the pin emoji; `pins [--ids]` lists the live pins.
 Wait kinds: `person`, `thread`, `time`, `prod`, `ci`, `polar`. Read `agent-bus --help` for everything.
 Roles: `local` (default, one machine), or `server` + `client` (the bus lives on a server and the laptop reaches it
 over ssh). Set `AGENT_BUS_ROLE` or `~/.config/agent-bus/role`.

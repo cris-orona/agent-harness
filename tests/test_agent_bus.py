@@ -2,7 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _isolate  # noqa: F401,E402  (role local, temp bus.db)
-import time, sqlite3, importlib.machinery, importlib.util, shlex, shutil, io, json, os, subprocess, sys, tempfile, unittest
+import time, uuid, sqlite3, importlib.machinery, importlib.util, shlex, shutil, io, json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -3046,6 +3046,137 @@ class DeliverTest(DeliverBase):
         self.assertIn('lost', self.inbox[0])
         self.assertIsNotNone(self.rows()[0]['done_at'])
 
+    def test_a_successor_that_starts_now_keeps_the_row_until_its_pane_is_set(self):
+        # 2026-12-07..08: a handoff writes the successor row 19 to 71 s before its pane; 6 messages came in that gap
+        code, msg = bus.handoff(self.c, A, 'x', 'n', new_sid=NEWSID, allow_dirty=True, spawn=False)
+        self.assertEqual(code, 0, msg)
+        out = bus.deliver(self.c, A, 'the answer', source='polar-notify')
+        self.assertTrue(out.startswith('queued'), out)
+        self.assertIn(f'successor {NEWSID[:8]} starts now and has no pane yet', out)
+        self.assertEqual(self.inbox, [])
+        self.assertIsNone(self.rows()[0]['done_at'])
+        self.set_session(NEWSID, pane='w4:p77', host='local')
+        bus.pull(self.c)
+        self.assertEqual(self.pane_calls, [('w4:p77', 'the answer')])
+        self.assertIsNotNone(self.rows()[0]['done_at'])
+        self.assertEqual(self.inbox, [])
+
+    def test_a_successor_that_never_starts_goes_to_the_router(self):
+        code, msg = bus.handoff(self.c, A, 'x', 'n', new_sid=NEWSID, allow_dirty=True, spawn=False)
+        self.assertEqual(code, 0, msg)
+        self.set_session(NEWSID, started_at=minutes_ago(11))
+        out = bus.deliver(self.c, A, 'the answer')
+        self.assertIn(f'the bus has no pane for {NEWSID[:8]}', out)
+        self.assertEqual(len(self.inbox), 1)
+        self.assertIsNotNone(self.rows()[0]['done_at'])
+
+    def test_a_session_with_no_pane_that_is_not_a_successor_goes_to_the_router(self):
+        self.set_session(pane='', host='local')
+        out = bus.deliver(self.c, A, 'the answer')
+        self.assertIn('the bus has no pane for', out)
+        self.assertEqual(len(self.inbox), 1)
+
+    def lost_row(self, sid=A, text='x' * 600, outcome='router inbox: the bus has no pane for aaaaaaaa', done=True, **cols):
+        """A row that ended in the router inbox (or another state): the first try found no place."""
+        with self.c:
+            cur = self.c.execute("INSERT INTO deliveries(session_id, host, text, ref, source, created_at, done_at, outcome, "
+                                 "wait, channel, kind) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                                 (sid, 'local', text, 'polar:abc:%s' % uuid.uuid4().hex[:6], 'polar-notify', '2026-12-09T10:00:00Z',
+                                  '2026-12-09T10:00:01Z' if done else None, outcome, cols.get('wait'),
+                                  cols.get('channel'), cols.get('kind', 'polar')))
+        return cur.lastrowid
+
+    def test_redeliver_sends_the_full_text_to_a_closed_session(self):
+        self.set_session(ended_at=minutes_ago(10), host='local')
+        did = self.lost_row()
+        code, out = bus.redeliver(self.c, did)
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith('met'), out)
+        new = [r for r in self.rows() if r['id'] != did][0]
+        self.assertEqual(new['ref'], f'inbox:{did}')
+        self.assertEqual(new['source'], 'router')
+        self.assertEqual(new['kind'], 'polar')
+        self.assertTrue(new['text'].startswith('x' * 600))  # not cut at 400 characters
+        self.assertTrue(new['text'].endswith('[Sent again by the router: the first try at 2026-12-09T10:00:00Z found '
+                                             'no place for the session.]'))
+        self.assertEqual(self.wake_calls, [(1, A)])
+        self.assertEqual(self.inbox, [])
+
+    def test_redeliver_twice_is_a_duplicate(self):
+        self.set_session(host='local', pane='w4:p1')
+        did = self.lost_row()
+        self.assertTrue(bus.redeliver(self.c, did)[1].startswith('delivered'))
+        code, out = bus.redeliver(self.c, did)
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith('duplicate of'), out)
+        self.assertEqual(len(self.pane_calls), 1)
+
+    def test_redeliver_goes_to_the_handoff_successor_and_a_second_call_is_a_duplicate(self):
+        code, msg = bus.handoff(self.c, A, 'x', 'n', new_sid=NEWSID, allow_dirty=True, spawn=False)
+        self.assertEqual(code, 0, msg)
+        self.set_session(NEWSID, pane='w4:p77', host='local')
+        did = self.lost_row()
+        self.assertTrue(bus.redeliver(self.c, did)[1].startswith('delivered'))
+        self.assertEqual([p for p, _ in self.pane_calls], ['w4:p77'])
+        self.assertTrue(bus.redeliver(self.c, did)[1].startswith('duplicate of'))
+        self.assertEqual(self.c.execute("SELECT session_id FROM deliveries WHERE ref=?", (f'inbox:{did}',)).fetchone()[0],
+                         NEWSID)
+
+    def test_redeliver_needs_nothing_for_a_queued_row_or_another_outcome(self):
+        queued = self.lost_row(done=False, outcome=None)
+        code, out = bus.redeliver(self.c, queued)
+        self.assertEqual((code, out), (0, f'not needed: delivery {queued} is still queued; the bus tries it'))
+        other = self.lost_row(outcome='delivered to aaaaaaaa in w4:p1')
+        code, out = bus.redeliver(self.c, other)
+        self.assertEqual((code, out), (0, f'not needed: delivery {other} ended as: delivered to aaaaaaaa in w4:p1'))
+        self.assertEqual(len(self.rows()), 2)  # no new row
+
+    def test_redeliver_refuses_a_row_that_must_not_go_again(self):
+        # typed or not (a second copy), the owner cancelled its wait (unpark), past its 3 days
+        self.set_session(ended_at=minutes_ago(10), host='local')
+        whys = ('herdr-deliver timed out for aaaaaaaa in w4:p1; the text may be there',
+                'its wait polar:x of aaaaaaaa was cancelled (unpark, or no transcript on this machine)',
+                'not delivered in 3 days', 'aaaaaaaa runs on agent machine lab; the bus cannot type into it or resume it',
+                'unknown session', 'no session to wake: no transcript, no tmux and no process of it on the server')
+        for why in whys:
+            did = self.lost_row(outcome='router inbox: ' + why)
+            code, out = bus.redeliver(self.c, did)
+            self.assertEqual(code, 0)
+            self.assertTrue(out.startswith(f'not needed: delivery {did} must not go again: router inbox'), out)
+        self.assertEqual(len(self.rows()), len(whys))  # no new row
+        self.assertEqual(self.wake_calls, [])
+
+    def test_redeliver_refuses_a_live_only_row(self):
+        # a plain «ok» goes --if-live: Polar does not want a closed session resumed for it
+        self.set_session(ended_at=minutes_ago(10), host='local')
+        did = self.lost_row()
+        with self.c:
+            self.c.execute("UPDATE deliveries SET live_only=1 WHERE id=?", (did,))
+        self.assertEqual(bus.redeliver(self.c, did), (0, f'not needed: delivery {did} was for a live box only (--if-live)'))
+        self.assertEqual(self.wake_calls, [])
+
+    def test_redeliver_after_a_second_handoff_is_still_a_duplicate(self):
+        code, msg = bus.handoff(self.c, A, 'x', 'n', new_sid=NEWSID, allow_dirty=True, spawn=False)
+        self.assertEqual(code, 0, msg)
+        self.set_session(NEWSID, pane='w4:p77', host='local')
+        did = self.lost_row()
+        self.assertTrue(bus.redeliver(self.c, did)[1].startswith('delivered'))
+        third = '9' * 8 + '-9999-9999-9999-' + '9' * 12
+        code, msg = bus.handoff(self.c, NEWSID, 'x', 'n', new_sid=third, allow_dirty=True, spawn=False)
+        self.assertEqual(code, 0, msg)
+        self.set_session(third, pane='w4:p78', host='local')
+        out = bus.redeliver(self.c, did)[1]
+        self.assertTrue(out.startswith('duplicate of'), out)
+        self.assertEqual([p for p, _ in self.pane_calls], ['w4:p77'])
+
+    def test_redeliver_fails_for_an_unknown_id_and_a_router_note(self):
+        self.assertEqual(bus.redeliver(self.c, 9999)[0], 1)
+        self.assertIn('unknown delivery 9999', bus.redeliver(self.c, 9999)[1])
+        note = self.lost_row(sid='', outcome='router inbox')
+        code, out = bus.redeliver(self.c, note)
+        self.assertEqual(code, 1)
+        self.assertIn('router note', out)
+
     GONE = 'f' * 8 + '-0000-0000-0000-' + '0' * 12
     ANSWER = 'Polar (respuesta): on card 3cd374d8bd38 «Liberar la semana 49» the owner chose aprobar.'
 
@@ -3065,6 +3196,8 @@ class DeliverTest(DeliverBase):
         self.assertIn('no llegó', title)
         self.assertIn('«Liberar la semana 49»: su sesión no tiene dónde recibirla', text)
         self.assertIn('Si no ves respuesta', text)
+        # an unknown session: `redeliver` refuses it (NO_REDELIVER), so the notice promises no second try
+        self.assertIn('Quedó en la bandeja del enrutador. Si no ves respuesta', text)
         self.assertFalse(wait)  # the delivery does not wait for the alarm
         self.assertEqual(len(self.inbox), 1)  # the inbox line is still written
 
@@ -3088,6 +3221,8 @@ class DeliverTest(DeliverBase):
         with mock.patch.object(bus, 'harness_alarm', lambda k, t, x='', wait=True: said.append(x)):
             bus.owner_answer_lost(d, 'the bus has no pane for aaaaaaaa')  # a live session with no pane
         self.assertIn('no tiene dónde recibirla', said[3])
+        self.assertIn('que la pasa otra vez en unos minutos', said[3])  # the router tries this one again
+        self.assertFalse(any('pasa otra vez' in x for x in said[:3]), said[:3])  # `redeliver` refuses these three
         self.assertTrue(all(len(x) <= 300 for x in said), [len(x) for x in said])
 
         def boom(*a, **k):
