@@ -34,7 +34,7 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus followup add --when SPEC [--text T] [--card ID] [--title T] [--by owner|session] [--dry-run] | list [--json]
       [--session S] [--card ID] [--all] | cancel ID | set-card ID CARD   (hand a text to a session when a time, a PR in
       production or a CI run is due; SPEC: «tomorrow 9:00», «+3d 9:00», «30-nov 10:00», prod:<repo>#<n>, ci:<repo>#<n>;
-      times in AGENT_BUS_TZ, default UTC; 3 open per session, 15 deliveries per day)
+      times in AGENT_BUS_TZ, default UTC; 3 open per session, 25 deliveries per day)
   agent-bus name <session_id> [--set <Name>]   (the session's first name; assigned once, kept through handoffs; --set renames)
   agent-bus pin [label words] [--initiative <slug>] [--session ID] | unpin [--session ID] | pins [--ids]   (a hand-watched
                                    session, table session_pins: a tool that tidies idle sessions can skip it; pin renames the
@@ -4562,11 +4562,11 @@ def ci_states(keys, ci_fn=None, ci_ttl=300):
 # session can be live, parked or closed: the session does not park for it. `due` (coord-tick, every 20 s) marks them
 # met and queues each one as a delivery (ref followup:<id>) to the newest session of the handoff chain; `pull` hands
 # it over. Created by a session (`agent-bus followup add`) or by the owner from the approval app.
-# Rules: always ends in one report, 15 deliveries per day, 3 open per session, times in the bus time zone
+# Rules: always ends in one report, 25 deliveries per day, 3 open per session, times in the bus time zone
 # (AGENT_BUS_TZ, default UTC), no initiatives.
 FOLLOWUP_KINDS = ("time", "prod", "ci")
 FOLLOWUP_MAX_OPEN = 3        # open follow-ups per session (a handoff chain is one session)
-FOLLOWUP_DAY_CAP = 15        # deliveries per day; the rest go the next day, from FOLLOWUP_CARRY_HOUR
+FOLLOWUP_DAY_CAP = 25        # deliveries per day; the rest go the next day, from FOLLOWUP_CARRY_HOUR
 FOLLOWUP_CARRY_HOUR = 8
 FOLLOWUP_MAX_DAYS = 60       # a time follow-up at most this far ahead
 FOLLOWUP_EXPIRE_DAYS = 30    # a prod or ci follow-up that is not met in this time expires
