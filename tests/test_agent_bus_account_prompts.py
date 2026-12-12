@@ -2,7 +2,7 @@
 at the usage limit of an old login (old_limit_view, old_limit_sweep)."""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import json, unittest
+import contextlib, io, json, unittest
 from unittest import mock
 import test_agent_bus as T
 
@@ -506,7 +506,7 @@ class LaptopOldLimitTest(T.DeliverBase):
     def test_no_input_box_at_the_model_menu_gets_no_key(self):
         self.refuse()
         self.rc = 5
-        with mock.patch.object(bus, 'answer_limit_screen', lambda host, place, out=None: 'model'):
+        with mock.patch.object(bus, 'answer_limit_screen', lambda host, place, out=None, **kw: 'model'):
             bus.refused_restart_sweep(self.c, 'local')
         self.assertEqual((self.keys, self.events('refused-exit')), ([], []))
 
@@ -670,6 +670,209 @@ class LaptopOldLimitTest(T.DeliverBase):
             with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'server'}):
                 bus.pull(self.c)
             self.assertEqual(calls, ['server-scan', bus.SERVER_LABEL])
+
+
+class SweepLogTest(T.DeliverBase):
+    """limit-sweeps.jsonl: what the limit sweeps did and why they did not act (sweep_log, sweep_log_once, limit-log)."""
+    PATCHED = T.DeliverBase.PATCHED + ('place_screen', 'press_key', 'account_switch', 'account_state', 'deliver',
+                                       'harness_alarm')
+
+    def setUp(self):
+        super().setUp()
+        self.keys, self.alarms, self.delivered = [], [], []
+        self.screens = {'task-wa': IDLE}
+        self.switch = [bus.ago_s(3600), True]
+        self.state = {'current': 'apple'}
+
+        def ssh(cmd, timeout=40):
+            return (0, 'task-wa') if 'list-sessions' in cmd else (1, '')
+        bus.ssh = ssh
+        bus.place_screen = lambda host, place: self.screens.get(place, '')
+        bus.press_key = lambda host, place, key: self.keys.append(key) or True
+        bus.account_switch = lambda: tuple(self.switch)
+        bus.account_state = lambda: self.state
+        bus.deliver = lambda c, sid, text, **kw: self.delivered.append(sid) or 'ok: woke'
+        bus.harness_alarm = lambda key, title, text='': self.alarms.append(title) or True
+        self.set_session(host='server', tmux='task-wa', started_at=bus.ago_s(7200), last_seen=bus.ago_s(3000))
+
+    def lines(self):
+        try:
+            with open(bus.sweep_log_path()) as fh:
+                return [json.loads(l) for l in fh.read().splitlines()]
+        except OSError:
+            return []
+
+    def of(self, action):
+        return [e for e in self.lines() if e['action'] == action]
+
+    def add_event(self, typ, data, at=None):
+        with self.c:
+            self.c.execute('INSERT INTO events VALUES(?,?,?,?)', (at or bus.now(), A, typ, json.dumps(data)))
+
+    def run_cli(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            bus.cli(list(argv))
+        return out.getvalue()
+
+    def test_a_scan_event_writes_one_line_with_no_screen_text(self):
+        bus.old_limit_sweep(self.c)
+        bus.old_limit_sweep(self.c)
+        got = self.of('refused-event')
+        self.assertEqual(len(got), 1)
+        self.assertEqual((got[0]['sweep'], got[0]['session'], got[0]['place'], got[0]['view']),
+                         ('old-limit', A[:8], 'task-wa', 'idle'))
+        self.assertEqual(got[0]['host'], bus.this_host())
+        with open(bus.sweep_log_path()) as fh:
+            raw = fh.read()
+        for word in ('hit your', 'weekly limit', 'usage-credits', 'alpha'):
+            self.assertNotIn(word, raw)
+
+    def test_the_state_lines_are_written_on_change_only(self):
+        bus.old_limit_sweep(self.c)
+        bus.old_limit_sweep(self.c)
+        self.assertEqual([e['action'] for e in self.lines() if e['why'] is None and e['action'] == 'armed'], ['armed'])
+        self.switch = [None, True]
+        bus.old_limit_sweep(self.c)
+        bus.old_limit_sweep(self.c)
+        self.switch = [bus.ago_s(3600), False]
+        bus.old_limit_sweep(self.c)
+        idle = [e['why'] for e in self.of('idle')]
+        self.assertEqual(idle, ['no account switch known', 'no free account'])
+
+    def test_an_escape_on_the_menu_writes_a_key_line(self):
+        self.screens['task-wa'] = MENU
+        bus.old_limit_sweep(self.c)
+        got = self.of('key')
+        self.assertEqual(len(got), 1)
+        self.assertEqual((got[0]['key'], got[0]['menu'], got[0]['sweep'], got[0]['place']),
+                         ('escape', 'limit', 'old-limit', 'task-wa'))
+
+    def test_a_repeated_skip_is_one_line_and_a_new_reason_is_a_new_line(self):
+        self.state = {'current': 'alpha'}  # the status line names the live account
+        for _ in range(3):
+            bus.old_limit_sweep(self.c)
+        self.assertEqual([e['why'] for e in self.of('skip')], ['status line names the live account'])
+        self.add_event('refused', {'error': 'old_account_limit'}, at=bus.ago_s(100))
+        for _ in range(3):
+            bus.old_limit_sweep(self.c)
+        self.assertEqual([e['why'] for e in self.of('skip')],
+                         ['status line names the live account', 'a live refused event exists'])
+
+    def test_a_skip_is_written_again_after_the_repeat_time(self):
+        self.assertTrue(bus.sweep_log_once('k', 'old-limit', 'skip', 'x'))
+        self.assertFalse(bus.sweep_log_once('k', 'old-limit', 'skip', 'x'))
+        real = bus.time.time()
+        with mock.patch.object(bus.time, 'time', lambda: real + bus.SWEEP_LOG_REPEAT + 5):
+            self.assertTrue(bus.sweep_log_once('k', 'old-limit', 'skip', 'x'))
+            self.assertFalse(bus.sweep_log_once('k', 'old-limit', 'skip', 'x', repeat=None))
+
+    def test_the_throttle_map_drops_old_keys(self):
+        path = os.path.join(bus.state_dir(), 'limit-sweeps-last.json')
+        with open(path, 'w') as fh:
+            json.dump({'old': {'a': 'skip', 'w': 'x', 't': 1.0}, 'bad': 5}, fh)
+        bus.sweep_log_once('new', 'old-limit', 'skip', 'y')
+        with open(path) as fh:
+            self.assertEqual(list(json.load(fh)), ['new'])
+
+    def test_exit_and_restart_lines(self):
+        self.add_event('refused', {'error': 'old_account_limit', 'tmux': 'task-wa'}, at=bus.ago_s(100))
+        bus.refused_restart_sweep(self.c)
+        got = self.of('exit')
+        self.assertEqual((len(got), got[0]['rc'], got[0]['place'], got[0]['sweep']), (1, 0, 'task-wa', 'refused-restart'))
+        self.set_session(ended_at=bus.now())
+        bus.refused_restart_sweep(self.c)
+        restart = self.of('restart')
+        self.assertEqual(len(restart), 1)
+        self.assertEqual((restart[0]['session'], restart[0]['outcome']), (A[:8], 'ok: woke'))
+        self.assertEqual(len(self.of('alarm')), 1)
+
+    def test_a_restart_by_another_path_writes_a_line(self):
+        self.add_event('refused', {'error': 'old_account_limit', 'tmux': 'task-wa'}, at=bus.ago_s(100))
+        bus.refused_restart_sweep(self.c)
+        with self.c:
+            self.c.execute("UPDATE events SET at=? WHERE type='refused-exit'", (bus.ago_s(60),))
+        self.add_event('start', {'source': 'resume'})
+        bus.refused_restart_sweep(self.c)
+        self.assertEqual([e['outcome'] for e in self.of('restart')], ['a new process started by another path'])
+
+    def test_the_loop_guard_writes_a_skip_line(self):
+        self.add_event('refused', {'error': 'old_account_limit', 'tmux': 'task-wa'}, at=bus.ago_s(100))
+        for i in range(bus.REFUSED_LOOP_MAX):
+            self.add_event('refused-exit', {'refused_at': 'x%d' % i, 'place': 'task-wa'}, at=bus.ago_s(600))
+        bus.refused_restart_sweep(self.c)
+        got = self.of('skip')
+        self.assertEqual([(e['why'], e['sweep'], e['session']) for e in got], [('loop', 'refused-restart', A[:8])])
+
+    def test_a_pending_refusal_with_no_switch_writes_one_skip_line(self):
+        self.switch = [None, True]
+        self.add_event('refused', {'error': 'old_account_limit', 'tmux': 'task-wa'}, at=bus.ago_s(100))
+        for _ in range(3):
+            bus.refused_restart_sweep(self.c)
+        self.assertEqual([e['why'] for e in self.of('skip')], ['no switch since the process start'])
+
+    def test_rotation_at_the_size_cap(self):
+        with mock.patch.object(bus, 'SWEEP_LOG_MAX', 200):
+            for i in range(6):
+                self.assertTrue(bus.sweep_log('old-limit', 'skip', sid=A, why='n%d' % i))
+        path = bus.sweep_log_path()
+        self.assertTrue(os.path.exists(path + '.1'))
+        self.assertLess(os.path.getsize(path), 600)
+        self.assertFalse(os.path.exists(path + '.2'))
+
+    def test_sweep_log_never_raises(self):
+        os.makedirs(bus.sweep_log_path())  # the path is a directory
+        self.assertFalse(bus.sweep_log('old-limit', 'skip'))
+        self.assertFalse(bus.sweep_log_once('k', 'old-limit', 'skip'))
+        os.rmdir(bus.sweep_log_path())
+        with mock.patch('builtins.open', side_effect=PermissionError('read-only')):
+            self.assertFalse(bus.sweep_log('old-limit', 'skip'))
+        d = os.path.join(self.tmp.name, 'ro')
+        os.makedirs(d)
+        with mock.patch.object(bus, 'state_dir', lambda: d):
+            os.chmod(d, 0o500)
+            try:
+                bus.sweep_log('old-limit', 'skip')  # no exception, whoever runs the test
+            finally:
+                os.chmod(d, 0o700)
+
+    def test_limit_log_prints_filters_and_reads_the_old_file(self):
+        self.assertEqual(self.run_cli('limit-log').strip(), 'no limit-sweep lines')
+        bus.sweep_log('old-limit', 'refused-event', sid=A, name='Ana', place='task-wa', view='idle')
+        bus.sweep_log('laptop-old-limit', 'skip', sid=T.B, name='Beto', place='w4:p1', why='focused pane: the owner may choose')
+        old = {'at': bus.ago_s(3 * 86400), 'host': 'local', 'sweep': 'old-limit', 'action': 'key', 'session': A[:8],
+               'name': 'Ana', 'place': 'task-wa', 'why': None, 'key': 'escape'}
+        with open(bus.sweep_log_path() + '.1', 'w') as fh:
+            fh.write(json.dumps(old) + '\nnot json\n')
+        out = self.run_cli('limit-log').strip().splitlines()
+        self.assertEqual(len(out), 2)
+        self.assertIn('old-limit  refused-event  Ana  task-wa  view=idle', out[0])
+        self.assertIn('focused pane: the owner may choose', out[1])
+        self.assertEqual(len(self.run_cli('limit-log', '--since', '7d').strip().splitlines()), 3)
+        self.assertEqual(len(self.run_cli('limit-log', '--since', bus.ago_s(3600)).strip().splitlines()), 2)
+        by_id = self.run_cli('limit-log', '--since', '7d', '--session', A[:6]).strip().splitlines()
+        self.assertEqual(len(by_id), 2)
+        by_name = self.run_cli('limit-log', '--session', 'beto').strip().splitlines()
+        self.assertEqual(len(by_name), 1)
+        rows = [json.loads(l) for l in self.run_cli('limit-log', '--json', '-n', '1').strip().splitlines()]
+        self.assertEqual([r['action'] for r in rows], ['skip'])
+        self.assertEqual(self.run_cli('limit-log', '--session', 'nobody').strip(), 'no limit-sweep lines')
+
+    def test_the_help_names_limit_log(self):
+        self.assertIn('agent-bus limit-log', bus.__doc__)
+
+    def test_pull_writes_an_error_line_when_a_sweep_raises(self):
+        def boom(c, *a):
+            raise RuntimeError('boom ' + 'x' * 300)
+        with mock.patch.object(bus, 'old_limit_sweep', boom), \
+                mock.patch.object(bus, 'model_limit_sweep', lambda c: []), \
+                mock.patch.object(bus, 'refused_restart_sweep', lambda c, host=bus.SERVER_LABEL: []):
+            with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'server'}):
+                bus.pull(self.c)
+        got = self.of('error')
+        self.assertEqual([e['sweep'] for e in got], ['old-limit'])
+        self.assertTrue(got[0]['why'].startswith('RuntimeError: boom '))
+        self.assertLessEqual(len(got[0]['why']), 300)
 
 
 class SeenForTest(T.Base if hasattr(T, 'Base') else T.DeliverBase):

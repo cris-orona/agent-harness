@@ -52,6 +52,7 @@ agent-bus handoff --note-file - --about "continue the import"
 agent-bus initiatives                         # the owner's top-level goals
 agent-bus pin "watch this"                   # mark this session as hand-watched; `unpin`, `pins` undo and list
 agent-bus redeliver 123                       # send a row again that ended in the router inbox
+agent-bus limit-log --since 24h              # what the limit sweeps did and why they did not act
 agent-bus hook < hook.json                    # Claude Code hook entry point
 ```
 A message with no place for its session ends as a done row with a line in the router inbox. `redeliver <id>` sends

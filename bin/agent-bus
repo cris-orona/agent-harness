@@ -106,6 +106,8 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       `notmine` writes a «no es mío» line itself.
   agent-bus pull [--max 5] [--budget 60]   (retry the queued deliveries of this machine's sessions)
   agent-bus deliveries [--open] [--max 30] [--session ID] [--json]
+  agent-bus limit-log [--since 24h|7d|ISO] [--session ID|NAME] [--json] [-n 200]   (what the limit sweeps did and why
+      they did not act: lines of limit-sweeps.jsonl in the state folder of this machine; `.1` is read first)
   agent-bus trust <dir> [--imports]   (pre-accept Claude folder trust, only inside ~/work or AGENT_BUS_TRUST_ROOTS; --imports: also
                           its «Allow external CLAUDE.md file imports?»)
   agent-bus router-host   (where the Slack router runs: local = laptop, or server; file ~/.config/agent-bus/router-host)
@@ -2262,6 +2264,81 @@ def log_change(key, msg):
         pass
     log_line(msg if n == 0 else f"{msg} (again, {n + 1}x)")
     return True
+
+
+SWEEP_LOG_MAX = 1_000_000  # bytes: above this, limit-sweeps.jsonl moves to limit-sweeps.jsonl.1 (one old file)
+SWEEP_LOG_REPEAT = 3600    # s: a skip that stays the same is written again after this
+SWEEP_LOG_KEEP = 86400     # s: a throttle key that was not written for this long is dropped
+
+
+def sweep_log_path():
+    return os.path.join(state_dir(), "limit-sweeps.jsonl")
+
+
+def sweep_log(sweep, action, sid=None, name=None, place=None, why=None, **more):
+    """Append one JSON line to limit-sweeps.jsonl in the state folder: what a limit sweep did, or why it did not act.
+    The line has classes, keys, counts and return codes only. Never the screen, a prompt or a token. Never raises:
+    a log that fails must not stop a sweep. The file moves to `.1` above SWEEP_LOG_MAX bytes. True when written."""
+    try:
+        def clip(v, n):
+            return None if v is None or v == "" else str(v)[:n]
+        entry = {"at": now(), "host": this_host(), "sweep": sweep, "action": action,
+                 "session": clip(sid, 8), "name": clip(name, 120), "place": clip(place, 120), "why": clip(why, 300)}
+        entry.update(more)
+        line = json.dumps(entry, ensure_ascii=False, default=str) + "\n"
+        path = sweep_log_path()
+        try:
+            if os.path.getsize(path) > SWEEP_LOG_MAX:
+                os.replace(path, path + ".1")
+        except OSError:
+            pass
+        with open(path, "a") as fh:
+            fh.write(line)
+        return True
+    except Exception:
+        return False
+
+
+def sweep_log_once(key, sweep, action, why=None, repeat=SWEEP_LOG_REPEAT, **kw):
+    """sweep_log for a state that repeats at each pull: the line goes out only when (action, why) for `key` differs
+    from the last one written, or the last one is older than `repeat` seconds (None: never repeat). The last lines are
+    in limit-sweeps-last.json; a key that was not written for SWEEP_LOG_KEEP seconds is dropped. Never raises.
+    True when a line was written."""
+    try:
+        path = os.path.join(state_dir(), "limit-sweeps-last.json")
+        try:
+            with open(path) as fh:
+                st = json.load(fh)
+            st = st if isinstance(st, dict) else {}
+        except (OSError, ValueError):
+            st = {}
+        t = time.time()
+        st = {k: v for k, v in st.items() if isinstance(v, dict) and isinstance(v.get("t"), (int, float))
+              and t - v["t"] <= SWEEP_LOG_KEEP}
+        e = st.get(key)
+        if e and e.get("a") == action and e.get("w") == why and (repeat is None or t - e["t"] < repeat):
+            return False
+        if not sweep_log(sweep, action, why=why, **kw):
+            return False
+        st[key] = {"a": action, "w": why, "t": t}
+        try:
+            tmp = "%s.%d.tmp" % (path, os.getpid())  # its own file: two writers never share one
+            with open(tmp, "w") as fh:
+                json.dump(st, fh)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def sweep_error(sweep, e):
+    """The `except` wrapper of a sweep in pull(): one `error` line. Never raises."""
+    try:
+        sweep_log(sweep, "error", why=type(e).__name__ + ": " + str(e)[:200])
+    except Exception:
+        pass
 
 
 def harness_alarm(key, title, text="", wait=True):
@@ -6621,30 +6698,41 @@ def chrome_menu_cursor(out):
     return cursor[0] if len(cursor) == 1 else None
 
 
-def answer_limit_screen(host, place, out=None):
+def answer_limit_screen(host, place, out=None, ctx=None):
     """«What do you want to do? ❯ 1. Stop and wait…» holds this place: press Escape (no option is chosen). The
     «You've reached your … limit» menu with the cursor on «Switch to Opus … and continue»: press Enter. The «Claude in
     Chrome extension detected» menu at the bottom of the screen with the cursor on «No, keep browser tools off»
     (chrome_menu_cursor): press Enter. Returns "escape", "opus", "model" (another model limit menu, or Enter failed:
     no key, the owner chooses), "chrome" or "".
     Every key goes only after a second capture of the screen, just before the key, gives the same match
-    (same_screen_menu); a screen that changed in between gets no key (review 2026-12-03)."""
+    (same_screen_menu); a screen that changed in between gets no key (review 2026-12-03).
+    `ctx` ({sweep, sid, name}): who asks. Every key that goes out gets one line in limit-sweeps.jsonl."""
     out = place_screen(host, place) if out is None else out
+    ctx = ctx or {}
+
+    def keyed(key, menu):
+        sweep_log(ctx.get("sweep") or "model-limit", "key", sid=ctx.get("sid"), name=ctx.get("name"), place=place,
+                  key=key, menu=menu)
     chrome = chrome_menu_cursor(out)
     if chrome is not None:  # Enter only on «No, keep browser tools off»; never on «Yes, use my browser»
         if (chrome == CHROME_KEEP_OFF and same_screen_menu(host, place, chrome_menu_cursor, chrome)
                 and press_key(host, place, "Enter")):
             log_line(f"{place}: Claude in Chrome menu; Enter on «{chrome}»")
+            keyed("enter", "chrome")
             return "chrome"
         return ""
     rows = limit_menu_rows(out)
     if rows is not None:  # the second capture must give the same rows and the same cursor
-        return "escape" if same_screen_menu(host, place, limit_menu_rows, rows) and press_key(host, place, "Escape") else ""
+        if same_screen_menu(host, place, limit_menu_rows, rows) and press_key(host, place, "Escape"):
+            keyed("escape", "limit")
+            return "escape"
+        return ""
     row = model_limit_cursor(out)
     if row is not None:
         if (SWITCH_TO_OPUS.search(row) and same_screen_menu(host, place, model_limit_cursor, row)
                 and press_key(host, place, "Enter")):
             log_line(f"{place}: model limit menu; Enter on «{row}»")
+            keyed("enter", "model-limit")
             return "opus"
         return "model"
     return ""
@@ -6669,9 +6757,9 @@ def model_limit_sweep(c):
                   f"done; true")
     done = []
     for name in (out or "").split() if rc == 0 else []:
-        if answer_limit_screen(SERVER_LABEL, name) == "opus":
+        sid = name[len("task-w"):] if name.startswith("task-w") else ""
+        if answer_limit_screen(SERVER_LABEL, name, ctx={"sweep": "model-limit", "sid": sid, "name": name}) == "opus":
             done.append(name)
-            sid = name[len("task-w"):] if name.startswith("task-w") else ""
             row = c.execute("SELECT session_id FROM sessions WHERE session_id LIKE ? LIMIT 1",
                             (sid + "%",)).fetchone() if len(sid) >= 8 else None
             with c:
@@ -6760,7 +6848,9 @@ def old_limit_sweep(c):
     The release desk is not skipped: refused_restart_sweep restarts it with its own script. Returns report lines."""
     switch_at, free = account_switch()
     if not switch_at or not free:
+        sweep_log_once("old-limit:state", "old-limit", "idle", "no account switch known" if not switch_at else "no free account")
         return []  # the router acts first; with no free account a restart would stop again
+    sweep_log_once("old-limit:state", "old-limit", "armed", repeat=None, switch_at=switch_at)
     rc, out = ssh(f"for s in $({SERVER_TMUX} list-sessions -F '#S' 2>/dev/null); do "
                   f"{SERVER_TMUX} capture-pane -p -t \"=$s:\" 2>/dev/null | grep -qE 'hit your .{{0,40}}limit' && echo \"$s\"; "
                   f"done; true")
@@ -6768,6 +6858,7 @@ def old_limit_sweep(c):
     current = account_state().get("current")
     for name in (out or "").split() if rc == 0 else []:
         if acted >= OLD_LIMIT_PER_PULL:
+            sweep_log_once("old-limit:cap", "old-limit", "skip", "per-pull cap: the rest waits", cap=OLD_LIMIT_PER_PULL)
             break
         # The database checks come first: they cost no ssh call, and most limit screens fail one of them.
         s = c.execute("SELECT * FROM sessions WHERE COALESCE(host, 'local')=? AND tmux=? "
@@ -6784,11 +6875,12 @@ def old_limit_sweep(c):
         since = max(start, s["last_seen"] or "", ago_s(REFUSED_MAX_AGE))
         if c.execute("SELECT 1 FROM events WHERE session_id=? AND type='refused' AND at>=? LIMIT 1",
                      (sid, since)).fetchone():
+            sweep_log_once(f"old-limit:{sid}", "old-limit", "skip", "a live refused event exists", sid=sid, name=name, place=name)
             continue  # refused_restart_sweep has it, or marked it
         screen = place_screen(SERVER_LABEL, name)
         view = old_limit_view(screen)
         if view == "menu":
-            if answer_limit_screen(SERVER_LABEL, name, screen) == "escape":
+            if answer_limit_screen(SERVER_LABEL, name, screen, ctx={"sweep": "old-limit", "sid": sid, "name": name}) == "escape":
                 acted += 1
                 log_line(f"{name}: usage limit menu; Escape (no option chosen)")
             continue
@@ -6796,13 +6888,18 @@ def old_limit_sweep(c):
             continue
         label = old_limit_status_account(screen)
         if label and label == current:
+            sweep_log_once(f"old-limit:{sid}", "old-limit", "skip", "status line names the live account",
+                           sid=sid, name=name, place=name, view=view)
             continue
         # No check for an attached tmux client: a laptop ☁️ viewer pane keeps one attached all day, so such a check
         # would skip every session that the owner can see. The empty input box on two captures is the guard.
         if not same_screen_menu(SERVER_LABEL, name, old_limit_view, "idle"):
+            sweep_log_once(f"old-limit:{sid}", "old-limit", "skip", "screen changed on the second capture",
+                           sid=sid, name=name, place=name, view=view)
             continue  # a screen in motion
         with c:
             event(c, sid, "refused", {"error": "old_account_limit", "tmux": name, "source": "scan"})
+        sweep_log("old-limit", "refused-event", sid=sid, name=name, place=name, view=view, source="scan")
         acted += 1
         log_line(f"{sid[:8]} ({name}): idle at a usage limit with a login older than the account switch; refused event")
         lines.append(f"{name}: límite de una cuenta anterior; pendiente de reinicio")
@@ -6907,7 +7004,10 @@ def laptop_old_limit_sweep(c):
     after LAPTOP_FOCUS_WAIT with the menu there: he may be about to choose. Returns report lines."""
     switch_at, free = account_switch()
     if not switch_at or not free:
+        sweep_log_once("laptop-old-limit:state", "laptop-old-limit", "idle",
+                       "no account switch known" if not switch_at else "no free account")
         return []
+    sweep_log_once("laptop-old-limit:state", "laptop-old-limit", "armed", repeat=None, switch_at=switch_at)
     idle = {sid: v for sid, v in (laptop_agents() or {}).items() if v[1] != HERDR_WORKING}
     if not idle:
         return []
@@ -6919,6 +7019,8 @@ def laptop_old_limit_sweep(c):
     current = account_state().get("current")
     for s in rows:
         if acted >= OLD_LIMIT_PER_PULL:
+            sweep_log_once("laptop-old-limit:cap", "laptop-old-limit", "skip", "per-pull cap: the rest waits",
+                           cap=OLD_LIMIT_PER_PULL)
             break
         sid = s["session_id"]
         pane, _, focused = idle[sid]
@@ -6932,21 +7034,30 @@ def laptop_old_limit_sweep(c):
         since = max(start, s["last_seen"] or "", ago_s(REFUSED_MAX_AGE))
         if c.execute("SELECT 1 FROM events WHERE session_id=? AND type='refused' AND at>=? LIMIT 1",
                      (sid, since)).fetchone():
+            sweep_log_once(f"laptop-old-limit:{sid}", "laptop-old-limit", "skip", "a live refused event exists",
+                           sid=sid, place=pane, view=view)
             continue  # refused_restart_sweep has it (it closes the menu too), or marked it
         if view == "menu":
             if focused and seen_for("laptop-limit-menu", sid) < LAPTOP_FOCUS_WAIT:
+                sweep_log_once(f"laptop-old-limit:{sid}", "laptop-old-limit", "skip", "focused pane: the owner may choose",
+                               sid=sid, place=pane, view=view)
                 continue
-            if answer_limit_screen("local", pane, screen) == "escape":
+            if answer_limit_screen("local", pane, screen, ctx={"sweep": "laptop-old-limit", "sid": sid}) == "escape":
                 acted += 1
                 log_line(f"{sid[:8]} ({pane}): usage limit menu; Escape (no option chosen)")
             continue
         label = old_limit_status_account(screen)
         if label and label == current:
+            sweep_log_once(f"laptop-old-limit:{sid}", "laptop-old-limit", "skip", "status line names the live account",
+                           sid=sid, place=pane, view=view)
             continue
         if not same_screen_menu("local", pane, old_limit_view, "idle"):
+            sweep_log_once(f"laptop-old-limit:{sid}", "laptop-old-limit", "skip", "screen changed on the second capture",
+                           sid=sid, place=pane, view=view)
             continue  # a screen in motion, or the owner types
         with c:
             event(c, sid, "refused", {"error": "old_account_limit", "pane": pane, "source": "scan"})
+        sweep_log("laptop-old-limit", "refused-event", sid=sid, place=pane, view=view, source="scan")
         acted += 1
         log_line(f"{sid[:8]} ({pane}): idle at a usage limit with a login older than the account switch; refused event")
         lines.append(f"{sid[:8]}: límite de una cuenta anterior; pendiente de reinicio")
@@ -7052,8 +7163,10 @@ def restart_desk(c, sid, s, t_r, mark):
         return None
     screen = place_screen(SERVER_LABEL, place)
     if not screen.strip():
+        sweep_log_once(f"refused-restart:{sid}", "refused-restart", "skip", "release desk: no screen yet", sid=sid, place=place)
         return None  # no tmux or no screen: nothing to restart, the next pull looks again
     if any(w in screen for w in DESK_IDLE_BAD):
+        sweep_log_once(f"refused-restart:{sid}", "refused-restart", "skip", "release desk: a turn runs", sid=sid, place=place)
         return None  # a turn runs: the next pull looks again
     rc = ssh(f"/bin/zsh {DESK_RESTART}", timeout=90)[0]
     mark(sid, "refused-restart", t_r, outcome=f"desk restart.sh rc={rc}", desk=True)
@@ -7083,6 +7196,7 @@ def answer_exit_menu(c, sid, place, t_r, host=SERVER_LABEL):
             return False  # Enter only on the same menu with the cursor on row 1; the next pull looks again
     if not press_key(host, place, "Enter"):
         return False
+    sweep_log("refused-restart", "key", sid=sid, place=place, key="enter", menu="background-exit")
     tasks = background_exit_tasks(out)
     with c:
         event(c, sid, "refused-exit-menu", {"refused_at": t_r, "place": place, "tasks": tasks})
@@ -7132,30 +7246,37 @@ def laptop_exit_pane(c, sid, s, waited, live):
     herdr-deliver checks the box again just before it types."""
     if live is None:
         log_change(f"refused-pane:{sid}", f"{sid[:8]} refused: Herdr does not answer; nothing typed")
+        sweep_log_once(f"refused-restart:{sid}", "refused-restart", "skip", "pane not free: Herdr does not answer", sid=sid)
         return False
     v = live.get(sid)
     if not v:
         log_change(f"refused-pane:{sid}", f"{sid[:8]} refused: Herdr lists no pane for it; nothing typed")
+        sweep_log_once(f"refused-restart:{sid}", "refused-restart", "skip", "pane not free: Herdr lists no pane", sid=sid)
         return None
     pane, status, focused = v
     if status == HERDR_WORKING:
         return None
     if focused and waited < LAPTOP_FOCUS_WAIT:
+        sweep_log_once(f"refused-restart:{sid}", "refused-restart", "skip", "focused pane: the owner may choose",
+                       sid=sid, place=pane)
         return None
     screen = place_screen("local", pane)
     dialog = account_move_dialog(screen)
     if dialog:
         tell_account_move(c, sid, row_text(s, "title") or sid[:8], dialog)
+        sweep_log_once(f"refused-restart:{sid}", "refused-restart", "skip", "another-account dialog: no key", sid=sid, place=pane)
         return None
     old = refused_error(s) == "old_account_limit"
     if old and old_limit_view(screen) == "menu":
-        if answer_limit_screen("local", pane, screen) == "escape":
+        if answer_limit_screen("local", pane, screen, ctx={"sweep": "refused-restart", "sid": sid}) == "escape":
             log_line(f"{sid[:8]} refused ({pane}): usage limit menu; Escape (no option chosen)")
             return False
         return None
     reader = (lambda out: old_limit_view(out) == "idle") if old else empty_box_idle
     if not reader(screen) or not same_screen_menu("local", pane, reader, True):
         log_change(f"refused-screen:{sid}", f"{sid[:8]} refused ({pane}): no idle screen with an empty box; /exit not typed")
+        sweep_log_once(f"refused-restart:{sid}", "refused-restart", "skip", "pane not free: no idle screen with an empty box",
+                       sid=sid, place=pane)
         return None
     return pane
 
@@ -7240,9 +7361,30 @@ def refused_restart_sweep(c, host=SERVER_LABEL):
         place = (row_text(s, "tmux") or sid[:8]) if server else "laptop"
         return f"{n} ({place})" if n else (place if server else f"{sid[:8]} (laptop)")
 
+    def where(sid):
+        """(name, place) of a session for the sweep log."""
+        s = latest.get(sid)
+        try:
+            n = session_name(c, sid, create=False)
+        except Exception:
+            n = None
+        return n, ((row_text(s, "tmux") if server else None) if s is not None else None)
+
+    def slog(action, sid, why=None, once=False, **more):
+        n, place = where(sid)
+        place = more.pop("place", None) or place
+        if once:
+            sweep_log_once(f"refused-restart:{sid}", "refused-restart", action, why, sid=sid, name=n, place=place, **more)
+        else:
+            sweep_log("refused-restart", action, sid=sid, name=n, place=place, why=why, **more)
+
     def mark(sid, typ, t_r, **data):
         with c:
             event(c, sid, typ, {"refused_at": t_r, **data})
+        if typ == "refused-skip":
+            slog("skip", sid, data.get("why"), **({"by": str(data["by"])[:8]} if data.get("by") else {}))
+        elif typ == "refused-restart":
+            slog("restart", sid, "desk" if data.get("desk") else None, outcome=data.get("outcome"))
 
     resumed = 0
     for sid, s in latest.items():  # pull 2: the exits sent before
@@ -7265,6 +7407,7 @@ def refused_restart_sweep(c, host=SERVER_LABEL):
                        laptop_exit_done(c, sid, t_r, live())):
             if resumed >= REFUSED_RESUMES_PER_PULL or (budget and recent_resumes(c) >= budget):
                 pending += 1  # the next pull resumes it
+                slog("skip", sid, "resume budget or per-pull cap: pending", once=True)
                 continue
             if not server:
                 close_exit_tab(c, sid, t_r)
@@ -7283,6 +7426,7 @@ def refused_restart_sweep(c, host=SERVER_LABEL):
                 if closed and not server else f"no se cerró {REFUSED_EXIT_WAIT // 60} min después de /exit"))
         else:
             pending += 1  # still closing
+            slog("skip", sid, "still closing after /exit", once=True)
     switch_at, free = account_switch() if fresh else (None, False)
     for sid, s, t_r in fresh:  # pull 1: the new refusals
         if s["ended_at"] or s["parked_at"]:
@@ -7291,6 +7435,9 @@ def refused_restart_sweep(c, host=SERVER_LABEL):
             continue  # it worked after the refusal (a tool, a turn end, a bus command): never /exit a session that works
         start = last_start(c, sid, s)
         if not (t_r > start and switch_at and switch_at > start and free):
+            if t_r > start:  # a refusal of this process: say why nothing happens (an older refusal is a normal no-op)
+                slog("skip", sid, "no switch since the process start" if not (switch_at and switch_at > start)
+                     else "live account blocked", once=True)
             continue  # no switch since this process started, or the live account is blocked: the router acts first
         if server and is_release_desk(s):
             # The desk restarts through its own script (never /exit + resume: that would start a second copy). The
@@ -7309,6 +7456,7 @@ def refused_restart_sweep(c, host=SERVER_LABEL):
             continue
         if budget and recent_resumes(c) + pending >= budget:
             log_change(f"refused-budget:{sid}", f"{sid[:8]} refused: waits for the resume budget")
+            slog("skip", sid, "resume budget or per-pull cap: pending", once=True)
             continue
         waited = 0 if server else seen_for("laptop-refused", f"{sid}:{t_r}")
         place = row_text(s, "tmux") if server else laptop_exit_pane(c, sid, s, waited, live())
@@ -7325,14 +7473,18 @@ def refused_restart_sweep(c, host=SERVER_LABEL):
         rc = deliver_tmux(place, "/exit") if server else deliver_pane(place, "/exit")
         if rc in (0, 4, 7):  # typed (4, 7: maybe): the next pull looks for the end
             mark(sid, "refused-exit", t_r, place=place, rc=rc)
+            slog("exit", sid, place=place, rc=rc)
             pending += 1
             log_line(f"{sid[:8]} refused ({place}): /exit after the account switch")
-        elif rc == 5 and (key := answer_limit_screen(host, place)) not in ("", "model"):
+        elif rc == 5 and (key := answer_limit_screen(host, place, ctx={"sweep": "refused-restart", "sid": sid,
+                                                                       "name": where(sid)[0]})) not in ("", "model"):
             # no input box: a limit menu held the place (the hook's event comes while that menu is open). The menu got
             # its key; the next pull types /exit. ("model": no key went; the model is the owner's choice.)
             log_line(f"{sid[:8]} refused ({place}): a menu held the place ({key}); /exit at the next pull")
+            slog("menu-held", sid, "a limit menu held the place after /exit", place=place, menu=key)
         else:
             log_change(f"refused-exit:{sid}", f"{sid[:8]} refused ({place}): /exit not typed (herdr-deliver {rc})")
+            slog("skip", sid, f"/exit not typed (herdr-deliver {rc})", once=True, place=place, rc=rc)
     lines = []
     if done:
         lines.append("Reinicié con la cuenta nueva: " + ", ".join(done) + ".")
@@ -7344,6 +7496,7 @@ def refused_restart_sweep(c, host=SERVER_LABEL):
         title = ("Sesiones movidas a la cuenta activa" if errors == {"old_account_limit"} else
                  "Sesiones reiniciadas con la cuenta nueva" if "old_account_limit" in errors else
                  "Sesiones rechazadas por Anthropic")
+        sweep_log("refused-restart", "alarm", why=title, done=len(done), notdone=len(notdone))
         harness_alarm(f"agent-bus:refused-restart:{now()}", title, line)
     return lines
 
@@ -10255,18 +10408,21 @@ def pull(c, max_n=5, budget=60.0):
                 out.append(f"{name}: model limit menu; switched to Opus")
         except Exception as e:
             log_line(f"model limit sweep: {e}")
+            sweep_error("model-limit", e)
         try:
             out.extend(old_limit_sweep(c))
         except BusOffline:
             raise
         except Exception as e:
             log_line(f"old limit sweep: {e}")
+            sweep_error("old-limit", e)
         try:
             out.extend(refused_restart_sweep(c))
         except BusOffline:
             raise
         except Exception as e:
             log_line(f"refused restart sweep: {e}")
+            sweep_error("refused-restart", e)
         try:
             stuck_answers(c)
             stuck_sweep(c)
@@ -10290,12 +10446,14 @@ def pull(c, max_n=5, budget=60.0):
             raise
         except Exception as e:
             log_line(f"laptop old limit sweep: {e}")
+            sweep_error("laptop-old-limit", e)
         try:
             out.extend(refused_restart_sweep(c, "local"))
         except BusOffline:
             raise
         except Exception as e:
             log_line(f"laptop refused restart sweep: {e}")
+            sweep_error("refused-restart", e)
     return out
 
 
@@ -11337,6 +11495,67 @@ def table(rows, cols):
     return "\n".join(lines)
 
 
+def parse_since(v):
+    """`<N>h`, `<N>d` or an ISO time (UTC when it has no zone) as the «Z» string that the bus stores; None when bad."""
+    m = re.fullmatch(r"(\d+)([hd])", (v or "").strip())
+    if m:
+        return ago_s(int(m.group(1)) * (3600 if m.group(2) == "h" else 86400))
+    try:
+        d = datetime.fromisoformat((v or "").strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def limit_log(args):
+    """agent-bus limit-log: print the lines of limit-sweeps.jsonl.1 and limit-sweeps.jsonl that match the filters."""
+    since = parse_since(flag(args, "--since") or "24h")
+    if since is None:
+        sys.exit("agent-bus limit-log: --since takes <N>h, <N>d or an ISO time")
+    who = (flag(args, "--session") or "").strip().lower()
+    try:
+        limit = int(flag(args, "-n") or 200)
+    except ValueError:
+        sys.exit("agent-bus limit-log: -n takes a number")
+    path, rows = sweep_log_path(), []
+    for p in (path + ".1", path):
+        try:
+            with open(p) as fh:
+                lines = fh.read().splitlines()
+        except OSError:
+            continue
+        for ln in lines:
+            try:
+                e = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(e, dict) or str(e.get("at") or "") < since:
+                continue
+            sid, name = str(e.get("session") or "").lower(), str(e.get("name") or "").lower()
+            if who and not ((sid and (sid.startswith(who) or who.startswith(sid))) or (name and who in name)):
+                continue
+            rows.append((ln, e))
+    rows = rows[-limit:] if limit > 0 else rows
+    if not rows:
+        print("no limit-sweep lines")
+        return
+    for ln, e in rows:
+        if "--json" in args:
+            print(ln)
+            continue
+        try:
+            t = datetime.fromisoformat(e["at"].replace("Z", "+00:00")).astimezone().strftime("%m-%d %H:%M:%S")
+        except (KeyError, ValueError, AttributeError):
+            t = str(e.get("at"))
+        extra = " ".join(f"{k}={v}" for k, v in e.items()
+                         if k not in ("at", "host", "sweep", "action", "session", "name", "place", "why") and v is not None)
+        tail = "  ".join(x for x in (e.get("why"), extra) if x)
+        print("  ".join(str(x) for x in (t, e.get("sweep"), e.get("action"), e.get("name") or e.get("session") or "-",
+                                          e.get("place") or "-", tail) if x != ""))
+
+
 def cli(argv):
     cmd, args = argv[0], argv[1:]
     c = connect()
@@ -11800,6 +12019,8 @@ def cli(argv):
             sys.exit(f"agent-bus: flush stopped ({e}); the rest stays queued.")
         if "--quiet" not in args:
             print("a flush runs already" if n < 0 else f"sent {n}")
+    elif cmd == "limit-log":
+        limit_log(args)
     elif cmd == "events":  # helper for the router: recent notmine events
         since = flag(args, "--since") or ago(1)
         rows = c.execute("SELECT * FROM events WHERE at>=? AND type=? ORDER BY at", (since, flag(args, "--type") or "notmine")).fetchall()
@@ -11828,6 +12049,9 @@ def main():
         sys.exit(dbd())
     if sys.argv[1] == "trust":  # a file edit on this machine: no bus link
         print(trust_folder(sys.argv[2] if len(sys.argv) > 2 else "", imports="--imports" in sys.argv[3:]))
+        return
+    if sys.argv[1] == "limit-log":  # a file read of this machine's sweep log: no bus link
+        limit_log(sys.argv[2:])
         return
     if sys.argv[1] == "router-host":  # a file read: no bus link, works offline
         print(router_host())
