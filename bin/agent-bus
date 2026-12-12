@@ -167,6 +167,7 @@ ENDED_DAYS = 1
 # A session parked longer than this (seconds) returns as a NEW session from its park note (see fresh_wake): a resume
 # after more than 1 hour writes the whole context to the cache again. Owner decision 2026-11-20. 0 = always resume.
 FRESH_AFTER_S = int(os.environ.get("AGENT_BUS_FRESH_AFTER_S", "3600") or 0)
+PIN_GONE_KEEP_S = 7 * 86400  # s: a pin on an ended session stays this long (a reboot ends all; the owner resumes the same id)
 CLEAR_WINDOW_S = 300  # a /clear's SessionEnd and the new SessionStart come seconds apart
 
 
@@ -1988,6 +1989,114 @@ def overlap_cli(c, cmd, args, pos):
         sys.exit("agent-bus: overlap show <id> | overlap settle <id> --text \"<who does what>\"")
 
 
+def pin_rename_tab(sid, label, pane="", tab=""):
+    """Rename the Herdr tab of `sid` to «📌 label». Best effort: returns True when a tab was renamed, never raises.
+    `pane` / `tab`: where the session runs when the caller knows it (else the live agent list tells)."""
+    try:
+        tab = tab or tab_of_pane(live_agent_panes().get(sid, "") or pane)
+        if tab and label:
+            herdr("tab", "rename", tab, "\U0001F4CC " + label)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def pin_mark_tab(c, sid, tab="", pane=""):
+    """A new Herdr tab of `sid` (handoff, resume of an ended or parked session, a pane that Herdr moved): when `sid`
+    holds a pin, name the tab «📌 label». `pane`: the tab is the one of that pane, whatever the agent list shows (it can
+    be stale just after a move). Call it outside a write transaction. Best effort: never raises, one Herdr call.
+    Without it the tab keeps the label «0» until herdr-renumber (which leaves a text label alone) gives it a number."""
+    try:
+        row = c.execute("SELECT label FROM session_pins WHERE session_id=?", (sid,)).fetchone()
+        if not row:
+            return False
+        tab = tab or (tab_of_pane(pane) if pane else "")
+        if pane and not tab:
+            return False  # the pane is not known to Herdr: never rename another tab from the agent list
+        return pin_rename_tab(sid, row["label"], tab=tab)
+    except Exception:
+        return False
+
+
+def pin_follow(c, old, new):
+    """The pin of `old` goes to its successor `new`: same label, same `at` (the pin is as old as the owner's choice).
+    `new` has a pin already: its row stays and the old one is dropped. Runs in the caller's transaction.
+    Returns the label of the pin that `new` holds after the move, else None (`old` had no pin)."""
+    if not old or not new or old == new:
+        return None
+    row = c.execute("SELECT label FROM session_pins WHERE session_id=?", (old,)).fetchone()
+    if not row:
+        return None
+    if c.execute("SELECT 1 FROM session_pins WHERE session_id=?", (new,)).fetchone():
+        c.execute("DELETE FROM session_pins WHERE session_id=?", (old,))
+        return c.execute("SELECT label FROM session_pins WHERE session_id=?", (new,)).fetchone()["label"]
+    c.execute("UPDATE session_pins SET session_id=? WHERE session_id=?", (new, old))
+    return row["label"]
+
+
+def pin_successor(c, sid):
+    """The last session after `sid`: handoff_from chain (handoff, fresh wake, stuck-successor) and a /clear
+    (event cleared-into, which sets no handoff_from). `sid` itself when none. At most 10 steps."""
+    seen = {sid}
+    for _ in range(10):
+        row = c.execute("SELECT session_id FROM sessions WHERE handoff_from=? ORDER BY started_at DESC LIMIT 1", (sid,)).fetchone()
+        nxt = row["session_id"] if row else None
+        if not nxt:
+            e = c.execute("SELECT data FROM events WHERE session_id=? AND type='cleared-into' ORDER BY at DESC LIMIT 1",
+                          (sid,)).fetchone()
+            try:
+                nxt = (json.loads(e["data"]) or {}).get("to") if e else None
+            except (TypeError, ValueError, AttributeError):
+                nxt = None
+        if not nxt or nxt in seen:
+            break
+        seen.add(nxt)
+        sid = nxt
+    return sid
+
+
+def pin_sweep(c):
+    """Safety net of the pin: a pin whose session is gone (ended, not parked: the other half of session_alive) moves to
+    the last successor of its chain, also when that one is gone (the owner resumes it). A pin is deleted only when the
+    session that holds it is gone and its ended_at is older than PIN_GONE_KEEP_S (a reboot ends every session and the
+    owner resumes the same id later); a pin whose session row is missing goes when its own `at` is that old. A session
+    that is not ended keeps its pin. One cheap read when no pin exists, and no write when nothing changes.
+    Returns the number of pins changed."""
+    if not c.execute("SELECT 1 FROM session_pins LIMIT 1").fetchone():
+        return 0
+    rows = c.execute("SELECT p.session_id, p.at FROM session_pins p LEFT JOIN sessions s ON s.session_id=p.session_id "
+                     "WHERE s.session_id IS NULL OR (s.ended_at IS NOT NULL AND s.parked_at IS NULL)").fetchall()
+    plan = []  # (old, new, delete)
+    for r in rows:
+        old = r["session_id"]
+        new = pin_successor(c, old)
+        h = c.execute("SELECT ended_at, parked_at FROM sessions WHERE session_id=?", (new,)).fetchone()
+        if h is not None and not (h["ended_at"] and not h["parked_at"]):
+            plan.append((old, new, False))  # the holder lives: move (new != old here, as `old` is gone)
+            continue
+        since = h["ended_at"] if h is not None else r["at"]  # a missing row: the pin's own age
+        if since and older_than(since, PIN_GONE_KEEP_S):
+            plan.append((old, new, True))
+        elif new != old:
+            plan.append((old, new, False))
+    if not plan:
+        return 0
+    moved = []
+    with c:
+        for old, new, delete in plan:
+            if delete:
+                c.execute("DELETE FROM session_pins WHERE session_id=?", (old,))
+            else:
+                label = pin_follow(c, old, new)
+                if c.execute("SELECT 1 FROM sessions WHERE session_id=? AND (ended_at IS NULL OR parked_at IS NOT NULL)",
+                             (new,)).fetchone():
+                    moved.append((new, label))
+    for new, label in moved:  # outside the transaction: a Herdr call must not hold the write lock
+        pin_rename_tab(new, label)
+    return len(plan)
+
+
 def move_cleared(c, sid, p, host, place, t):
     """A /clear (or compact) gives the same Claude process a new session id. The old id's open waits and pending
     deliveries (and open followups) belong to the process, not to the old conversation: move them to the new id in the same tmux or pane,
@@ -2014,6 +2123,7 @@ def move_cleared(c, sid, p, host, place, t):
                   (sid, o)).rowcount
     overlap_move(c, o, sid)
     item_holder_move(c, o, sid)
+    pin_follow(c, o, sid)  # no tab rename: a /clear keeps the Herdr tab and its label (same pane)
     c.execute("UPDATE sessions SET ended_at=COALESCE(ended_at, ?), parked_at=NULL WHERE session_id=?", (t, o))
     event(c, o, "cleared-into", {"to": sid, "place": place, "waits": w, "deliveries": d, "followups": f,
                                  "source": p.get("source")})
@@ -3782,6 +3892,7 @@ def handoff(c, sid, about, note, new_sid=None, allow_dirty=False, spawn=True):
         nc = c.execute("UPDATE claims SET session_id=? WHERE session_id=? AND released_at IS NULL", (new, sid)).rowcount
         overlap_move(c, sid, new)
         item_holder_move(c, sid, new)
+        pin_follow(c, sid, new)
         nw = c.execute("UPDATE waits SET session_id=? WHERE session_id=? AND met_at IS NULL AND cancelled_at IS NULL", (new, sid)).rowcount
         c.execute("UPDATE sessions SET ended_at=?, parked_at=NULL WHERE session_id=?", (t, sid))
         for s_ in (sid, new):
@@ -3890,6 +4001,7 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
     with c:
         c.execute("UPDATE sessions SET pane=? WHERE session_id=?", (pane, new))
         event(c, new, "handoff-start", {"from": old, "tab": tab, "pane": pane})
+    pin_mark_tab(c, new, tab)  # the pin moved to `new` at the handoff; its tab is new
     if old_tab:
         schedule_tab_close(old_tab)
     log_line(f"handoff {old[:8]} -> {new[:8]} in tab {tab}")
@@ -8325,6 +8437,7 @@ def fresh_finish(c, sid, new, used_ids, parked_s, msg, sets=None):
                    "THEN NULL ELSE ended_at END WHERE session_id=?", (sid, new))
         overlap_move(cc, sid, new)
         item_holder_move(cc, sid, new)
+        pin_follow(cc, sid, new)
         for k, v in (sets or {}).items():
             cc.execute(f"UPDATE sessions SET {k}=? WHERE session_id=? AND COALESCE({k}, '')=''", (v, new))
         event(cc, sid, "handoff", {"to": new, "claims": counts["claims"], "waits": counts["waits"], "fresh": True})
@@ -8470,6 +8583,7 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
         if runs is None:  # Herdr did not answer: a Claude may be starting there, so the tab stays
             log_line(f"resume {sid[:8]}: no claude box in tab {tab} and herdr did not answer; the tab stays")
             return False, f"{sid}: not known if claude started in tab {tab} (herdr did not answer)"
+    pin_mark_tab(c, sid, tab)  # the session may hold a pin from an earlier run (same id): the new tab shows it
     mark_woken(c, sid, rows, {"pane": pane}, {"tab": tab, "pane": pane, "wait": w["id"], "summary": summ}, t0)
     if told:  # after the wake event (passed_since): a delivery that finds the same question sends no second card
         card_sent(c, sid, *told)
@@ -10318,6 +10432,12 @@ def pull(c, max_n=5, budget=60.0):
             raise
         except Exception as e:
             log_line(f"dead sweep: {e}")
+    try:  # a pin follows its session; this catches a successor no hook point saw (one read when no pin exists)
+        pin_sweep(c)
+    except BusOffline:
+        raise
+    except Exception as e:
+        log_line(f"pin sweep: {e}")
     if role == "server":  # slice 3: the laptop is lost; its working sessions go on here
         try:
             server_tick(c)
@@ -11243,6 +11363,7 @@ def stuck_new_session(c, sid, s, ds, card=""):
                      SELECT ?, '', cwd, branch, repo, title, ?, ?, host, '', session_id FROM sessions WHERE session_id=?""",
                   (new, t, t, sid))
         event(c, new, "stuck-successor", {"from": sid})
+        pin_follow(c, sid, new)
         ensure_name(c, sid)
         ensure_name(c, new)
     try:
@@ -11567,6 +11688,7 @@ def cli(argv):
             c.execute("UPDATE sessions SET host=? WHERE session_id=?", (host, flag(args, "--session")))
     if cmd == "register":
         sid = need_session(args)
+        old = c.execute("SELECT pane FROM sessions WHERE session_id=?", (sid,)).fetchone()
         with c:
             touch(c, sid)
             for col, f in (("host", "--host"), ("tmux", "--tmux"), ("pane", "--pane"), ("cwd", "--cwd"), ("title", "--title")):
@@ -11576,6 +11698,13 @@ def cli(argv):
             m = (flag(args, "--model") or "").strip()  # the launcher's model choice: handoff and fresh wake reuse it
             if m:  # --ran: the model it really runs when that is another (opus at the Fable limit)
                 record_model(c, sid, m, ran=flag(args, "--ran"))
+        new_pane = flag(args, "--pane")
+        if new_pane and new_pane != (old["pane"] if old else None):
+            # A new pane = a moved or new tab (server-tasks tidy move, reconcile): a pin mark goes on that tab. A laptop
+            # session only: the tab of a server session is a ☁️ viewer. Outside the transaction; never fails.
+            h = c.execute("SELECT host FROM sessions WHERE session_id=?", (sid,)).fetchone()
+            if not h or h["host"] in (None, "", "local"):
+                pin_mark_tab(c, sid, pane=new_pane)
         print("ok")
     elif cmd == "claim":
         sid = need_session(args)
@@ -11743,16 +11872,10 @@ def cli(argv):
             out["initiative"] = slug
         if label:
             own = sid == me
-            try:  # best effort: a Herdr problem never fails the pin
-                pane = live_agent_panes().get(sid, "") or (os.environ.get("HERDR_PANE_ID", "") if own else "")
-                tab = tab_of_pane(pane) if pane else None
-                if tab:
-                    herdr("tab", "rename", tab, "\U0001F4CC " + label)
-                elif not own:
-                    out["tab"] = "not renamed"
-            except Exception:
-                if not own:
-                    out["tab"] = "not renamed"
+            # best effort: a Herdr problem never fails the pin
+            renamed = pin_rename_tab(sid, label, pane=os.environ.get("HERDR_PANE_ID", "") if own else "")
+            if not renamed and not own:
+                out["tab"] = "not renamed"
         print(json.dumps(out, ensure_ascii=False))
     elif cmd == "unpin":
         sid = flag(args, "--session") or caller_session(c)
