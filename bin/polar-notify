@@ -16,7 +16,7 @@ Safety net (`rescue_revise`): a card still in `revise` whose session ended after
 instructions delivered once more (agent-bus resumes the session), so the change is not lost.
 State: ~/.local/state/polar-notify/state.json.
 """
-import json, os, re, shutil, subprocess, sys
+import json, os, re, shutil, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
 
 
@@ -65,6 +65,7 @@ SID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 LIST_FAIL_ALARM = 3     # polar list fails this many runs in a row: alarm (one failure is noise)
 BUS_AWAY_ALARM_MIN = 30  # an answer the bus could not take for this long: alarm
 RESCUE_FAIL_ALARM = 3    # rescue_revise fails this many runs in a row: alarm
+OLD_WAITS_EVERY = 300  # seconds between the reads of cards that open waits point to
 MAX_TRIES = 20  # a card agent-bus keeps refusing (not «bus away») goes to the router after this many runs
 
 
@@ -512,6 +513,71 @@ def polar_list(since):
     return out
 
 
+def card_status(card_id):
+    """One card by id (polar status). None when Polar does not answer or the card is unknown."""
+    p = on_server(f"{POLAR} status {card_id}")
+    if not p or p.returncode != 0:
+        return None
+    try:
+        r = json.loads(p.stdout)
+    except ValueError:
+        return None
+    return r if isinstance(r, dict) and r.get("id") == card_id and r.get("status") else None
+
+
+def open_polar_wait_ids():
+    """Card ids of the open `polar:` waits (agent-bus sessions --json: one JSON line per session with its open waits,
+    newest 6 each; sessions seen in the last 30 days). None when the bus does not answer."""
+    rc, out = bus("sessions", "--json", "--days", "30", timeout=60)
+    if rc != 0:
+        return None
+    ids = set()
+    for ln in out.splitlines():
+        try:
+            d = json.loads(ln)
+        except ValueError:
+            continue
+        for w in (d.get("waits") or []) if isinstance(d, dict) else []:
+            if isinstance(w, dict) and w.get("kind") == "polar" and w.get("key"):
+                ids.add(w["key"])
+    return ids
+
+
+def old_waited_cards(known, handled, since):
+    """Cards that an open `polar:` wait points to, that the 3-day list does not have (the card was made before the
+    window and stayed open). `polar list --since` filters by creation time, so the answer to such a card was never
+    seen. Only a card decided inside the window (decided_at >= since) is returned: an older answer was in the window
+    on its day, and the normal path took it. `known` = ids in the list; `handled` = state map id -> decided_at
+    (or «old»), ids not read again. Returns (cards, ids of all open waits), or ([], None) when the reads fail.
+    Never raises: the normal path goes on."""
+    try:
+        ids = open_polar_wait_ids()
+    except Exception as e:
+        print(f"old waits: read failed: {type(e).__name__}: {e}")
+        return [], None
+    if ids is None:
+        print("old waits: bus did not answer, skipped")
+        return [], None
+    cards = []
+    for i in sorted(ids):
+        if i in known or i in handled:
+            continue
+        try:
+            r = card_status(i)
+        except Exception as e:
+            r = None
+            print(f"old wait {i}: read failed: {type(e).__name__}: {e}")
+        if not r:
+            print(f"old wait {i}: card not read, skipped")
+        elif r.get("status") in DONE and (r.get("decided_at") or "") < since:
+            handled[i] = "old"  # answered before the window: not ours, not read again
+        else:
+            cards.append(r)
+    return cards, ids
+
+
+
+
 def main():
     if sys.argv[1:2] in (["-h"], ["--help"]):
         print(__doc__)
@@ -527,15 +593,30 @@ def main():
         save(st)
     if reqs is not None:
         pending = st.setdefault("pending", {})
+        # A card older than the window with an open wait: add it, so it goes the same way as a fresh card.
+        # The extra reads run at most every OLD_WAITS_EVERY seconds (state `old_waits_at`).
+        old_done = st.setdefault("old_waits_done", {})  # card id -> decided_at handed over, or «old»
+        old_run = time.time() - st.get("old_waits_at", 0) >= OLD_WAITS_EVERY
+        old_cards = []
+        if old_run:
+            st["old_waits_at"] = time.time()
+            old_cards, open_ids = old_waited_cards({r["id"] for r in reqs}, old_done, since)
+            if open_ids is not None:
+                for i in list(old_done):
+                    if i not in open_ids:
+                        old_done.pop(i)  # the wait is gone: forget the card
+        old_ids = {r["id"] for r in old_cards}
+        reqs = reqs + old_cards
         for k, v in list(pending.items()):
             if not isinstance(v, dict):
                 pending[k] = {"at": v, "tries": 0}  # the state of the older polar-notify
-        new = sorted((r for r in reqs if r.get("status") in DONE and (r.get("decided_at") or "") > st["last"]),
+        new = sorted((r for r in reqs if r.get("status") in DONE and r.get("decided_at") and
+                      ((r.get("decided_at") or "") > st["last"] or (r["id"] in old_ids and r["id"] not in pending))),
                      key=lambda r: r["decided_at"])
         by_id = {r["id"]: r for r in reqs}
         for i in list(pending):
-            if i not in by_id:
-                pending.pop(i)  # the card left the 3-day window
+            if i not in by_id and (old_run or not pending[i].get("old")):
+                pending.pop(i)  # the card left the 3-day window (an old waited card is read only on an old-waits run)
         new_ids = {r["id"] for r in new}
         claims = st.setdefault("mail_claims", {})  # thread claims the bus did not take (bus away): card id -> tries
         for i in list(claims):
@@ -549,9 +630,9 @@ def main():
             else:
                 claims[i] += 1
         for i in list(pending):
-            if i not in new_ids and by_id[i].get("status") not in DONE:
+            if i in by_id and i not in new_ids and by_id[i].get("status") not in DONE:
                 pending.pop(i)  # replaced or reopened since: nothing to tell
-        retry = [by_id[i] for i in pending if i not in new_ids]
+        retry = [by_id[i] for i in pending if i not in new_ids and i in by_id]  # an old card waits for its next read
         for r in retry + new:
             try:
                 done, msg = handle(r)
@@ -569,6 +650,8 @@ def main():
                     st.setdefault("mail_claims", {})[r["id"]] = 1  # the bus did not take it: tried again each run
             if not done:
                 p = pending.setdefault(r["id"], {"at": r.get("decided_at"), "tries": 0})
+                if r["id"] in old_ids:
+                    p["old"] = True
                 p["tries"] += 1
                 if msg.startswith("bus away"):  # waits without limit by design: a long wait must be loud
                     age = iso_age(p.get("at"), datetime.now(timezone.utc))
@@ -582,6 +665,8 @@ def main():
                         pending.pop(r["id"], None)
             else:
                 pending.pop(r["id"], None)
+                if r["id"] in old_ids:
+                    old_done[r["id"]] = r.get("decided_at")  # not read or handed over again on the next run
             if r["id"] in new_ids:
                 st["last"] = max(st["last"], r["decided_at"])
             save(st)

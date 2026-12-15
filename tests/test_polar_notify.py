@@ -4,6 +4,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _isolate  # noqa: F401,E402  (role local, temp bus.db)
 import importlib.machinery
 import json, sqlite3, subprocess, tempfile
+import time
+from datetime import datetime, timedelta, timezone
 import importlib.util
 from pathlib import Path
 import unittest
@@ -569,12 +571,12 @@ class MainTest(MainBase):
 
     def test_pull_always_runs_wake_only_on_the_server(self):
         self.run_main()
-        self.assertEqual([c[0][0] for c in self.fake.calls], ['pull'])
-        self.assertEqual(self.fake.calls[0][0], ('pull', '--max', '5', '--budget', '40'))
+        self.assertEqual([c[0][0] for c in self.fake.calls], ['sessions', 'pull'])
+        self.assertEqual(self.fake.calls[1][0], ('pull', '--max', '5', '--budget', '40'))
         self.fake.calls.clear()
         self.server = True
         self.run_main()
-        self.assertEqual([c[0][0] for c in self.fake.calls], ['pull', 'wake'])
+        self.assertEqual([c[0][0] for c in self.fake.calls], ['pull', 'wake'])  # the old-waits read is throttled
         self.assertEqual(self.fake.calls[1][0], ('wake', '--max', '2'))
 
     def test_polar_list_failure_still_pulls(self):
@@ -610,6 +612,150 @@ class MainReviewTest(MainBase):
         self.run_main()
         self.assertEqual(self.state()['pending'], {})
         self.assertEqual(self.fake.named('deliver'), [])
+
+
+class OldWaitedCardTest(MainBase):
+    """A card older than the 3-day list, with an open polar wait (the list filters by creation time)."""
+    OLD = 'old000000001'
+
+    def setUp(self):
+        super().setUp()
+        self.saved_cs = notify.card_status
+        self.old = {}   # card id -> card dict, or an exception to raise
+        self.waits = [{'kind': 'polar', 'key': self.OLD}]
+        def card_status(i):
+            v = self.old.get(i)
+            if isinstance(v, Exception):
+                raise v
+            return v
+        notify.card_status = card_status
+        self.fake.replies = lambda a: self.sessions_reply(a)
+
+    def tearDown(self):
+        notify.card_status = self.saved_cs
+        super().tearDown()
+
+    def sessions_reply(self, a):
+        if a[0] != 'sessions':
+            return (0, 'ok')
+        return 0, json.dumps({'session_id': UUID, 'waits': self.waits})
+
+    def again(self):
+        # let the 300 s throttle pass
+        st = self.state()
+        st['old_waits_at'] = 0
+        self.write_state(st)
+
+    def old_card(self, **kw):
+        # created long ago, decided now (inside the 3-day window), before `last`: only the wait finds it
+        r = card(id=self.OLD, created_at='2026-11-10T10:00:00Z', **kw)
+        r['decided_at'] = (datetime.now(timezone.utc) - timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        return r
+
+    def test_old_chosen_card_is_delivered_once(self):
+        self.old[self.OLD] = self.old_card()  # decided before `last`: only the wait finds it
+        self.run_main()
+        self.assertEqual(self.delivers(), [UUID])
+        ref = [c for c in self.fake.named('deliver')][0][0]
+        self.assertIn(f'polar:{self.OLD}:chosen', ref)
+        self.assertEqual(list(self.state()['old_waits_done']), [self.OLD])
+
+    def test_old_revise_card_is_delivered(self):
+        self.old[self.OLD] = self.old_card(status='revise', instructions='x')
+        self.run_main()
+        self.assertEqual(self.delivers(), [UUID])
+        self.assertIn(f'polar:{self.OLD}:revise', [c for c in self.fake.named('deliver')][0][0])
+
+    def test_second_run_does_not_deliver_again(self):
+        self.old[self.OLD] = self.old_card()
+        self.run_main()
+        self.again()
+        self.run_main()  # the wait is still listed (the bus is stubbed)
+        self.assertEqual(len(self.fake.named('deliver')), 1)
+
+    def test_old_card_still_open_is_not_delivered(self):
+        self.old[self.OLD] = self.old_card(status='shown')
+        self.run_main()
+        self.assertEqual(self.fake.named('deliver'), [])
+        self.assertEqual(self.state().get('old_waits_done', {}), {})
+
+    def test_bus_away_keeps_the_old_card_pending_and_it_is_retried(self):
+        self.old[self.OLD] = self.old_card()
+        deliver_rc = [3]
+        self.fake.replies = lambda a: (self.sessions_reply(a) if a[0] == 'sessions' else
+                                       (deliver_rc[0], 'x') if a[0] == 'deliver' else (0, ''))
+        self.run_main()
+        self.assertEqual(self.state()['pending'][self.OLD]['tries'], 1)
+        deliver_rc[0] = 0
+        self.again()
+        self.run_main()
+        self.again()
+        self.run_main()
+        self.assertEqual(len(self.fake.named('deliver')), 2)
+        self.assertEqual(self.state()['pending'], {})
+
+    def test_old_card_decided_before_the_window_is_not_delivered(self):
+        r = self.old_card()
+        r['decided_at'] = (datetime.now(timezone.utc) - timedelta(days=6)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        self.old[self.OLD] = r
+        self.run_main()
+        self.assertEqual(self.fake.named('deliver'), [])
+        self.assertEqual(self.state()['old_waits_done'], {self.OLD: 'old'})
+
+    def test_extra_path_runs_at_most_every_300_seconds(self):
+        self.old[self.OLD] = self.old_card(status='shown')
+        reads = []
+        notify.card_status = lambda i: reads.append(i) or self.old[i]
+        self.run_main()
+        self.assertEqual(len(self.fake.named('sessions')), 1)
+        self.run_main()
+        self.run_main()  # normal ticks in between: no extra call
+        self.assertEqual(len(self.fake.named('sessions')), 1)
+        self.assertEqual(reads, [self.OLD])
+        st = self.state()
+        st['old_waits_at'] = time.time() - 301
+        self.write_state(st)
+        self.run_main()
+        self.assertEqual(len(self.fake.named('sessions')), 2)
+        self.assertEqual(reads, [self.OLD, self.OLD])
+
+    def test_pending_old_card_survives_the_throttled_ticks_and_is_retried(self):
+        self.old[self.OLD] = self.old_card()
+        rc = [3]
+        self.fake.replies = lambda a: (self.sessions_reply(a) if a[0] == 'sessions' else
+                                       (rc[0], 'x') if a[0] == 'deliver' else (0, ''))
+        self.run_main()
+        self.run_main()  # throttled: the card is not in the list, its pending entry stays
+        self.assertIn(self.OLD, self.state()['pending'])
+        rc[0] = 0
+        self.again()
+        self.run_main()
+        self.assertEqual(self.state()['pending'], {})
+        self.assertEqual(len(self.fake.named('deliver')), 2)
+
+    def test_old_waits_done_keeps_only_ids_with_an_open_wait(self):
+        self.write_state({'last': '2026-11-19T09:00:00Z', 'old_waits_done': {'gone': 'old', self.OLD: 'x'}})
+        self.old[self.OLD] = self.old_card(status='shown')
+        self.run_main()
+        self.assertEqual(self.state()['old_waits_done'], {self.OLD: 'x'})
+
+    def test_a_card_already_in_the_list_is_not_read_again(self):
+        self.cards = [self.old_card()]
+        self.old[self.OLD] = Exception('must not be read')
+        self.run_main()
+        self.assertEqual(self.delivers(), [UUID])  # the normal path took it once; the extra path did not read it
+
+    def test_failing_extra_reads_do_not_stop_the_normal_cards(self):
+        self.cards = [card()]
+        self.old[self.OLD] = RuntimeError('boom')
+        out = self.run_main()
+        self.assertEqual(self.delivers(), [UUID])
+        self.assertIn('read failed', out)
+        self.fake.replies = lambda a: (3, 'busy') if a[0] == 'sessions' else (0, 'ok')
+        self.again()
+        self.cards = [card(id='second', decided_at='2026-11-19T11:00:00Z')]
+        self.run_main()
+        self.assertEqual(len(self.fake.named('deliver')), 2)
 
 
 class RealBusIntegrationTest(unittest.TestCase):
