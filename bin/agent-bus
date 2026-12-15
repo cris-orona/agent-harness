@@ -51,6 +51,8 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
                                    [--source-ref X] [--waits T --wait-kind owner|person|date|release|deferred] [--take] [--if-new]
   agent-bus initiative item take|release|unblock|reopen <id>   |   item done <id> [--ref R]   |   item drop <id> --why T
   agent-bus initiative item wait <id> --on T --kind owner|person|date|release|deferred   |   item edit <id> [--title …]
+  agent-bus initiative item sync-mirror <slug> --json-file <path|->   (upsert the rows with source github from a JSON list
+                                   {source_ref,title,ref,state open|doing|done,holder}; those rows change only this way)
   agent-bus initiative item move <id> (--before <id2> | --first | --last)   |   initiative items <slug> [--json] [--all]
                                    (items have their own holder and wait; state, count and next step are computed
                                    from them; JSON errors {"error": …}, exit 2; park --skip-items "<why>" with free items)
@@ -3108,6 +3110,68 @@ def item_add(c, slug, title, by, lane="small", ref="", source="native", source_r
     return {"id": cur.lastrowid}
 
 
+def item_github_guard(r):
+    """Items mirrored from GitHub (source `github`) change only by `item sync-mirror`: the issue is the owner."""
+    if r["source"] == "github":
+        raise ItemError(f"GitHub owns this item: change the issue ({r['ref'] or r['source_ref']})")
+
+
+def item_sync_mirror(c, slug, rows, by):
+    """Upsert GitHub-mirrored items of `slug` by (source='github', source_ref). `rows`: list of dicts source_ref, title,
+    ref, state open|doing|done, holder. A row missing from the list stays as it is. Returns the counts."""
+    ini = c.execute("SELECT state FROM initiatives WHERE slug=?", (slug,)).fetchone()
+    if not ini:
+        raise ItemError(f"no initiative `{slug}`.")
+    if ini["state"] == "done":
+        raise ItemError(f"initiative `{slug}` is done: it takes no new items.")
+    if not isinstance(rows, list):
+        raise ItemError("the JSON must be a list of rows.")
+    clean = []
+    for x in rows:
+        if not isinstance(x, dict):
+            raise ItemError("each row must be an object.")
+        ref_, title = str(x.get("source_ref") or "").strip(), " ".join(str(x.get("title") or "").split())
+        state = x.get("state") or "open"
+        if not ref_ or not title:
+            raise ItemError("each row needs source_ref and title.")
+        if state not in ("open", "doing", "done"):
+            raise ItemError(f"bad state `{state}` (open, doing or done).")
+        clean.append((ref_, title[:ITEM_TITLE_MAX], str(x.get("ref") or ""), state,
+                      str(x.get("holder") or "")))
+    out = {"inserted": 0, "updated": 0, "done": 0, "unchanged": 0}
+    t = now()
+    with c:
+        for ref_, title, url, state, holder in clean:
+            r = c.execute("SELECT * FROM initiative_items WHERE slug=? AND source='github' AND source_ref=?",
+                          (slug, ref_)).fetchone()
+            if not r:
+                pos = (c.execute("SELECT COALESCE(MAX(pos), 0) FROM initiative_items WHERE slug=?", (slug,)).fetchone()[0]) + 1
+                c.execute("INSERT INTO initiative_items(slug, title, state, holder, ref, lane, source, source_ref, pos,"
+                          " created_at, created_by, updated_at, updated_by, done_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                          (slug, title, state, holder, url, "small", "github", ref_, pos, t, by, t, by,
+                           t if state == "done" else None))
+                out["inserted"] += 1
+                out["done"] += state == "done"
+                continue
+            if (r["title"], r["ref"], r["state"], r["holder"]) == (title, url, state, holder):
+                out["unchanged"] += 1
+                continue
+            cols = dict(title=title, ref=url, state=state, holder=holder)
+            if state == "done":
+                cols.update(waits_on="", wait_kind="", wait_since=None)
+                if r["state"] != "done":
+                    cols["done_at"] = t
+                    out["done"] += 1
+                else:
+                    out["updated"] += 1
+            else:
+                out["updated"] += 1
+                if r["state"] == "done":
+                    cols["done_at"] = None
+            item_write(c, r["id"], by, **cols)
+    return out
+
+
 def item_holder_move(c, old, new):
     """The session `old` goes on as `new` (handoff, fresh wake, /clear): its unfinished items get `new` as holder.
     Wait fields stay as they are. Call it inside the write that moves the claims and waits. Returns the count."""
@@ -3165,6 +3229,15 @@ def item_command(c, args, pos):
     """`initiative item <action> <id|slug> …` and `initiative items <slug>`. Returns (exit code, object, text)."""
     sub = pos[0]
     sid, by = item_by(args)
+    if sub == "item" and len(pos) > 1 and pos[1] == "sync-mirror":
+        slug, src = (pos[2] if len(pos) > 2 else ""), flag(args, "--json-file")
+        if not slug or not src:
+            raise ItemError("usage: agent-bus initiative item sync-mirror <slug> --json-file <path|->")
+        try:
+            rows = json.loads(sys.stdin.read() if src == "-" else open(src).read())
+        except (OSError, ValueError):
+            raise ItemError("the --json-file is not readable JSON.")
+        return 0, item_sync_mirror(c, slug, rows, by if sid else "github-mirror"), None
     if sub == "items":
         slug = pos[1] if len(pos) > 1 else ""
         if not c.execute("SELECT 1 FROM initiatives WHERE slug=?", (slug,)).fetchone():
@@ -3189,8 +3262,10 @@ def item_command(c, args, pos):
                            flag(args, "--source") or "native", flag(args, "--source-ref") or "",
                            flag(args, "--waits") or "", flag(args, "--wait-kind") or "", take, "--if-new" in args), None
     if action == "take":
+        item_github_guard(item_get(c, arg))
         return 0, item_take(c, arg, sid), None
     if action == "move":
+        item_github_guard(item_get(c, arg))
         before = flag(args, "--before")
         if before is not None:
             try:
@@ -3202,6 +3277,7 @@ def item_command(c, args, pos):
         raise ItemError("usage: agent-bus initiative item add|take|wait|unblock|release|done|drop|reopen|edit|move "
                         "<id|slug> …; agent-bus initiative items <slug> [--json] [--all]")
     r = item_get(c, arg)
+    item_github_guard(r)
     if action == "wait":
         on, kind = flag(args, "--on") or "", flag(args, "--kind") or ""
         if not on.strip() or not kind:
@@ -3261,7 +3337,7 @@ def free_items_of_session(c, sid):
                                WHERE cl.kind='initiative' AND cl.session_id=? AND cl.released_at IS NULL
                                  AND i.state!='done' ORDER BY cl.key""", (sid,)).fetchall():
             for r in c.execute("SELECT * FROM initiative_items WHERE slug=? ORDER BY pos, id", (cl["key"],)):
-                if item_who(r, alive) == "free":
+                if item_who(r, alive) == "free" and r["source"] != "github":
                     out.append((r["slug"], r["id"], r["title"]))
         return out
     except sqlite3.Error:  # an older server has no items
@@ -3472,7 +3548,7 @@ def starter_candidate(c):
                for st in recent):
             continue
         for it in item_rows(c, d["slug"], all_=False):
-            if it["who"] == "free" and it["id"] not in today:
+            if it["who"] == "free" and it["source"] != "github" and it["id"] not in today:
                 return d, it
     return None
 

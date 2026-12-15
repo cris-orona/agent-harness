@@ -192,6 +192,15 @@ class GuardTest(Base):
 
 
 class CandidateTest(Base):
+    def test_github_mirrored_item_is_never_started(self):
+        bus.item_sync_mirror(self.c, 'alpha', [{'source_ref': 'o/r#1', 'title': '#1 x', 'state': 'open'}], 'test')
+        self.tick()
+        self.assertEqual(self.spawns, [])
+        self.assertEqual(self.events('starter-start'), [])
+        self.add('alpha', 'native')
+        self.tick()
+        self.assertEqual(len(self.spawns), 1)
+
     def test_one_start_per_tick(self):
         self.add('alpha', 'a1')
         self.add('beta', 'b1')

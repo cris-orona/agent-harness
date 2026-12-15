@@ -302,6 +302,51 @@ class ComputedTest(Base):
         self.assertEqual(self.c.execute("SELECT state FROM initiatives WHERE slug='demo'").fetchone()[0], 'paused')
 
 
+class MirrorTest(Base):
+    def sync(self, rows, code=0):
+        f = Path(self.tmp.name) / 'rows.json'
+        f.write_text(json.dumps(rows))
+        return self.js('initiative', 'item', 'sync-mirror', 'demo', '--json-file', str(f), code=code)
+
+    def row(self, n=1, **kw):
+        return dict({'source_ref': f'o/r#{n}', 'title': f'#{n} T', 'ref': f'https://x/{n}', 'state': 'open', 'holder': ''}, **kw)
+
+    def items(self):
+        return self.js('initiative', 'items', 'demo', '--json', '--all')['items']
+
+    def test_insert_update_done_idempotent(self):
+        self.assertEqual(self.sync([self.row(1), self.row(2)]), {'inserted': 2, 'updated': 0, 'done': 0, 'unchanged': 0})
+        self.assertEqual(self.sync([self.row(1), self.row(2)]), {'inserted': 0, 'updated': 0, 'done': 0, 'unchanged': 2})
+        r = self.sync([self.row(1, title='#1 New', state='doing', holder=A)])
+        self.assertEqual(r, {'inserted': 0, 'updated': 1, 'done': 0, 'unchanged': 0})
+        it = {x['source_ref']: x for x in self.items()}
+        self.assertEqual((it['o/r#1']['title'], it['o/r#1']['state'], it['o/r#1']['holder'], it['o/r#1']['source']),
+                         ('#1 New', 'doing', A, 'github'))
+        self.assertEqual(self.who(it['o/r#1']['id']), 'agent')
+        r = self.sync([self.row(1, state='done')])  # row 2 is absent: left as it is
+        self.assertEqual(r, {'inserted': 0, 'updated': 0, 'done': 1, 'unchanged': 0})
+        it = {x['source_ref']: x for x in self.items()}
+        self.assertEqual((it['o/r#1']['state'], it['o/r#2']['state']), ('done', 'open'))
+        self.assertTrue(it['o/r#1']['done_at'])
+        self.assertEqual(self.sync([self.row(1, state='done')])['unchanged'], 1)
+
+    def test_bad_input(self):
+        for rows in ([{'title': 'x'}], [self.row(1, state='dropped')], {'a': 1}):
+            self.assertIn('error', self.sync(rows, code=2))
+        self.assertEqual(self.items(), [])
+
+    def test_mirrored_item_is_read_only(self):
+        self.sync([self.row(1)])
+        i = str(self.items()[0]['id'])
+        for args in (('edit', i, '--title', 'x'), ('done', i), ('drop', i, '--why', 'x'),
+                     ('wait', i, '--on', 'Cris', '--kind', 'owner'), ('unblock', i), ('take', i, '--session', A),
+                     ('release', i), ('reopen', i), ('move', i, '--first')):
+            r = self.js('initiative', 'item', *args, code=2)
+            self.assertIn('GitHub owns this item: change the issue (https://x/1)', r['error'], args)
+        self.assertEqual(self.items()[0]['state'], 'open')
+        self.assertEqual(len(self.js('initiative', 'items', 'demo', '--json')['items']), 1)  # listing works
+
+
 class ParkTest(Base):
     def park(self, skip=None):
         with self.c:
@@ -341,6 +386,10 @@ class ParkTest(Base):
         self.assertEqual(code, 2)
         self.assertNotIn('--state waiting', msg)
         self.assertIn('item wait <id> --on', msg)
+
+    def test_mirrored_free_item_does_not_refuse(self):
+        bus.item_sync_mirror(self.c, 'demo', [{'source_ref': 'o/r#1', 'title': '#1 x', 'state': 'open'}], 'test')
+        self.assertEqual(self.park()[0], 0)
 
     def test_allowed_when_no_item_is_free(self):
         self.add('o', '--waits', 'Cris', '--wait-kind', 'owner')
