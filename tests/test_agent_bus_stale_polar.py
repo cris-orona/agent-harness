@@ -26,6 +26,9 @@ class StalePolarWaits(unittest.TestCase):
         self.env.start()
         self.bus = load()
         self.bus.state_dir = lambda: self.tmp.name
+        # These tests use fixed dates of 2026-11 for the «decided before the wait» path. The later rule for a card
+        # that closed after the wait (polar_wait_dead, test_agent_bus_dead_polar_waits.py) is switched off here.
+        self.bus.POLAR_DEAD_GRACE_S = 10 ** 12
         self.c = self.bus.connect()
 
     def tearDown(self):

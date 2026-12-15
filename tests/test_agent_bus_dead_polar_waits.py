@@ -67,7 +67,7 @@ class DeadPolarWaits(unittest.TestCase):
 
     def test_replaced_card_cancels_the_wait(self):
         self.wait("s1", "aaaaaaaaaaaa")
-        self.assertEqual(self.run_due({"aaaaaaaaaaaa": ("replaced", iso(-60), None)}), 0)
+        self.assertEqual(self.run_due({"aaaaaaaaaaaa": ("replaced", iso(-3000), None)}), 0)
         self.assert_cancelled_not_woken("aaaaaaaaaaaa")
         ev = json.loads(self.c.execute("SELECT data FROM events WHERE type='wait-cancel'").fetchone()[0])
         self.assertIn("replaced", ev["reason"])
@@ -77,10 +77,11 @@ class DeadPolarWaits(unittest.TestCase):
         self.assertEqual(self.run_due({"bbbbbbbbbbbb": ("discarded", None, None)}), 0)
         self.assert_cancelled_not_woken("bbbbbbbbbbbb")
 
-    def test_replaced_card_decided_before_the_wait_is_cancelled_not_met(self):
+    def test_replaced_card_decided_before_the_wait_keeps_the_old_path(self):
+        # The session parked on a card that was already replaced: it must wake now (its last wait), not stay parked.
         self.wait("s1", "abababababab", created=iso(-60))
-        self.assertEqual(self.run_due({"abababababab": ("replaced", iso(-3600), None)}), 0)
-        self.assert_cancelled_not_woken("abababababab")
+        self.assertEqual(self.run_due({"abababababab": ("replaced", iso(-3600), None)}), 1)
+        self.assertIsNotNone(self.state("abababababab")[0])
 
     def test_decided_card_with_old_finished_delivery_cancels_the_wait(self):
         self.wait("s1", "cccccccccccc")
@@ -96,18 +97,37 @@ class DeadPolarWaits(unittest.TestCase):
         self.run_due({"ffffffffffff": ("filed", iso(-4000), None)})
         self.assert_cancelled_not_woken("ffffffffffff")
 
+    def test_closed_card_with_no_delivery_at_all_cancels_the_wait(self):
+        # An «ok» on a report goes --if-live with no wait value, and a folded report makes no delivery: no row at all.
+        self.wait("s1", "999999999999")
+        self.wait("s1", "888888888888")
+        self.run_due({"999999999999": ("chosen", iso(-3000), "ok"), "888888888888": ("filed", iso(-3000), None)})
+        self.assert_cancelled_not_woken("999999999999")
+        self.assert_cancelled_not_woken("888888888888")
+        ev = json.loads(self.c.execute("SELECT data FROM events WHERE type='wait-cancel'").fetchone()[0])
+        self.assertIn("no delivery for it is queued", ev["reason"])
+
+    def test_replaced_card_inside_the_grace_time_is_left_alone(self):
+        self.wait("s1", "777777777777")
+        self.run_due({"777777777777": ("replaced", iso(-60), None)})
+        self.assertEqual(self.state("777777777777"), (None, None))
+
+    def test_report_with_no_answer_yet_is_left_alone(self):
+        self.wait("s1", "666666666666")
+        self.run_due({"666666666666": ("noted", None, None)})
+        self.assertEqual(self.state("666666666666"), (None, None))
+
     def test_decided_inside_the_grace_time_is_left_alone(self):
         self.wait("s1", "dddddddddddd")
         self.delivery("dddddddddddd")
         self.run_due({"dddddddddddd": ("answered", iso(-60), None)})
         self.assertEqual(self.state("dddddddddddd"), (None, None))
 
-    def test_decided_without_finished_delivery_is_left_alone(self):
-        self.wait("s1", "eeeeeeeeeeee")
+    def test_decided_with_a_queued_delivery_is_left_alone(self):
         self.wait("s1", "111111111111")
-        self.delivery("111111111111", done=False)  # queued, not finished
-        self.run_due({"eeeeeeeeeeee": ("answered", iso(-3000), None), "111111111111": ("answered", iso(-3000), None)})
-        self.assertEqual(self.state("eeeeeeeeeeee"), (None, None))
+        self.delivery("111111111111")
+        self.delivery("111111111111", done=False)  # a later try is queued: it meets this wait
+        self.run_due({"111111111111": ("answered", iso(-3000), None)})
         self.assertEqual(self.state("111111111111"), (None, None))
 
     def test_open_card_with_finished_delivery_is_left_alone(self):

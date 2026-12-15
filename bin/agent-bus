@@ -3799,15 +3799,17 @@ def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=Fals
         observe_model(c, sid, path=transcript_file(sid))  # the model it runs now; a wake or handoff reuses it
     t = now()
     with c:
-        if auto:  # recheck inside the write: a handoff may have committed since the read above (TOCTOU)
-            r2 = c.execute("SELECT parked_at, ended_at FROM sessions WHERE session_id=?", (sid,)).fetchone()
-            if not r2 or r2["parked_at"] or r2["ended_at"] or successor(c, sid) != sid:
+        if auto:  # the same tests in the write, one statement: a handoff may have committed since the read above
+            n = c.execute("UPDATE sessions SET parked_at=? WHERE session_id=? AND parked_at IS NULL AND ended_at IS NULL "
+                          "AND NOT EXISTS (SELECT 1 FROM sessions h WHERE h.handoff_from=sessions.session_id)",
+                          (t, sid)).rowcount
+            if not n:
                 return 3, "agent-bus: not parked: the session ended, parked or got a handoff successor just now."
-        if not auto:  # an automatic park is not a turn of the session: last_seen stays
+        else:  # an automatic park is not a turn of the session: last_seen stays
             touch(c, sid)
+            c.execute("UPDATE sessions SET parked_at=? WHERE session_id=?", (t, sid))
         for kind, key in waits:
             c.execute("INSERT INTO waits(session_id, kind, key, about, created_at) VALUES(?,?,?,?,?)", (sid, kind, key, about, t))
-        c.execute("UPDATE sessions SET parked_at=? WHERE session_id=?", (t, sid))
         event(c, sid, "park", dict({"note": note, "waits": [f"{k}:{v}" for k, v in waits], "about": about},
                                    **({"auto": True} if auto else {})))
     first = None if auto else long_time_park(waits)
@@ -4365,35 +4367,38 @@ def polar_time(raw):
         return None
 
 
-POLAR_DEAD_GRACE_S = int(os.environ.get("AGENT_BUS_POLAR_DEAD_GRACE_S", "1800") or 0)  # s: a decided card with a finished delivery keeps its wait this long, so the normal meet path is not raced
-POLAR_DEAD_STATES = ("replaced", "discarded")  # a card in these states answers nothing: its wait never meets
+POLAR_DEAD_GRACE_S = int(os.environ.get("AGENT_BUS_POLAR_DEAD_GRACE_S", "1800") or 0)  # s: a closed card keeps its wait this long, so the normal meet path (polar-notify, deliver) is not raced
+POLAR_DEAD_STATES = ("replaced", "discarded")  # closed also when Polar gives no decided_at for them
 
 
 def polar_wait_dead(c, w, st, decided):
     """A reason (text) when the open polar wait `w` can never wake its session, else None. `st` is the card state
-    (status, decided_at, chosen_option); `decided` its parsed decided_at. Two cases: the card is replaced or discarded
-    (no answer will come); or the card is decided, its decision is older than POLAR_DEAD_GRACE_S and a delivery for it
-    has finished (to the successor, to another session, «not delivered: closed», router inbox): the answer went
-    elsewhere. Reads only the local bus db."""
-    if st[0] in POLAR_DEAD_STATES:
-        return f"card {w['key']} is {st[0]}: no answer will come"
-    if st[0] in POLAR_OPEN or decided is None:
+    (status, decided_at, chosen_option); `decided` its parsed decided_at. The card is closed (replaced, discarded, or
+    any state with a decided_at that is not open: chosen, filed, expired...), it closed more than POLAR_DEAD_GRACE_S
+    ago and no delivery for it is still queued. Then polar-notify is done with the card and this wait stays open for
+    ever: the answer went to the successor or to another session, or it was an «ok» on a report or a folded report,
+    which polar-notify sends with no wait or not at all (plain_ok). The wait is not needed for a late answer: deliver
+    adds its own met wait for a parked or closed session. A queued delivery keeps the wait: its next try meets it.
+    Reads only the local bus db."""
+    if st[0] in POLAR_OPEN or (decided is None and st[0] not in POLAR_DEAD_STATES):
         return None
-    if (datetime.now(timezone.utc) - decided).total_seconds() <= POLAR_DEAD_GRACE_S:
+    if decided is not None and (datetime.now(timezone.utc) - decided).total_seconds() <= POLAR_DEAD_GRACE_S:
         return None
-    d = c.execute("SELECT session_id, outcome FROM deliveries WHERE wait=? AND done_at IS NOT NULL "
-                  "ORDER BY id DESC LIMIT 1", ("polar:" + w["key"],)).fetchone()
-    if not d:
+    tag = "polar:" + w["key"]
+    if c.execute("SELECT 1 FROM deliveries WHERE wait=? AND done_at IS NULL LIMIT 1", (tag,)).fetchone():
         return None
-    return (f"card {w['key']} was {st[0]} at {st[1]} and its answer was already delivered "
-            f"({(d['outcome'] or 'done')[:80]}); this wait can no longer wake the session")
+    d = c.execute("SELECT outcome FROM deliveries WHERE wait=? AND done_at IS NOT NULL ORDER BY id DESC LIMIT 1",
+                  (tag,)).fetchone()
+    how = f"its answer was already delivered ({(d['outcome'] or 'done')[:80]})" if d else "no delivery for it is queued"
+    return (f"card {w['key']} is {st[0]}" + (f" since {st[1]}" if st[1] else "") + f" and {how}; "
+            f"this wait can no longer wake the session")
 
 
 def stale_polar_waits(c, ws, card_fn=None, ttl=300):
     """A polar wait on a card the owner had already decided before the wait was made: polar-notify met nothing then,
     and it never will. Cancel it when the session has another open wait; else meet it, so the session wakes now
-    instead of never. A wait on a replaced or discarded card, or on a decided card whose delivery finished more than
-    POLAR_DEAD_GRACE_S ago, is only cancelled (polar_wait_dead): no session wakes. Card states are cached for `ttl`
+    instead of never. A wait on a card that closed after the wait was made, more than POLAR_DEAD_GRACE_S ago and with
+    no queued delivery, is only cancelled (polar_wait_dead): no session wakes. Card states are cached for `ttl`
     seconds (one polar read per card, as before). Returns how many waits it met."""
     pw = [w for w in ws if w["kind"] == "polar"]
     if not pw:
@@ -4417,7 +4422,7 @@ def stale_polar_waits(c, ws, card_fn=None, ttl=300):
         decided, made = polar_time(st[1]), polar_time(w["created_at"])
         before = not (st[0] in POLAR_OPEN or decided is None or made is None or decided >= made)
         # Decided before the wait: the old path below (meet or cancel). Else look for a card that can never wake it.
-        why_dead = None if before and st[0] not in POLAR_DEAD_STATES else polar_wait_dead(c, w, st, decided)
+        why_dead = None if before else polar_wait_dead(c, w, st, decided)
         if why_dead:  # wake nobody: only close the wait
             with c:
                 cur = c.execute("UPDATE waits SET cancelled_at=? WHERE id=? AND met_at IS NULL AND cancelled_at IS NULL",
