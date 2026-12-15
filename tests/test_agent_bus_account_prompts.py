@@ -537,7 +537,7 @@ class LaptopOldLimitTest(T.DeliverBase):
         self.assertEqual([e['why'] for e in self.events('refused-skip')], ['loop'])
         self.assertIn('No reinicié', lines[0])
         self.assertEqual(self.alarms[0][0], 'Sesiones movidas a la cuenta activa')
-        self.assertEqual(self.alarms[0][2], {'log_only': True})  # no push for this notice
+        self.assertEqual(self.alarms[0][2], {})  # a restart not done keeps the push
 
     # ---- the resume
     def exit_sent(self):
@@ -563,6 +563,8 @@ class LaptopOldLimitTest(T.DeliverBase):
         self.assertEqual(len(self.events('refused-restart')), 1)
         self.assertIn('Reinicié con la cuenta nueva', lines[0])
         self.assertIn('(laptop)', lines[0])
+        self.assertNotIn('No reinicié', lines[0])
+        self.assertEqual(self.alarms[-1][2], {'log_only': True})  # all restarted: log only, no push
         bus.refused_restart_sweep(self.c, 'local')
         self.assertEqual((len(self.delivered), len(self.herdr_calls)), (1, 1))
 

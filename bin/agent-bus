@@ -7680,8 +7680,12 @@ def refused_restart_sweep(c, host=SERVER_LABEL):
                  "Sesiones reiniciadas con la cuenta nueva" if "old_account_limit" in errors else
                  "Sesiones rechazadas por Anthropic")
         sweep_log("refused-restart", "alarm", why=title, done=len(done), notdone=len(notdone))
-        # log only: the sessions got their wake message; nothing here asks the owner to act (43 of 75 pushes in 14 days).
-        harness_alarm(f"agent-bus:refused-restart:{now()}", title, line, log_only=True)
+        # log only when every session restarted: nothing asks the owner to act (43 of 75 pushes in 14 days).
+        # A restart that was NOT done keeps the push.
+        if notdone:
+            harness_alarm(f"agent-bus:refused-restart:{now()}", title, line)
+        else:
+            harness_alarm(f"agent-bus:refused-restart:{now()}", title, line, log_only=True)
     return lines
 
 
