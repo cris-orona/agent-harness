@@ -91,6 +91,28 @@ class StatsTest(Base):
     def test_none_without_items(self):
         self.assertIsNone(self.stats())
 
+    def test_deferred_is_not_an_owner_wait(self):
+        a = self.add('later', '--waits', 'Diferido por decisión del dueño', '--wait-kind', 'deferred')
+        self.add('o', '--waits', 'Cris', '--wait-kind', 'owner')
+        s = self.stats()
+        self.assertEqual((s['wait_owner'], s['wait_deferred'], s['wait_other'], s['free'], s['flow']),
+                         (1, 1, 0, 0, 'waiting'))
+        self.cli('initiative', 'item', 'wait', str(a), '--on', 'Cris decide', '--kind', 'owner')
+        s = self.stats()
+        self.assertEqual((s['wait_owner'], s['wait_deferred']), (2, 0))
+
+    def test_deferred_item_is_not_taken_until_unblocked(self):
+        a = self.add('later', '--waits', 'Diferido por decisión del dueño', '--wait-kind', 'deferred')
+        s = self.stats()
+        self.assertEqual((s['flow'], s['free'], s['wait_owner'], s['wait_deferred']), ('waiting', 0, 0, 1))
+        r = self.js('initiative', 'item', 'take', str(a), '--session', A, code=2)
+        self.assertIn('deferred', r['error'])
+        self.assertEqual(self.who(a), 'deferred')
+        self.cli('initiative', 'item', 'unblock', str(a))
+        self.assertEqual(self.who(a), 'free')
+        self.js('initiative', 'item', 'take', str(a), '--session', A)
+        self.assertEqual(self.who(a), 'agent')
+
     def test_flows(self):
         a = self.add('a')
         self.assertEqual(self.stats()['flow'], 'free')
@@ -226,6 +248,16 @@ class ComputedTest(Base):
         self.assertEqual((d['state_typed'], d['next_step_typed'], d['waits_on_typed']), ('active', None, ''))
         self.assertEqual(d['items']['free'], 4)
         self.assertEqual(self.js('initiative', 'show', 'demo')['open_items'][0]['title'], 'l1')
+
+    def test_deferred_summary(self):
+        self.add('a', '--waits', 'Cris', '--wait-kind', 'owner')
+        b = self.add('b', '--waits', 'Cris', '--wait-kind', 'owner')
+        self.cli('initiative', 'item', 'wait', str(b), '--on', 'Se retoma cuando el dueño lo pida', '--kind', 'deferred')
+        d = self.js('initiatives', '--json')[0]
+        self.assertEqual(d['waits_on'], '1 esperan a Cris · 1 diferidos por decisión del dueño')
+        self.assertEqual((d['items']['wait_owner'], d['items']['wait_deferred']), (1, 1))
+        rows = self.js('initiative', 'items', 'demo', '--json')['items']
+        self.assertEqual([x['who'] for x in rows], ['owner', 'deferred'])
 
     def test_waiting_paused_and_summary(self):
         a = self.add('a', '--waits', 'Cris', '--wait-kind', 'owner')

@@ -48,9 +48,9 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
                                    [--progress <done>/<total> [--doing <n>]]   (alone: sets the count, no claim, no note;
                                    --progress and --doing work only on set and note)
   agent-bus initiative item add <slug> --title T [--lane small|large] [--ref R] [--source native|pmo|github]
-                                   [--source-ref X] [--waits T --wait-kind owner|person|date|release] [--take] [--if-new]
+                                   [--source-ref X] [--waits T --wait-kind owner|person|date|release|deferred] [--take] [--if-new]
   agent-bus initiative item take|release|unblock|reopen <id>   |   item done <id> [--ref R]   |   item drop <id> --why T
-  agent-bus initiative item wait <id> --on T --kind owner|person|date|release   |   item edit <id> [--title …]
+  agent-bus initiative item wait <id> --on T --kind owner|person|date|release|deferred   |   item edit <id> [--title …]
   agent-bus initiative item move <id> (--before <id2> | --first | --last)   |   initiative items <slug> [--json] [--all]
                                    (items have their own holder and wait; state, count and next step are computed
                                    from them; JSON errors {"error": …}, exit 2; park --skip-items "<why>" with free items)
@@ -2893,7 +2893,9 @@ def initiative_note_due(c, sid):
 # An initiative can hold a list of items. Each item has its own holder and its own wait. State, progress and next
 # step of an initiative that has items are computed from them. An initiative with no items works as before.
 ITEM_STATES = ("open", "doing", "done", "dropped")
-ITEM_WAIT_KINDS = ("owner", "person", "date", "release")
+# `deferred`: the owner chose to leave the item for later. Nobody is asked anything, so it is not an owner wait
+# (it leaves «Te espera»), and no session takes it until someone unblocks it.
+ITEM_WAIT_KINDS = ("owner", "person", "date", "release", "deferred")
 ITEM_LANES = ("small", "large")
 ITEM_SOURCES = ("native", "pmo", "github")
 ITEM_TITLE_MAX = 200
@@ -2949,7 +2951,8 @@ def item_stats_of(items):
          "doing": sum(1 for d in items if d["who"] == "agent"), "free": sum(1 for d in items if d["who"] == "free"),
          "wait_owner": sum(1 for d in items if d["who"] == "owner"),
          "wait_person": sum(1 for d in items if d["who"] == "person"),
-         "wait_other": sum(1 for d in items if d["who"] in ("date", "release"))}
+         "wait_other": sum(1 for d in items if d["who"] in ("date", "release")),
+         "wait_deferred": sum(1 for d in items if d["who"] == "deferred")}
     if not any(d["state"] in ("open", "doing") for d in items):
         s["flow"] = "done"
     elif s["doing"]:
@@ -2963,7 +2966,7 @@ def item_stats_of(items):
 
 def initiative_item_stats(c, slug):
     """Stats dict of the not-dropped items of `slug` (total, done, doing, free, wait_owner, wait_person,
-    wait_other, flow), or None when it has none: then nothing is computed from items."""
+    wait_other, wait_deferred, flow), or None when it has none: then nothing is computed from items."""
     return item_stats_of([d for d in item_rows(c, slug) if d["state"] != "dropped"])
 
 
@@ -2982,6 +2985,8 @@ def item_summary_lines(items, s):
         parts.append(f"{s['wait_person']} a una persona")
     if s["wait_other"]:
         parts.append(f"{s['wait_other']} a una fecha o liberación")
+    if s.get("wait_deferred"):
+        parts.append(f"{s['wait_deferred']} diferidos por decisión del dueño")
     return nxt, " · ".join(parts)
 
 
@@ -3120,6 +3125,9 @@ def item_take(c, iid, sid):
     r = item_get(c, iid)
     if r["state"] in ("done", "dropped"):
         raise ItemError(f"item {r['id']} is {r['state']}.")
+    if r["wait_kind"] == "deferred":
+        raise ItemError(f"item {r['id']} is deferred by the owner's decision ({r['waits_on']}). Take it only when "
+                        f"he asks for it: run `agent-bus initiative item unblock {r['id']}` first.")
     if r["holder"] and r["holder"] != sid and r["holder"] in item_alive_set(c) and sid not in lineage(c, r["holder"]):
         raise ItemError(f"item {r['id']} is held by session {r['holder'][:8]}, which is live or parked.")
     with c:
@@ -3196,7 +3204,7 @@ def item_command(c, args, pos):
     if action == "wait":
         on, kind = flag(args, "--on") or "", flag(args, "--kind") or ""
         if not on.strip() or not kind:
-            raise ItemError("wait needs --on <text> and --kind owner|person|date|release.")
+            raise ItemError("wait needs --on <text> and --kind owner|person|date|release|deferred.")
         item_check_wait(on, kind)
         if r["state"] in ("done", "dropped"):
             raise ItemError(f"item {r['id']} is {r['state']}.")
@@ -3780,7 +3788,7 @@ def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=Fals
             return 2, ("agent-bus: refused. Say where the initiative stands before you park: "
                        f"agent-bus initiative note {due[0]} --text \"<done, left, who has the next step>\". "
                        "Put a wait on the item: agent-bus initiative item wait <id> --on \"<who or what>\" "
-                       "--wait-kind owner|person|date|release")
+                       "--wait-kind owner|person|date|release|deferred")
         return 2, ("agent-bus: refused. Say where the initiative stands before you park: "
                    f"agent-bus initiative note {due[0]} --text \"<done, left, who has the next step>\" "
                    "--state waiting --waits \"<who or what>\"")
