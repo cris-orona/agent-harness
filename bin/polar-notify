@@ -585,6 +585,7 @@ def main():
     st = load()
     if not os.path.exists(STATE):
         save(st)  # fix the starting point, so no answer falls between two runs
+    # 3 days: agent-bus POLAR_DEAD_UNSEEN_S is this window plus one hour (it cancels a wait no answer can reach).
     since = (datetime.now(timezone.utc) - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
     reqs = polar_list(since)
     streak(st, "list_fails", reqs is None, LIST_FAIL_ALARM, "polar-notify cannot read Polar",

@@ -39,12 +39,12 @@ class DeadPolarWaits(unittest.TestCase):
     def park_row(self, sid):
         with self.c:
             self.c.execute("INSERT INTO sessions(session_id, started_at, last_seen, parked_at) VALUES(?,?,?,?)",
-                           (sid, iso(-7200), iso(-7200), iso(-7200)))
+                           (sid, iso(-5 * 86400), iso(-5 * 86400), iso(-5 * 86400)))
 
     def wait(self, sid, key, created=None):
         with self.c:
             self.c.execute("INSERT INTO waits(session_id, kind, key, about, created_at) VALUES(?,?,?,?,?)",
-                           (sid, "polar", key, "x", created or iso(-7200)))
+                           (sid, "polar", key, "x", created or iso(-5 * 86400)))
 
     def delivery(self, key, done=True, outcome="not delivered: closed (--if-live: no resume)"):
         with self.c:
@@ -74,8 +74,11 @@ class DeadPolarWaits(unittest.TestCase):
 
     def test_discarded_card_without_answer_cancels_the_wait(self):
         self.wait("s1", "bbbbbbbbbbbb")
-        self.assertEqual(self.run_due({"bbbbbbbbbbbb": ("discarded", None, None)}), 0)
+        self.wait("s1", "b2b2b2b2b2b2")
+        old, fresh = iso(-4 * 86400), iso(-3000)  # the wait rows are older than both (park_row: -5 days)
+        self.assertEqual(self.run_due({"bbbbbbbbbbbb": ("discarded", old, None), "b2b2b2b2b2b2": ("discarded", fresh, None)}), 0)
         self.assert_cancelled_not_woken("bbbbbbbbbbbb")
+        self.assertEqual(self.state("b2b2b2b2b2b2"), (None, None))  # polar-notify may still hand it over
 
     def test_replaced_card_decided_before_the_wait_keeps_the_old_path(self):
         # The session parked on a card that was already replaced: it must wake now (its last wait), not stay parked.
@@ -86,7 +89,7 @@ class DeadPolarWaits(unittest.TestCase):
     def test_decided_card_with_old_finished_delivery_cancels_the_wait(self):
         self.wait("s1", "cccccccccccc")
         self.delivery("cccccccccccc")
-        self.assertEqual(self.run_due({"cccccccccccc": ("answered", iso(-3000), None)}), 0)
+        self.assertEqual(self.run_due({"cccccccccccc": ("answered", iso(-3550), None)}), 0)
         self.assert_cancelled_not_woken("cccccccccccc")
         ev = json.loads(self.c.execute("SELECT data FROM events WHERE type='wait-cancel'").fetchone()[0])
         self.assertIn("delivered", ev["reason"])
@@ -97,15 +100,27 @@ class DeadPolarWaits(unittest.TestCase):
         self.run_due({"ffffffffffff": ("filed", iso(-4000), None)})
         self.assert_cancelled_not_woken("ffffffffffff")
 
-    def test_closed_card_with_no_delivery_at_all_cancels_the_wait(self):
+    def test_closed_card_with_no_delivery_at_all(self):
         # An «ok» on a report goes --if-live with no wait value, and a folded report makes no delivery: no row at all.
+        # The folded report closes its wait after the grace. The «ok» only after the 3-day window of polar-notify:
+        # until then the open wait can be the one thing that lets polar-notify find the answer to an old card.
         self.wait("s1", "999999999999")
+        self.wait("s1", "898989898989")
         self.wait("s1", "888888888888")
-        self.run_due({"999999999999": ("chosen", iso(-3000), "ok"), "888888888888": ("filed", iso(-3000), None)})
+        self.run_due({"999999999999": ("chosen", iso(-4 * 86400), "ok"), "898989898989": ("chosen", iso(-2 * 86400), "ok"),
+                      "888888888888": ("filed", iso(-3000), None)})
         self.assert_cancelled_not_woken("999999999999")
         self.assert_cancelled_not_woken("888888888888")
-        ev = json.loads(self.c.execute("SELECT data FROM events WHERE type='wait-cancel'").fetchone()[0])
+        self.assertEqual(self.state("898989898989"), (None, None))
+        ev = json.loads(self.c.execute("SELECT data FROM events WHERE type='wait-cancel' AND data LIKE '%999999999999%'").fetchone()[0])
         self.assertIn("no delivery for it is queued", ev["reason"])
+
+    def test_delivery_of_an_earlier_answer_does_not_count(self):
+        # Delivered at -3500 s, then the card was reopened and answered again at -3000 s: that answer is not out yet.
+        self.wait("s1", "787878787878")
+        self.delivery("787878787878")
+        self.run_due({"787878787878": ("answered", iso(-3000), None)})
+        self.assertEqual(self.state("787878787878"), (None, None))
 
     def test_replaced_card_inside_the_grace_time_is_left_alone(self):
         self.wait("s1", "777777777777")
@@ -127,7 +142,7 @@ class DeadPolarWaits(unittest.TestCase):
         self.wait("s1", "111111111111")
         self.delivery("111111111111")
         self.delivery("111111111111", done=False)  # a later try is queued: it meets this wait
-        self.run_due({"111111111111": ("answered", iso(-3000), None)})
+        self.run_due({"111111111111": ("answered", iso(-3550), None)})
         self.assertEqual(self.state("111111111111"), (None, None))
 
     def test_open_card_with_finished_delivery_is_left_alone(self):
@@ -175,6 +190,22 @@ class ParkAutoSuccessor(unittest.TestCase):
         code, msg = self.auto()
         self.assertEqual(code, 3, msg)
         self.assertIn("successor", msg)
+        self.assertEqual(self.waits(), 0)
+        self.assertIsNone(self.c.execute("SELECT parked_at FROM sessions WHERE session_id='old'").fetchone()[0])
+
+    def test_successor_that_appears_after_the_read_stops_the_park(self):
+        def successor_now(*a, **k):  # between park()'s row read and its write; the old row is not ended yet
+            with self.c:
+                self.c.execute("INSERT INTO sessions(session_id, started_at, last_seen, handoff_from) "
+                               "VALUES('new',?,?,'old')", (iso(-1), iso(-1)))
+            return "tab1"
+        with mock.patch.object(self.bus, "observe_model", lambda *a, **k: None), \
+             mock.patch.object(self.bus, "tab_of_pane", successor_now):
+            self.bus.bus_role = lambda: "local"
+            self.c.execute("UPDATE sessions SET pane='p1', host='local' WHERE session_id='old'")
+            self.c.commit()
+            code, msg = self.auto()
+        self.assertEqual(code, 3, msg)
         self.assertEqual(self.waits(), 0)
         self.assertIsNone(self.c.execute("SELECT parked_at FROM sessions WHERE session_id='old'").fetchone()[0])
 

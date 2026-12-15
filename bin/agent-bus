@@ -4368,30 +4368,44 @@ def polar_time(raw):
 
 
 POLAR_DEAD_GRACE_S = int(os.environ.get("AGENT_BUS_POLAR_DEAD_GRACE_S", "1800") or 0)  # s: a closed card keeps its wait this long, so the normal meet path (polar-notify, deliver) is not raced
-POLAR_DEAD_STATES = ("replaced", "discarded")  # closed also when Polar gives no decided_at for them
+POLAR_DEAD_UNSEEN_S = int(os.environ.get("AGENT_BUS_POLAR_DEAD_UNSEEN_S", str(3 * 86400 + 3600)) or 0)  # s: polar-notify hands over no answer older than its 3-day window (its main(): `since`); one hour more
+POLAR_DEAD_STATES = ("replaced", "filed")  # final states that polar-notify never hands over (not in its DONE)
 
 
 def polar_wait_dead(c, w, st, decided):
     """A reason (text) when the open polar wait `w` can never wake its session, else None. `st` is the card state
-    (status, decided_at, chosen_option); `decided` its parsed decided_at. The card is closed (replaced, discarded, or
-    any state with a decided_at that is not open: chosen, filed, expired...), it closed more than POLAR_DEAD_GRACE_S
-    ago and no delivery for it is still queued. Then polar-notify is done with the card and this wait stays open for
-    ever: the answer went to the successor or to another session, or it was an «ok» on a report or a folded report,
-    which polar-notify sends with no wait or not at all (plain_ok). The wait is not needed for a late answer: deliver
-    adds its own met wait for a parked or closed session. A queued delivery keeps the wait: its next try meets it.
-    Reads only the local bus db."""
-    if st[0] in POLAR_OPEN or (decided is None and st[0] not in POLAR_DEAD_STATES):
+    (status, decided_at, chosen_option); `decided` its parsed decided_at. The card closed after the wait was made
+    (the caller tests that) and polar-notify is done with it, so the wait would stay open for ever:
+    - replaced or filed (a folded report): polar-notify never hands these over. Closed for POLAR_DEAD_GRACE_S.
+    - any other decided state (chosen, discarded, expired...) with a delivery for the card that finished after the
+      decision: the answer went to the successor, to another session or to the router. Same grace.
+    - a decided state with no such delivery (an «ok» on a report goes --if-live with no wait value; plain_ok in
+      polar-notify): only after POLAR_DEAD_UNSEEN_S. Until then the open wait can be the one thing that lets
+      polar-notify find the answer: a card made before its 3-day list window is read only through its open wait
+      (old_waited_cards), and its queue is its state file, not `deliveries`.
+    A queued delivery keeps the wait: its next try meets it. Reads only the local bus db."""
+    never = st[0] in POLAR_DEAD_STATES
+    if st[0] in POLAR_OPEN or (decided is None and not never):
         return None
-    if decided is not None and (datetime.now(timezone.utc) - decided).total_seconds() <= POLAR_DEAD_GRACE_S:
+    age = None if decided is None else (datetime.now(timezone.utc) - decided).total_seconds()
+    if age is not None and age <= POLAR_DEAD_GRACE_S:
         return None
     tag = "polar:" + w["key"]
     if c.execute("SELECT 1 FROM deliveries WHERE wait=? AND done_at IS NULL LIMIT 1", (tag,)).fetchone():
         return None
-    d = c.execute("SELECT outcome FROM deliveries WHERE wait=? AND done_at IS NOT NULL ORDER BY id DESC LIMIT 1",
-                  (tag,)).fetchone()
-    how = f"its answer was already delivered ({(d['outcome'] or 'done')[:80]})" if d else "no delivery for it is queued"
-    return (f"card {w['key']} is {st[0]}" + (f" since {st[1]}" if st[1] else "") + f" and {how}; "
-            f"this wait can no longer wake the session")
+    since = f" since {st[1]}" if st[1] else ""
+    if never:
+        return f"card {w['key']} is {st[0]}{since}: no answer will come; this wait can no longer wake the session"
+    for d in c.execute("SELECT done_at, outcome FROM deliveries WHERE wait=? AND done_at IS NOT NULL ORDER BY id DESC",
+                       (tag,)):
+        done = polar_time(d["done_at"])
+        if done is not None and done >= decided:
+            return (f"card {w['key']} is {st[0]}{since} and its answer was already delivered "
+                    f"({(d['outcome'] or 'done')[:80]}); this wait can no longer wake the session")
+    if age > POLAR_DEAD_UNSEEN_S:
+        return (f"card {w['key']} is {st[0]}{since}, older than the window of polar-notify, and no delivery for it "
+                f"is queued; this wait can no longer wake the session")
+    return None
 
 
 def stale_polar_waits(c, ws, card_fn=None, ttl=300):
