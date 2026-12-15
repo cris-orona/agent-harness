@@ -1056,5 +1056,55 @@ class StandingTest(LanesTest):
         self.assertFalse((self.t / 'applied').exists())
 
 
+class DopplerTokenForScriptsTest(unittest.TestCase):
+    """Approved script runs get prod-op's Doppler token, opt-in."""
+
+    def setUp(self):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader('prod_op_doppler', str(TOOL))
+        spec = importlib.util.spec_from_loader('prod_op_doppler', loader)
+        self.P = P = importlib.util.module_from_spec(spec)
+        loader.exec_module(P)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        P.DOPPLER_TOKEN_FILE = Path(self.tmp.name) / 'doppler-token'
+
+    def test_apply_env_has_token_and_keeps_doppler_token(self):
+        self.P.DOPPLER_TOKEN_FILE.write_text('tok-123\n')
+        old = os.environ.get('DOPPLER_TOKEN')
+        os.environ['DOPPLER_TOKEN'] = 'session-tok'
+        try:
+            env = self.P.script_env({'lane': 'C'}, PROD_OP_MODE='apply')
+        finally:
+            if old is None:
+                os.environ.pop('DOPPLER_TOKEN', None)
+            else:
+                os.environ['DOPPLER_TOKEN'] = old
+        self.assertEqual(env['PROD_OP_DOPPLER_TOKEN'], 'tok-123')
+        self.assertEqual(env['DOPPLER_TOKEN'], 'session-tok')
+        self.assertEqual(env['PROD_OP_MODE'], 'apply')
+
+    def test_no_token_file_means_no_variable(self):
+        os.environ['PROD_OP_DOPPLER_TOKEN'] = 'leaked'
+        try:
+            env = self.P.script_env({'lane': 'B'}, PROD_OP_MODE='undo')
+        finally:
+            os.environ.pop('PROD_OP_DOPPLER_TOKEN', None)
+        self.assertNotIn('PROD_OP_DOPPLER_TOKEN', env)
+
+    def test_script_that_uses_token_is_never_lane_s(self):
+        texts = {'run.sh': '#!/bin/bash\nDOPPLER_TOKEN="$PROD_OP_DOPPLER_TOKEN" doppler secrets set X\n'}
+        self.assertIn("prod-op's Doppler token", self.P.content_stop(texts))
+
+    def test_lane_s_run_never_gets_the_token(self):
+        self.P.DOPPLER_TOKEN_FILE.write_text('tok-123\n')
+        env = self.P.script_env({'lane': 'S'}, PROD_OP_MODE='apply')
+        self.assertNotIn('PROD_OP_DOPPLER_TOKEN', env)
+
+    def test_token_value_is_redacted_whatever_its_prefix(self):
+        self.P.DOPPLER_TOKEN_FILE.write_text('dp.sa.abcdef123456\n')
+        self.assertEqual(self.P.redact('x dp.sa.abcdef123456 y'), 'x [secret] y')
+
+
 if __name__ == '__main__':
     unittest.main()

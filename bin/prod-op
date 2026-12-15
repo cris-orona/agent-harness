@@ -105,6 +105,7 @@ STATE = HOME / '.local/state/prod-op'
 OPS = STATE / 'ops'
 LEDGER = STATE / 'ledger.jsonl'
 POLAR = Path(os.environ.get('POLAR_BIN') or 'polar').expanduser()
+DOPPLER_TOKEN_FILE = Path(os.environ.get('PROD_OP_DOPPLER_TOKEN_FILE') or HOME / '.config/prod-op/doppler-token').expanduser()
 SCRIPT_ROOT = Path(os.environ.get('PROD_OP_SCRIPT_ROOT') or HOME / '.local/share/agent-tasks').expanduser()
 SCRIPT_MAX_BYTES = 2_000_000
 TAIL = 40
@@ -276,7 +277,12 @@ def spec_hash(spec):
 
 
 def redact(text):
-    return SECRET_RE.sub('[secret]', text or '')
+    text = SECRET_RE.sub('[secret]', text or '')
+    try:   # prod-op's own Doppler token, whatever its prefix
+        tok = DOPPLER_TOKEN_FILE.read_text().strip()
+    except OSError:
+        tok = ''
+    return text.replace(tok, '[secret]') if len(tok) >= 8 else text
 
 
 def tail(text, n=TAIL):
@@ -326,12 +332,28 @@ def build_script(a, op_dir):
     return spec, f'script {a.name}', note, detail
 
 
+def script_env(spec, **extra):
+    """Environment of an approved script run (apply or undo; never dry). The session's own Doppler account may be
+    read-only, so a script that must store a secret uses prod-op's own token, opt-in:
+    `DOPPLER_TOKEN="$PROD_OP_DOPPLER_TOKEN" doppler secrets set ...`.
+    DOPPLER_TOKEN itself stays unchanged, so scripts that read other Doppler projects keep working.
+    Only for a run the owner approved on a card: never lane S (standing go, no card)."""
+    env = dict(os.environ, **extra)
+    env.pop('PROD_OP_DOPPLER_TOKEN', None)
+    try:
+        if spec.get('lane', 'C') != 'S' and DOPPLER_TOKEN_FILE.exists():
+            env['PROD_OP_DOPPLER_TOKEN'] = DOPPLER_TOKEN_FILE.read_text().strip()
+    except OSError:
+        pass
+    return env
+
+
 def apply_script(spec, op_dir, polar_id):
     snap = op_dir / 'snapshot'
     if snapshot_files(snap) != spec['files']:
         raise Refuse('the script copy changed after the request; make a new request')
     return run_cmd(['bash', 'run.sh', 'apply'], cwd=snap,
-                   env=dict(os.environ, PROD_OP_MODE='apply', PROD_OP_POLAR_ID=polar_id))
+                   env=script_env(spec, PROD_OP_MODE='apply', PROD_OP_POLAR_ID=polar_id))
 
 
 BUILD = {'script': build_script}
@@ -567,6 +589,9 @@ def api_update_without_filter(text):
 def content_stop(texts):
     """The content rule of lane S on the script files only: '' when no file has a destructive statement, a money
     word, a message to a person, or code the test cannot see; else the first reason, with file and line."""
+    for rel in sorted(texts):   # a secret write with prod-op's own Doppler token always needs a Go card
+        if 'PROD_OP_DOPPLER_TOKEN' in texts[rel]:
+            return f'{rel}:{_line_of(texts[rel], texts[rel].index("PROD_OP_DOPPLER_TOKEN"))} uses prod-op\'s Doppler token'
     for rel in sorted(texts):
         if not is_script_file(rel, texts):
             continue
@@ -657,6 +682,7 @@ def dry_run(op_dir, snap):
     shutil.copytree(snap, work, symlinks=True)
     env = dict(os.environ, PROD_OP_MODE='dry')
     env.pop('PROD_OP_POLAR_ID', None)
+    env.pop('PROD_OP_DOPPLER_TOKEN', None)
     raw = op_dir / 'dry.raw'
     limit, t0, timed_out = s_dry_timeout(), time.monotonic(), False
     with open(raw, 'wb') as fh:
@@ -1154,7 +1180,7 @@ def undo_script(spec, op_dir, polar_id):
     if snapshot_files(snap) != spec['files']:
         raise Refuse('the script copy changed after the request; undo it with a normal request')
     return run_cmd(['bash', 'run.sh', 'undo'], cwd=snap,
-                   env=dict(os.environ, PROD_OP_MODE='undo', PROD_OP_POLAR_ID=polar_id))
+                   env=script_env(spec, PROD_OP_MODE='undo', PROD_OP_POLAR_ID=polar_id))
 
 
 UNDO['script'] = undo_script   # only a lane S script op reaches it (see cmd_undo)
