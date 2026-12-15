@@ -2451,17 +2451,18 @@ def sweep_error(sweep, e):
         pass
 
 
-def harness_alarm(key, title, text="", wait=True):
+def harness_alarm(key, title, text="", wait=True, log_only=False):
     """Loud failure channel that does not depend on Polar (the harness-alarm tool). Never raises.
     True when a channel took it. HARNESS_ALARM=0 turns it off; HARNESS_ALARM_BIN sets the tool path.
     wait=False starts it and returns True at once: for a caller that must not hold a delivery for the alarm's
-    60 s (its result is then only in the alarm's own log)."""
+    60 s (its result is then only in the alarm's own log).
+    log_only=True: a notice that asks nothing of the owner; it goes to the alarm log, with no push."""
     if os.environ.get("HARNESS_ALARM") == "0":
         return False
     bin_ = (os.environ.get("HARNESS_ALARM_BIN") or shutil.which("harness-alarm")
             or os.path.expanduser("~/.local/bin/harness-alarm"))
     try:
-        cmd = [bin_, "--key", key, "--title", title] + (["--text", text[:300]] if text else [])
+        cmd = [bin_] + (["--log-only"] if log_only else []) + ["--key", key, "--title", title] + (["--text", text[:300]] if text else [])
         if not wait:
             subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
@@ -7679,7 +7680,8 @@ def refused_restart_sweep(c, host=SERVER_LABEL):
                  "Sesiones reiniciadas con la cuenta nueva" if "old_account_limit" in errors else
                  "Sesiones rechazadas por Anthropic")
         sweep_log("refused-restart", "alarm", why=title, done=len(done), notdone=len(notdone))
-        harness_alarm(f"agent-bus:refused-restart:{now()}", title, line)
+        # log only: the sessions got their wake message; nothing here asks the owner to act (43 of 75 pushes in 14 days).
+        harness_alarm(f"agent-bus:refused-restart:{now()}", title, line, log_only=True)
     return lines
 
 

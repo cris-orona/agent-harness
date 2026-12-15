@@ -94,6 +94,22 @@ class AgentBusWireTest(unittest.TestCase):
             self.ab.laptop_polar_notice('t', 'b', 'sid')
         self.assertEqual([c[0] for c in self.calls], ['agent-bus:laptop-polar-notice'])
 
+    def test_harness_alarm_log_only_passes_the_flag(self):
+        d = tempfile.mkdtemp(prefix='alarmbin-')
+        out = os.path.join(d, 'argv')
+        exe = os.path.join(d, 'alarm')
+        with open(exe, 'w') as f:
+            f.write('#!/bin/sh\necho "$@" > %s\n' % out)
+        os.chmod(exe, 0o755)
+        m = mock.patch.dict(os.environ, {'HARNESS_ALARM': '', 'HARNESS_ALARM_BIN': exe})
+        m.start()
+        self.addCleanup(m.stop)
+        real = load('agent_bus_silent3', BIN / 'agent-bus')
+        self.assertTrue(real.harness_alarm('k', 't', 'x', log_only=True))
+        self.assertTrue(open(out).read().startswith('--log-only --key k'))
+        self.assertTrue(real.harness_alarm('k', 't', 'x'))
+        self.assertTrue(open(out).read().startswith('--key k'))
+
     def test_harness_alarm_off_switch(self):
         m = mock.patch.dict(os.environ, {'HARNESS_ALARM': '0'})
         m.start()
@@ -183,7 +199,7 @@ class RefusedRestartTest(BusBase):
             mock.patch.object(bus, 'ssh', self.fake_ssh),
             mock.patch.object(bus, 'deliver', lambda c, sid, text, **k: self.delivered.append((sid, text, k))
                               or f"met task:deliver-1 of {sid[:8]}; ok: {sid} -> {bus.SERVER_LABEL} task-w{sid[:8]}"),
-            mock.patch.object(bus, 'harness_alarm', lambda *a: self.alarms.append(a) or True),
+            mock.patch.object(bus, 'harness_alarm', lambda *a, **kw: self.alarms.append(a) or True),
         ]
         for p in patches:
             p.start()

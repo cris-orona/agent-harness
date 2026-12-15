@@ -330,7 +330,7 @@ class LaptopOldLimitTest(T.DeliverBase):
         bus.herdr = lambda *a, timeout=15: self.herdr_calls.append(a) or ''
         bus.tell_account_move = lambda c, sid, about, accounts, place=None: self.cards.append((sid, accounts)) or 'new'
         bus.deliver = lambda c, sid, text, **kw: self.delivered.append((sid, text, kw)) or 'ok: woke'
-        bus.harness_alarm = lambda key, title, text='': self.alarms.append((title, text)) or True
+        bus.harness_alarm = lambda key, title, text='', **kw: self.alarms.append((title, text, kw)) or True
         self.set_session(host='local', pane='old-pane', started_at=bus.ago_s(7200), last_seen=bus.ago_s(3000))
 
     def events(self, typ):
@@ -537,6 +537,7 @@ class LaptopOldLimitTest(T.DeliverBase):
         self.assertEqual([e['why'] for e in self.events('refused-skip')], ['loop'])
         self.assertIn('No reinicié', lines[0])
         self.assertEqual(self.alarms[0][0], 'Sesiones movidas a la cuenta activa')
+        self.assertEqual(self.alarms[0][2], {'log_only': True})  # no push for this notice
 
     # ---- the resume
     def exit_sent(self):
@@ -692,7 +693,7 @@ class SweepLogTest(T.DeliverBase):
         bus.account_switch = lambda: tuple(self.switch)
         bus.account_state = lambda: self.state
         bus.deliver = lambda c, sid, text, **kw: self.delivered.append(sid) or 'ok: woke'
-        bus.harness_alarm = lambda key, title, text='': self.alarms.append(title) or True
+        bus.harness_alarm = lambda key, title, text='', **kw: self.alarms.append(title) or True
         self.set_session(host='server', tmux='task-wa', started_at=bus.ago_s(7200), last_seen=bus.ago_s(3000))
 
     def lines(self):
