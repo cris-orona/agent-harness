@@ -3,7 +3,7 @@
 
   prod-op request script --name DIR [--pr REPO#N --path FOLDER] --why "..." --explain-file FILE
                                                      # $PROD_OP_SCRIPT_ROOT/DIR/run.sh, modes: dry | apply [| undo]
-  prod-op run ID                                     # only after Go in Polar; runs once
+  prod-op run ID                                     # only after Go in Polar; runs once (again only if that run was interrupted)
   prod-op undo ID                                    # lane A or S, after the owner picks Undo on its notice card
   prod-op show ID | list [--lane A|S|B|C]
 
@@ -932,7 +932,24 @@ def cmd_request(a):
 
 def cmd_run(a):
     d, op = load(a.id)
-    if op['state'] != 'pending':
+    gate = hold_gate(d, 'run.gate')
+    try:
+        return run_gated(d, load(a.id)[1])
+    finally:
+        os.close(gate)
+
+
+def run_gated(d, op):
+    if op['state'] == 'running' and op['spec'].get('lane') not in ('A', 'S') and op.get('polar_id') \
+            and not run_alive(op):
+        # The run process died without a word (SIGKILL, closed tmux session): no `except` block ran.
+        op['state'] = 'interrupted'
+        op['finished_at'] = now()
+        save(d, op)
+        ledger({'id': op['id'], 'polar_id': op.get('polar_id'), 'hash': op['hash'], 'kind': op['spec']['kind'],
+                'lane': op['spec'].get('lane', 'C'), 'at': now(), 'event': 'interrupted', 'why': 'process gone'})
+    retry = op['state'] == 'interrupted'
+    if op['state'] != 'pending' and not retry:
         raise Refuse(f'op {op["id"]} is {op["state"]}; it runs once. Make a new request.')
     age = datetime.now(timezone.utc) - datetime.strptime(op['created_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
     if age.total_seconds() > GO_HOURS * 3600:
@@ -947,9 +964,46 @@ def cmd_run(a):
     if st.get('status') != 'chosen' or st.get('chosen_option') != 'go':
         raise Refuse(f'no Go yet: Polar {op["polar_id"]} is {st.get("status")} '
                      f'{st.get("chosen_option") or ""}'.rstrip())
-    rc, out = execute(d, op, op['polar_id'])
+    if retry:
+        print(f'op {op["id"]} was interrupted before it finished: running it again on the same Go '
+              f'(the step must be safe to repeat)')
+    rc, out = execute(d, op, op['polar_id'], retry=retry)
     print(f'op {op["id"]} {op["state"]} (exit {rc}); full output {d}/run.out\n{tail(out)}')
     return 0 if rc == 0 else 1
+
+
+def hold_gate(d, name):
+    """Hold an exclusive flock on the op's gate file for the whole run or undo. The OS frees it when the process
+    dies, so a second process on the same op is refused while the first lives, and a «running» op whose gate is
+    free (and whose process is gone) was interrupted."""
+    fd = os.open(d / name, os.O_CREAT | os.O_WRONLY, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise Refuse('another prod-op process is running this op now')
+    return fd
+
+
+def run_alive(op, prefix=''):
+    """True when a `prod-op run|undo <id>` process for this op still lives (other than this one). An op from
+    before the pid was recorded falls back to the command line alone."""
+    me = {os.getpid(), os.getppid()}
+    verb = 'undo' if prefix else 'run'
+    out = subprocess.run(['pgrep', '-f', f'prod-op {verb} {op["id"]}'], capture_output=True, text=True).stdout
+    if any(int(x) not in me for x in out.split()):
+        return True
+    pid = op.get(prefix + 'pid')
+    if pid and pid not in me:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        cmd = subprocess.run(['ps', '-o', 'command=', '-p', str(pid)], capture_output=True, text=True).stdout
+        return f'{verb} {op["id"]}' in cmd
+    return False
 
 
 def lock_once(d, name='run.lock', retry=False):
@@ -974,6 +1028,7 @@ def execute(d, op, go_id, apply=None, spec=None, prefix='', retry=False):
     lane = op['spec'].get('lane', 'C')
     op[prefix + 'state'] = 'running'
     op[prefix + 'started_at'] = now()
+    op[prefix + 'pid'] = os.getpid()
     save(d, op)
     base = {'id': op['id'], 'polar_id': go_id, 'hash': op['hash'], 'kind': op['spec']['kind'], 'lane': lane}
     ledger(dict(base, at=now(), event=prefix + 'start'))
@@ -1107,6 +1162,14 @@ UNDO['script'] = undo_script   # only a lane S script op reaches it (see cmd_und
 
 def cmd_undo(a):
     d, op = load(a.id)
+    gate = hold_gate(d, 'undo_run.gate')
+    try:
+        return undo_gated(d, load(a.id)[1])
+    finally:
+        os.close(gate)
+
+
+def undo_gated(d, op):
     if spec_hash(op['spec']) != op['hash']:
         raise Refuse('the stored request changed after the lane A run; undo it with a normal request')
     if op['spec'].get('lane') not in ('A', 'S') or op['state'] != 'done':
@@ -1116,6 +1179,9 @@ def cmd_undo(a):
         raise Refuse('this script has no undo mode')
     if op.get('undo_state') == 'done':
         raise Refuse('this op was undone already')
+    if op.get('undo_state') == 'running' and not run_alive(op, 'undo_'):
+        op['undo_state'] = 'interrupted'
+        save(d, op)
     retry = op.get('undo_state') in ('failed', 'interrupted')
     if op['spec']['kind'] not in UNDO:
         raise Refuse(f'no undo for {op["spec"]["kind"]}')

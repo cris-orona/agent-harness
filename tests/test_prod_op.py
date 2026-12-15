@@ -455,6 +455,73 @@ class LanesTest(unittest.TestCase):
         self.assertEqual(P.main(['undo', op['id']]), 2)   # done: no third write
         self.assertEqual(len(self.st['writes']), 2)
 
+    def a_c_op_stuck_running(self, pid):
+        """A lane C op with a Go whose run process vanished: state running, lock on disk, no exit."""
+        P = self.P
+        self.assertEqual(self.req('toy', '--word', 'later'), 0)
+        op = self.ops()[0]
+        self.st['cards'][op['polar_id']].update(status='chosen', chosen_option='go')
+        d = P.OPS / op['id']
+        (d / 'run.lock').write_text('')
+        op.update(state='running', started_at=P.now(), pid=pid)
+        (d / 'op.json').write_text(json.dumps(op))
+        return op
+
+    def test_run_killed_mid_way_runs_again_once_on_the_same_go(self):
+        import subprocess as sp
+        dead = sp.Popen(['true'])
+        dead.wait()
+        op = self.a_c_op_stuck_running(dead.pid)
+        self.assertEqual(self.P.main(['run', op['id']]), 0)
+        self.assertEqual(self.ops()[0]['state'], 'done')
+        self.assertEqual(len(self.st['writes']), 1)
+        self.assertEqual(self.P.main(['run', op['id']]), 2)   # done: no second write
+        self.assertEqual(len(self.st['writes']), 1)
+        events = [json.loads(x)['event'] for x in self.P.LEDGER.read_text().splitlines()]
+        self.assertIn('interrupted', events)
+
+    def test_run_still_alive_is_not_run_twice(self):
+        import subprocess as sp
+        op_id = None
+        self.assertEqual(self.req('toy', '--word', 'later'), 0)
+        op_id = self.ops()[0]['id']
+        live = sp.Popen(['sh', '-c', f'sleep 30; : prod-op run {op_id}'])
+        try:
+            op = self.ops()[0]
+            self.st['cards'][op['polar_id']].update(status='chosen', chosen_option='go')
+            d = self.P.OPS / op_id
+            (d / 'run.lock').write_text('')
+            op.update(state='running', pid=live.pid)
+            (d / 'op.json').write_text(json.dumps(op))
+            self.assertEqual(self.P.main(['run', op_id]), 2)
+            self.assertEqual(self.ops()[0]['state'], 'running')
+            self.assertEqual(self.st['writes'], [])
+        finally:
+            live.kill()
+            live.wait()
+
+    def test_second_process_on_a_gated_op_is_refused(self):
+        import fcntl
+        op = self.a_c_op_stuck_running(None)
+        fd = os.open(self.P.OPS / op['id'] / 'run.gate', os.O_CREAT | os.O_WRONLY)
+        other = os.open(self.P.OPS / op['id'] / 'run.gate', os.O_WRONLY)   # stands for the live run
+        try:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.P.main(['run', op['id']]), 2)
+            self.assertEqual(self.ops()[0]['state'], 'running')
+            self.assertEqual(self.st['writes'], [])
+        finally:
+            os.close(other)
+            os.close(fd)
+
+    def test_failed_run_is_not_retried(self):
+        op = self.a_c_op_stuck_running(None)
+        d = self.P.OPS / op['id']
+        op.update(state='failed', exit=1)
+        (d / 'op.json').write_text(json.dumps(op))
+        self.assertEqual(self.P.main(['run', op['id']]), 2)
+        self.assertEqual(self.st['writes'], [])
+
     def test_daily_cap_check_holds_a_lock(self):
         P = self.P
         import fcntl
