@@ -2832,7 +2832,7 @@ def initiative_set(c, slug, sid=None, title=None, pmo=None, state=None, next_ste
         return 2, "agent-bus: --state is one of " + ", ".join(INIT_STATES) + "."
     row = c.execute("SELECT slug FROM initiatives WHERE slug=?", (slug,)).fetchone()
     try:
-        has_items = bool(row) and bool(c.execute("SELECT 1 FROM initiative_items WHERE slug=? AND state!='dropped'",
+        has_items = bool(row) and bool(c.execute("SELECT 1 FROM initiative_items WHERE slug=? AND state!='dropped' AND source!='github'",
                                                  (slug,)).fetchone())
     except sqlite3.Error:  # an older server has no items
         has_items = False
@@ -3079,7 +3079,7 @@ def item_check_wait(on, kind):
 
 
 def item_dup_check(c, slug, title, skip_id=None, if_new=False):
-    for r in c.execute("SELECT id, title FROM initiative_items WHERE slug=? AND state!='dropped'", (slug,)).fetchall():
+    for r in c.execute("SELECT id, title FROM initiative_items WHERE slug=? AND state!='dropped' AND source!='github'", (slug,)).fetchall():
         if r["id"] != skip_id and r["title"].strip().lower() == title.lower():
             if if_new:
                 return {"id": r["id"], "existing": True}

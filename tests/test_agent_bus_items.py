@@ -406,6 +406,17 @@ class MirrorViewTest(Base):
         self.assertEqual(r, {'inserted': 0, 'updated': 1, 'done': 0, 'unchanged': 0})
         self.assertEqual(self.c.execute("SELECT count(*) FROM initiative_items WHERE source='github'").fetchone()[0], 1)
 
+    def test_only_mirrored_rows_keep_typed_set_values(self):
+        bus.item_sync_mirror(self.c, 'demo', self.rows(2), 'test')
+        r = self.run_cli('initiative', 'set', 'demo', '--state', 'waiting', '--next', 'paso', '--waits', 'Cris')
+        self.assertNotIn('computed from the items', r.stderr)
+        d = self.js('initiative', 'show', 'demo')
+        self.assertEqual((d['state'], d['next_step'], d['waits_on']), ('waiting', 'paso', 'Cris'))
+
+    def test_native_title_may_equal_mirrored_title(self):
+        bus.item_sync_mirror(self.c, 'demo', self.rows(1), 'test')
+        self.assertTrue(self.add('#1 T'))
+
     def test_insert_touches_initiative(self):
         self.c.execute("UPDATE initiatives SET updated_at='2020-01-01T00:00:00Z' WHERE slug='demo'")
         bus.item_sync_mirror(self.c, 'demo', self.rows(1), 'test')
