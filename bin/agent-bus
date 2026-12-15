@@ -438,6 +438,7 @@ CREATE TABLE IF NOT EXISTS initiative_items(id INTEGER PRIMARY KEY AUTOINCREMENT
   source TEXT NOT NULL DEFAULT 'native', source_ref TEXT NOT NULL DEFAULT '', pos INTEGER NOT NULL DEFAULT 0,
   created_at TEXT, created_by TEXT, updated_at TEXT, updated_by TEXT, done_at TEXT);
 CREATE INDEX IF NOT EXISTS initiative_items_slug ON initiative_items(slug, state);
+CREATE UNIQUE INDEX IF NOT EXISTS initiative_items_github ON initiative_items(slug, source_ref) WHERE source='github';
 """
 INIT_STATES = ("active", "waiting", "paused", "done")
 NOTE_FRESH_H = 12  # park wants an initiative note from the session that is at most this old
@@ -2979,7 +2980,7 @@ def item_stats_of(items):
 def initiative_item_stats(c, slug):
     """Stats dict of the not-dropped items of `slug` (total, done, doing, free, wait_owner, wait_person,
     wait_other, wait_deferred, flow), or None when it has none: then nothing is computed from items."""
-    return item_stats_of([d for d in item_rows(c, slug) if d["state"] != "dropped"])
+    return item_stats_of([d for d in item_rows(c, slug) if d["state"] != "dropped" and d["source"] != "github"])
 
 
 def item_summary_lines(items, s):
@@ -3006,10 +3007,13 @@ def item_overlay(c, d, with_items=False):
     """Replace the typed progress, state, next step and wait of initiative row `d` by values computed from its
     items, and keep the typed ones as *_typed. Nothing changes when it has no items (or the bus has no table)."""
     try:
-        items = [x for x in item_rows(c, d["slug"]) if x["state"] != "dropped"]
+        rows = [x for x in item_rows(c, d["slug"]) if x["state"] != "dropped"]
     except sqlite3.Error:  # an older server has no initiative_items: the old output stays
         return d
+    items = [x for x in rows if x["source"] != "github"]  # mirrored GitHub rows only show in the list, never in the counts
     s = item_stats_of(items)
+    if with_items:
+        d["mirrored_items"] = [x for x in rows if x["source"] == "github" and x["state"] in ("open", "doing")]
     if not s:
         return d
     d["items"] = s
@@ -3094,6 +3098,8 @@ def item_add(c, slug, title, by, lane="small", ref="", source="native", source_r
         raise ItemError("--lane is one of " + ", ".join(ITEM_LANES) + ".")
     if source not in ITEM_SOURCES:
         raise ItemError("--source is one of " + ", ".join(ITEM_SOURCES) + ".")
+    if source == "github":
+        raise ItemError("only sync-mirror writes GitHub items.")
     item_check_wait(waits, wait_kind)
     ini = c.execute("SELECT state FROM initiatives WHERE slug=?", (slug,)).fetchone()
     if not ini:
@@ -3151,17 +3157,27 @@ def item_sync_mirror(c, slug, rows, by):
     t = now()
     with c:
         for ref_, title, url, state, holder in clean:
-            r = c.execute("SELECT * FROM initiative_items WHERE slug=? AND source='github' AND source_ref=?",
-                          (slug, ref_)).fetchone()
+            sel = ("SELECT * FROM initiative_items WHERE slug=? AND source='github' AND source_ref=?", (slug, ref_))
+            r = c.execute(*sel).fetchone()
             if not r:
                 pos = (c.execute("SELECT COALESCE(MAX(pos), 0) FROM initiative_items WHERE slug=?", (slug,)).fetchone()[0]) + 1
-                c.execute("INSERT INTO initiative_items(slug, title, state, holder, ref, lane, source, source_ref, pos,"
-                          " created_at, created_by, updated_at, updated_by, done_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                          (slug, title, state, holder, url, "small", "github", ref_, pos, t, by, t, by,
-                           t if state == "done" else None))
-                out["inserted"] += 1
-                out["done"] += state == "done"
-                continue
+                # The unique index (slug, source_ref) where source='github' makes a parallel run lose the race here:
+                # DO NOTHING, then the row is read back and takes the update path below.
+                cur = c.execute("INSERT INTO initiative_items(slug, title, state, holder, ref, lane, source, source_ref, pos,"
+                                " created_at, created_by, updated_at, updated_by, done_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                                " ON CONFLICT(slug, source_ref) WHERE source='github' DO NOTHING",
+                                (slug, title, state, holder, url, "small", "github", ref_, pos, t, by, t, by,
+                                 t if state == "done" else None))
+                n = getattr(cur, "rowcount", -1)
+                if n is None or n < 0:  # a remote cursor may give no count: read the row back
+                    row = c.execute(*sel).fetchone()
+                    n = 1 if row and row["created_at"] == t and row["created_by"] == by else 0
+                if n == 1:
+                    c.execute("UPDATE initiatives SET updated_at=?, updated_by=? WHERE slug=?", (t, by, slug))
+                    out["inserted"] += 1
+                    out["done"] += state == "done"
+                    continue
+                r = c.execute(*sel).fetchone()
             if (r["title"], r["ref"], r["state"], r["holder"]) == (title, url, state, holder):
                 out["unchanged"] += 1
                 continue
@@ -3259,7 +3275,8 @@ def item_command(c, args, pos):
             return 0, {"slug": slug, "stats": initiative_item_stats(c, slug), "items": rows}, None
         for d in rows:
             d["holder"] = (d["holder"] or "")[:8]
-        return 0, None, table(rows, ["id", "who", "state", "lane", "title", "waits_on", "holder", "ref"])
+        return 0, None, table(rows, ["id", "who", "state"] + (["source"] if any(d["source"] == "github" for d in rows) else [])
+                                + ["lane", "title", "waits_on", "holder", "ref"])
     action, arg = (pos[1] if len(pos) > 1 else ""), (pos[2] if len(pos) > 2 else "")
     if action == "add":
         take = None
@@ -3330,6 +3347,8 @@ def item_command(c, args, pos):
             item_dup_check(c, r["slug"], cols["title"], r["id"])
         if cols.get("lane", "small") not in ITEM_LANES or cols.get("source", "native") not in ITEM_SOURCES:
             raise ItemError("bad --lane or --source.")
+        if cols.get("source") == "github":
+            raise ItemError("only sync-mirror writes GitHub items.")
     with c:
         item_write(c, r["id"], by, guard=([r["state"]], None) if action != "edit" else None, **cols)
         if action == "drop":

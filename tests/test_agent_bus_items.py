@@ -347,6 +347,71 @@ class MirrorTest(Base):
         self.assertEqual(len(self.js('initiative', 'items', 'demo', '--json')['items']), 1)  # listing works
 
 
+class MirrorViewTest(Base):
+    """Mirrored rows show in the list only: the computed view of the initiative ignores them."""
+    def rows(self, n=3):
+        return [{'source_ref': f'o/r#{i}', 'title': f'#{i} T', 'ref': f'https://x/{i}', 'state': 'open'} for i in range(1, n + 1)]
+
+    def test_waiting_initiative_unchanged_by_sync(self):
+        self.cli('initiative', 'note', 'demo', '--session', A, '--text', 'estado', '--state', 'waiting',
+                 '--next', 'paso escrito', '--waits', 'Cris', '--progress', '2/5')
+        before = self.js('initiatives', '--json')[0]
+        bus.item_sync_mirror(self.c, 'demo', self.rows(), 'test')
+        after = self.js('initiatives', '--json')[0]
+        for k in ('state', 'next_step', 'waits_on', 'progress_done', 'progress_total'):
+            self.assertEqual(after[k], before[k], k)
+        self.assertEqual(after['state'], 'waiting')
+        self.assertNotIn('items', after)
+        items = self.js('initiative', 'items', 'demo', '--json')
+        self.assertEqual(len(items['items']), 3)
+        self.assertIsNone(items['stats'])
+        show = self.js('initiative', 'show', 'demo')
+        self.assertEqual(len(show['mirrored_items']), 3)
+        self.assertIn('github', self.cli('initiative', 'items', 'demo').stdout)
+
+    def test_native_items_count_without_mirrored(self):
+        self.add('native')
+        bus.item_sync_mirror(self.c, 'demo', self.rows(), 'test')
+        d = self.js('initiatives', '--json')[0]
+        self.assertEqual((d['items']['total'], d['items']['free']), (1, 1))
+        self.assertNotIn('#1 T', d['next_step'])
+
+    def test_add_and_edit_refuse_source_github(self):
+        r = self.js('initiative', 'item', 'add', 'demo', '--title', 'a', '--source', 'github', code=2)
+        self.assertIn('only sync-mirror writes GitHub items', r['error'])
+        i = self.add('b')
+        r = self.js('initiative', 'item', 'edit', str(i), '--source', 'github', code=2)
+        self.assertIn('only sync-mirror writes GitHub items', r['error'])
+        bus.item_sync_mirror(self.c, 'demo', self.rows(1), 'test')
+        g = self.c.execute("SELECT id FROM initiative_items WHERE source='github'").fetchone()[0]
+        self.assertIn('GitHub owns', self.js('initiative', 'item', 'edit', str(g), '--source', 'native', code=2)['error'])
+
+    def test_unique_index_and_lost_race(self):
+        bus.item_sync_mirror(self.c, 'demo', self.rows(1), 'test')
+        with self.assertRaises(bus.sqlite3.IntegrityError):
+            self.c.execute("INSERT INTO initiative_items(slug, title, source, source_ref) VALUES('demo','x','github','o/r#1')")
+        # a run that read "no row" before another run inserted it: the insert does nothing, the row is updated
+        real = self.c.execute
+        calls = []
+        class Cx:
+            def __getattr__(s, n): return getattr(self.c, n)
+            def __enter__(s): return self.c.__enter__()
+            def __exit__(s, *a): return self.c.__exit__(*a)
+            def execute(s, sql, *a):
+                if sql.startswith('SELECT * FROM initiative_items WHERE slug=? AND source=') and not calls:
+                    calls.append(1)
+                    return real('SELECT * FROM initiative_items WHERE 0')
+                return real(sql, *a)
+        r = bus.item_sync_mirror(Cx(), 'demo', [dict(self.rows(1)[0], title='#1 New')], 'test')
+        self.assertEqual(r, {'inserted': 0, 'updated': 1, 'done': 0, 'unchanged': 0})
+        self.assertEqual(self.c.execute("SELECT count(*) FROM initiative_items WHERE source='github'").fetchone()[0], 1)
+
+    def test_insert_touches_initiative(self):
+        self.c.execute("UPDATE initiatives SET updated_at='2020-01-01T00:00:00Z' WHERE slug='demo'")
+        bus.item_sync_mirror(self.c, 'demo', self.rows(1), 'test')
+        self.assertGreater(self.c.execute("SELECT updated_at FROM initiatives WHERE slug='demo'").fetchone()[0], '2021')
+
+
 class ParkTest(Base):
     def park(self, skip=None):
         with self.c:
