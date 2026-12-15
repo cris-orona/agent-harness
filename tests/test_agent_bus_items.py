@@ -2,7 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _isolate  # noqa: F401,E402
-import importlib.machinery, importlib.util, json, subprocess, tempfile, unittest
+import importlib.machinery, importlib.util, io, json, subprocess, tempfile, unittest
 from unittest import mock
 from pathlib import Path
 
@@ -893,17 +893,68 @@ class ReleaseClosedTest(Base):
         with self.c:  # a follow-up kept under the old id: its delivery resumes C (retarget_delivery)
             self.c.execute("INSERT INTO followups(session_id, kind, key, text, created_at) VALUES(?,?,?,?,?)",
                            (A, 'time', '2026-12-17T16:00:00Z', 'revisar', bus.now()))
-        self.assertIn(C, bus.item_alive_set(self.c))
+        self.assertIn(C, bus.release_keep_set(self.c))
+        self.assertNotIn(C, bus.item_alive_set(self.c))  # take and the item lists keep the plain set
         self.assertEqual(self.server_sweep({'other'}, 'zsh\n'), [])
         with self.c:
             self.c.execute("UPDATE followups SET cancelled_at=? WHERE session_id=?", (bus.now(), A))
         self.assertEqual((self.item(i)['holder'], self.item(i)['state']), (C, 'doing'))
         self.assertEqual(self.notes(), [])
         with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'server'}), \
-                mock.patch.object(bus, 'polar_waiting_sids', side_effect=RuntimeError('polar failed')):
-            with self.assertRaises(RuntimeError):  # Polar did not answer: no release in this run
-                bus.item_release_sweep(self.c)
+                mock.patch.object(bus, 'item_release_probe', return_value=lambda r: False), \
+                mock.patch.object(bus, 'sweep_log_once') as log, \
+                mock.patch.object(bus, 'polar_waiting_sids', side_effect=RuntimeError('polar failed')) as polar:
+            self.assertEqual(bus.item_release_sweep(self.c), [])  # Polar did not answer: no release in this run
+            self.assertEqual(bus.item_release_sweep(self.c), [])
+        self.assertEqual(polar.call_count, 2)
+        self.assertEqual([x.args[:4] for x in log.call_args_list],
+                         [('item-release:polar', 'item-release', 'skip', 'polar not read')] * 2)
+        self.assertEqual(log.call_args.kwargs['repeat'], 3600)  # sweep_log_once writes it once an hour
         self.assertEqual(self.item(i)['holder'], C)
+
+    def test_polar_is_read_only_for_a_holder_that_passed_the_other_checks(self):
+        i = self.taken()
+        self.end_hook()
+        self.age()
+        with self.c:
+            self.c.execute("INSERT INTO followups(session_id, kind, key, text, created_at) VALUES(?,?,?,?,?)",
+                           (A, 'time', '2026-12-15T14:00:00Z', 'revisar', bus.now()))
+        with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'server'}), \
+                mock.patch.object(bus, 'item_release_probe', return_value=lambda r: False), \
+                mock.patch.object(bus, 'polar_waiting_sids', return_value=set()) as polar:
+            self.assertEqual(bus.item_release_sweep(self.c), [])
+        polar.assert_not_called()
+        self.assertEqual(self.item(i)['holder'], A)
+
+    def test_queued_delivery_or_refused_exit_keeps_items(self):
+        # _delivery_try resumes successor() of the delivery's session; refused_restart_sweep resumes after its /exit
+        i = self.taken()
+        code, msg = bus.handoff(self.c, A, 'x', 'n', new_sid=C, allow_dirty=True, spawn=False)
+        self.assertEqual(code, 0, msg)
+        self.end_hook(C)
+        self.age(A, C)
+        bus.delivery_add(self.c, A, 'una respuesta', ref='slack:1')
+        self.assertEqual(self.server_sweep({'other'}, 'zsh\n'), [])
+        with self.c:
+            self.c.execute("UPDATE deliveries SET live_only=1")  # a live_only delivery never resumes
+        self.assertNotIn(C, bus.release_keep_set(self.c))
+        with self.c:
+            self.c.execute("UPDATE deliveries SET live_only=0, done_at=?", (bus.now(),))
+            bus.event(self.c, C, 'refused-exit', {'tmux': 't'})
+        self.assertEqual(self.server_sweep({'other'}, 'zsh\n'), [])
+        with self.c:
+            bus.event(self.c, C, 'refused-restart', {})
+        self.assertEqual(self.item(i)['holder'], C)
+        self.assertEqual(self.server_sweep({'other'}, 'zsh\n'), [i])
+
+    def test_revise_card_counts_only_for_the_release(self):
+        rows = ''.join(json.dumps({'id': x * 12, 'status': s, 'requester': r + ' w1:p1'}) + '\n'
+                       for x, s, r in (('a', 'pending', A), ('b', 'revise', B), ('c', 'answered', C)))
+        done = mock.Mock(returncode=0, stdout=rows, stderr='')
+        with mock.patch.object(bus.subprocess, 'run', return_value=done):
+            self.assertEqual(bus.polar_waiting_sids(), {A, B})
+            self.assertEqual(bus.polar_open_ids(A), ['a' * 12])
+            self.assertEqual(bus.polar_open_ids(B), [])  # its old callers: revise is not open
 
     def test_open_date_followup_or_pending_wake_keeps_items(self):
         i = self.taken()
@@ -912,9 +963,15 @@ class ReleaseClosedTest(Base):
         with self.c:
             self.c.execute("INSERT INTO followups(session_id, kind, key, text, created_at) VALUES(?,?,?,?,?)",
                            (A, 'time', '2026-12-15T14:00:00Z', 'revisar', bus.now()))
-        self.assertIn(A, bus.item_alive_set(self.c))
+        self.assertIn(A, bus.release_keep_set(self.c))
         self.assertEqual(self.server_sweep({'other'}, 'zsh\n'), [])
         self.assertEqual(self.item(i)['holder'], A)
+        with self.c:  # take keeps the plain set: another session can still take the item of a closed holder
+            bus.touch(self.c, B)
+        self.cli('initiative', 'item', 'take', str(i), '--session', B)
+        self.assertEqual(self.item(i)['holder'], B)
+        with self.c:
+            self.c.execute("UPDATE initiative_items SET holder=? WHERE id=?", (A, i))
         with self.c:
             self.c.execute("UPDATE followups SET cancelled_at=? WHERE session_id=?", (bus.now(), A))
             # a met wait whose resume did not run yet (meet(resume=True) before wake)
@@ -923,7 +980,7 @@ class ReleaseClosedTest(Base):
         self.assertEqual(self.server_sweep({'other'}, 'zsh\n'), [])
         with self.c:
             self.c.execute("UPDATE waits SET woken_at=? WHERE session_id=?", (bus.now(), A))
-        self.assertNotIn(A, bus.item_alive_set(self.c))
+        self.assertNotIn(A, bus.release_keep_set(self.c))
         self.assertEqual(self.server_sweep({'other'}, 'zsh\n', cards={B}), [i])  # closed for good
 
     def test_resume_gives_the_items_back_in_their_state(self):
@@ -960,6 +1017,61 @@ class ReleaseClosedTest(Base):
         self.assertIn(f'Taken by another session while you were closed, leave them to it: #{i} uno (now {B[:8]}).', line)
         with self.c:
             self.assertEqual(bus.item_give_back(self.c, A), '')  # told once
+
+    def test_give_back_only_to_the_last_session_that_lost_the_item(self):
+        i = self.taken('uno')
+        self.end_hook()
+        self.age()
+        self.assertEqual(bus.item_release_sweep(self.c), [i])
+        with self.c:
+            bus.touch(self.c, B)
+        self.cli('initiative', 'item', 'take', str(i), '--session', B)
+        self.end_hook(B)
+        self.age(B)
+        self.assertEqual(bus.item_release_sweep(self.c), [i])  # B lost it too
+        with self.c:
+            self.assertEqual(bus.item_give_back(self.c, A), '')  # the item is B's to get back, not A's
+        self.assertEqual(self.item(i)['holder'], '')
+        with self.c:
+            self.assertIn(f'#{i} uno', bus.item_give_back(self.c, B))
+        self.assertEqual(self.item(i)['holder'], B)
+
+    def test_failed_wake_then_a_second_release_writes_no_second_note(self):
+        i = self.taken('uno')
+        self.end_hook()
+        self.age()
+        self.assertEqual(bus.item_release_sweep(self.c), [i])
+        self.assertEqual(len(self.notes()), 1)
+        with mock.patch.object(bus, 'take_wake_lease', return_value=True), \
+                mock.patch.object(bus, 'bus_machine', return_value=True), \
+                mock.patch.object(bus, 'fresh_wake', return_value=None), \
+                mock.patch.object(bus, '_wake_one', return_value=(False, 'claude did not start')):
+            self.assertEqual(bus.wake_one(self.c, A, []), (False, 'claude did not start'))
+        self.assertEqual(self.item(i)['holder'], A)  # given back before the resume, and the resume failed
+        self.assertEqual(bus.item_release_sweep(self.c), [i])
+        self.assertEqual(len(self.notes()), 1)  # the same items of the same session: no second note
+        bus.hook(json.dumps({'session_id': A, 'hook_event_name': 'SessionStart', 'cwd': self.tmp.name,
+                             'source': 'resume'}), host=bus.SERVER_LABEL, tmux='t', c=self.c)
+        self.assertEqual(self.item(i)['holder'], A)  # a resume that ran
+        self.end_hook()
+        self.age()
+        self.assertEqual(bus.item_release_sweep(self.c), [i])
+        self.assertEqual(len(self.notes()), 2)  # it ran and closed again: a new note
+
+    def test_hand_resume_line_goes_out_as_session_start_context(self):
+        i = self.taken('uno')
+        self.end_hook()
+        self.age()
+        bus.item_release_sweep(self.c)
+        raw = json.dumps({'session_id': A, 'hook_event_name': 'SessionStart', 'cwd': self.tmp.name, 'source': 'resume'})
+        bus.hook(raw, host=bus.SERVER_LABEL, tmux='t', c=self.c)
+        out = io.StringIO()
+        with mock.patch.object(bus.sys, 'stdout', out):
+            bus.hook_context(raw)
+            bus.hook_context(raw)  # one time
+        ctx = json.loads(out.getvalue())['hookSpecificOutput']
+        self.assertEqual(ctx['hookEventName'], 'SessionStart')
+        self.assertIn(f'#{i} uno', ctx['additionalContext'])
 
 
 class OldServerTest(Base):

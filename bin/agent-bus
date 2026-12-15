@@ -831,6 +831,7 @@ def dbd():
                 args = m.get("args") or []
                 hook(m.get("raw") or "", flag(args, "--host"), flag(args, "--tmux"), flag(args, "--pane"),
                      pre=m.get("pre"), at=m.get("at"), c=c)
+                ITEM_BACK_LINES.clear()  # a laptop hook: the outbox gets no answer; the line stays in the event
                 send({"ok": 1})
             elif op == "execute":
                 cur = c.execute(m["sql"], m.get("params") or [])
@@ -2195,7 +2196,7 @@ def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
                           (t, sid, "start", json.dumps({"source": p.get("source", "startup")})))
             if p.get("source") == "resume":  # a resume outside wake (the owner, «Reanudar»): its items come back too
                 try:
-                    item_give_back(c, sid)
+                    item_give_back(c, sid, started=True)  # main() prints its line as SessionStart context
                 except Exception as e:
                     log_line(f"item give-back {sid[:8]}: {type(e).__name__}: {e}")
             if host and runs_here(host):  # server session seen on server: its cwd is here
@@ -2727,10 +2728,11 @@ def shlex_quote(x):
     return shlex.quote(str(x))
 
 
-def polar_open_cards():
+def polar_open_cards(statuses=("pending", "shown")):
     """The Polar cards that wait for the owner (pending, shown), as rows of `polar list --status open`. Raises on
-    failure. Not `revise`: the owner already answered it («Pedir cambios» or a follow-up), so a wait on it is never
-    met (owner, 2026-11-24: «dicen esperando tarjeta, pero ya completé todas»)."""
+    failure. Not `revise` by default: the owner already answered it («Pedir cambios» or a follow-up), so a wait on it
+    is never met (owner, 2026-11-24: «dicen esperando tarjeta, pero ya completé todas»). The release rule passes
+    `statuses` with revise: the session still has to write the new card."""
     polar = polar_bin()
     r = subprocess.run([polar, "list", "--status", "open"], capture_output=True, text=True, timeout=20)
     if r.returncode != 0:
@@ -2741,7 +2743,7 @@ def polar_open_cards():
             row = json.loads(line)
         except Exception:
             continue
-        if isinstance(row, dict) and row.get("status") in ("pending", "shown") \
+        if isinstance(row, dict) and row.get("status") in statuses \
                 and re.fullmatch(r"[0-9a-f]{12}", str(row.get("id"))):
             out.append(row)
     return out
@@ -2753,10 +2755,11 @@ def polar_open_ids(sid):
 
 
 def polar_waiting_sids():
-    """Session ids (the first word of the requester) that have a Polar card waiting for the owner. The answer of such
-    a card resumes the session, or the last session of its chain (retarget_delivery). Raises on failure."""
+    """Session ids (the first word of the requester) that have an open Polar card: pending, shown or revise (the
+    release rule; server-tasks open_polar_requesters counts the same). The answer of such a card resumes the session,
+    or the last session of its chain (retarget_delivery). Raises on failure."""
     out = set()
-    for row in polar_open_cards():
+    for row in polar_open_cards(("pending", "shown", "revise")):
         words = (row.get("requester") or "").split()
         if words:
             out.add(words[0])
@@ -2957,6 +2960,10 @@ def session_alive(row):
 WAITING_SQL = """SELECT DISTINCT id FROM (WITH RECURSIVE w(id) AS (
   SELECT session_id FROM waits WHERE cancelled_at IS NULL AND woken_at IS NULL
   UNION SELECT session_id FROM followups WHERE delivered_at IS NULL AND cancelled_at IS NULL
+  UNION SELECT session_id FROM deliveries WHERE done_at IS NULL AND COALESCE(live_only, 0)=0
+  UNION SELECT e.session_id FROM events e WHERE e.type='refused-exit' AND e.at>=? AND NOT EXISTS (
+    SELECT 1 FROM events x WHERE x.session_id=e.session_id AND x.type IN ('refused-restart', 'start')
+    AND x.at>=e.at)
   UNION SELECT value FROM json_each(?)),
  d(id, n) AS (SELECT id, 0 FROM w WHERE id IS NOT NULL AND id!=''
   UNION SELECT (SELECT s.session_id FROM sessions s WHERE s.handoff_from=d.id ORDER BY s.started_at DESC LIMIT 1), d.n+1
@@ -2965,25 +2972,45 @@ SELECT id FROM d)"""
 
 
 def waiting_sids(c, cards=()):
-    """Sessions that something can still wake, and the sessions it resumes. A seed is a session with an open wait
-    (not cancelled, not woken: unmet, or met with its resume still to come), an open follow-up (not delivered, not
-    cancelled) or an id of `cards` (polar_waiting_sids). These are the rows the wake machinery reads (open_waits,
-    met_waits, the follow-up and card deliveries); a delivery resumes successor() of its session (retarget_delivery),
-    so every session on that path from a seed is in the set too. One query (a laptop reads the bus over the network).
-    A seed can have no parked_at: server-tasks /exit closes an idle session and its card or follow-up resumes it
-    later (meet(resume=True)); a fresh wake keeps the old id's cards and follow-ups (seen 2026-12-15)."""
-    try:
-        return {r["id"] for r in c.execute(WAITING_SQL, (json.dumps(sorted(cards or ())),)) if r["id"]}
-    except sqlite3.Error:  # a test or an old bus without the table
-        return set()
+    """Sessions that something can still wake, and the sessions it resumes: the release rule's «waiting». A seed is
+    a session with one of the rows below; a wake goes to successor() of its session (retarget_delivery, wake of an
+    old id), so every session on that path from a seed is in the set too. One query. An error raises: the caller
+    releases nothing.
+    Every path in this file that resumes or wakes a session, and what keeps the items:
+    - wake() / wake_one / fresh_wake / restart_stuck_place: a parked session with met waits: parked_at
+      (session_alive) and the wait (seed: not woken).
+    - _delivery_try (agent-bus deliver, Slack replies, initiative deliver, card answers, follow-up and date
+      deliveries): meet(resume=True) on a closed row: seed: a queued delivery (done_at NULL, not live_only; a
+      live_only one never resumes) and the wait it meets.
+    - follow-ups (followup add, time waits kept as dates): seed: the open follow-up.
+    - Polar cards (an answer or «Reanudar» of «Terminó sin informe» runs `agent-bus resume` or a delivery): seed:
+      `cards` (polar_waiting_sids: pending, shown, revise), under any id of the chain.
+    - `agent-bus resume`: meet(resume=True) and wake() at once: the row is parked before the sweep can see it.
+    - take_over / take_over_lost_one: ended_at with a `taken-over` event, then a met wait: item_release_due keeps a
+      taken-over row, and the wait is a seed.
+    - refused_restart_sweep: /exit (refused-exit) then a resume on a later pull: seed: a refused-exit with no
+      refused-restart or start after it (REFUSED_MAX_AGE).
+    - refused restart of the release desk (restart_desk): the same refused-exit seed.
+    - dead_sweep: only ends a row; nothing restarts it.
+    - the starter (starter_start): starts NEW sessions on free items; starter_close frees its own. No resume.
+    - /clear and handoff: a new id; item_holder_move gives it the items (lineage keeps the old id's).
+    - a resume by hand (`claude --resume`, Herdr): not known before it happens: inside ITEM_RELEASE_GRACE_S its
+      SessionStart clears ended_at; after it item_give_back gives the items back."""
+    q = c.execute(WAITING_SQL, (ago_s(REFUSED_MAX_AGE), json.dumps(sorted(cards or ()))))
+    return {r["id"] for r in q if r["id"]}
 
 
-def item_alive_set(c, cards=()):
-    """Sessions that hold their items: live or parked (session_alive), or waiting (waiting_sids). item_release_due
-    frees no item whose holder, or any session that goes on from it (lineage), is in this set."""
-    alive = {r["session_id"] for r in c.execute("SELECT session_id, parked_at, ended_at, last_seen FROM sessions")
-             if session_alive(r)}
-    return alive | waiting_sids(c, cards)
+def item_alive_set(c):
+    """Sessions that are live or parked (session_alive): take, the item lists and their «free» mark use it."""
+    return {r["session_id"] for r in c.execute("SELECT session_id, parked_at, ended_at, last_seen FROM sessions")
+            if session_alive(r)}
+
+
+def release_keep_set(c, cards=()):
+    """The release rule's set: item_alive_set and waiting_sids. item_release_due frees no item whose holder, or any
+    session that goes on from it (lineage), is in this set. Only the release rule uses it: a long-dead session with
+    a stale wait still loses its items to `take` (item_alive_set)."""
+    return item_alive_set(c) | waiting_sids(c, cards)
 
 
 def item_who(r, alive):
@@ -3285,18 +3312,18 @@ def item_release_probe():
     return runs
 
 
-def item_release_due(c, sid, runs=None, cards=()):
+def item_release_due(c, sid, runs=None, keep=None):
     """True when the session `sid` is closed for good: nothing can wake it or the task it went on as. False when
-    `sid` or any session that goes on from it (lineage: handoff, fresh wake, /clear) is in item_alive_set with the
-    Polar cards that wait for the owner (`cards`, polar_waiting_sids): live, parked, or waiting (waiting_sids: an open
-    wait, follow-up or card resumes it). Also False when the row of `sid` or of its last session (successor()) ended
-    less than ITEM_RELEASE_GRACE_S ago (a resume clears ended_at), when a take-over ended it (take_over,
+    `sid` or any session that goes on from it (lineage: handoff, fresh wake, /clear) is in `keep` (release_keep_set,
+    computed once by the caller; None: read it now): live, parked, or waiting (waiting_sids: an open wait, follow-up,
+    delivery, refused exit or card resumes it). Also False when the row of `sid` or of its last session (successor())
+    ended less than ITEM_RELEASE_GRACE_S ago (a resume clears ended_at), when a take-over ended it (take_over,
     take_over_lost_one: it moves to the server under the same id) or when `runs` (item_release_probe) sees its
     process. A text holder or an unknown id: False."""
     if not sid:
         return False
     before = ago_s(ITEM_RELEASE_GRACE_S)
-    if set(lineage(c, sid)) & item_alive_set(c, cards):
+    if set(lineage(c, sid)) & (release_keep_set(c) if keep is None else keep):
         return False
     for s in dict.fromkeys((sid, successor(c, sid))):
         r = c.execute("SELECT session_id, ended_at, parked_at, host, tmux FROM sessions WHERE session_id=?",
@@ -3331,6 +3358,8 @@ def item_release_closed(c, sid):
         done.append(r["id"])
         by_slug.setdefault(r["slug"], []).append(r)
     t = now()
+    if done and item_release_repeat(c, sid, done):
+        by_slug = {}  # a give-back whose wake failed: the note of the first release says it already
     for slug, its in by_slug.items():
         n = len(its)
         what = "; ".join(f"#{r['id']} {clip_text(r['title'] or '', 60)}" for r in its)
@@ -3343,16 +3372,34 @@ def item_release_closed(c, sid):
     return done
 
 
+def item_release_repeat(c, sid, ids):
+    """True when the last item-given-back of `sid` gave back all of `ids`, before a wake (not in a SessionStart:
+    `started`), and `sid` did not start after it: that wake failed (wake_one gives back before the resume, so the
+    line is in the wake text), and this release repeats the last one."""
+    g = c.execute("SELECT rowid AS r, data FROM events WHERE session_id=? AND type='item-given-back' "
+                  "ORDER BY rowid DESC LIMIT 1", (sid,)).fetchone()
+    if not g or c.execute("SELECT 1 FROM events WHERE session_id=? AND type='start' AND rowid>? LIMIT 1",
+                          (sid, g["r"])).fetchone():
+        return False
+    try:
+        d = json.loads(g["data"] or "{}")
+        return not d.get("started") and set(ids) <= {int(i) for i in d.get("items") or []}
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
 ITEM_BACK_BY = "session-resumed"  # updated_by of an item that item_give_back gave back
 ITEM_BACK_LINES = {}  # sid -> the wake text line of its last give-back in this process (with_date_tail takes it)
 
 
-def item_give_back(c, sid):
+def item_give_back(c, sid, started=False):
     """The session `sid` runs again (a wake, a resume under the same id): give back the items that item_release_closed
     freed from it and that nobody touched since (no holder, open, last written by ITEM_RELEASE_BY), each in its state
-    of then. An item that another session took stays with it. Reads the item-released events after the last
-    item-given-back; writes one item-given-back event. The caller holds the write. Returns the line for the wake text
-    ('' when nothing)."""
+    of then. Only when the newest item-released event that names the item is of `sid`: an item that a later holder
+    also lost is that holder's. An item that another session took stays with it. Reads the item-released events after
+    the last item-given-back; writes one item-given-back event (`started`: from SessionStart, the session runs; else
+    a wake that can still fail, item_release_repeat). The caller holds the write. Returns the line for the wake text
+    or the SessionStart context ('' when nothing)."""
     if not sid:
         return ""
     last = c.execute("SELECT MAX(rowid) AS r FROM events WHERE session_id=? AND type='item-given-back'",
@@ -3373,6 +3420,11 @@ def item_give_back(c, sid):
         r = c.execute("SELECT id, title, holder, state, updated_by FROM initiative_items WHERE id=?", (iid,)).fetchone()
         if not r:
             continue
+        last_rel = c.execute("SELECT e.session_id FROM events e WHERE e.type='item-released' AND EXISTS (SELECT 1 FROM "
+                             "json_each(e.data, '$.items') j WHERE j.value=?) ORDER BY e.rowid DESC LIMIT 1",
+                             (iid,)).fetchone()
+        if last_rel and last_rel["session_id"] != sid:  # another session held it later and lost it: not ours
+            continue
         if not r["holder"] and r["state"] == "open" and r["updated_by"] == ITEM_RELEASE_BY:
             try:
                 item_write(c, iid, ITEM_BACK_BY, guard=(["open"], ""), holder=sid,
@@ -3383,8 +3435,6 @@ def item_give_back(c, sid):
                 r = c.execute("SELECT id, title, holder, state FROM initiative_items WHERE id=?", (iid,)).fetchone()
         if r["holder"] and r["holder"] != sid and r["state"] not in ("done", "dropped"):
             taken.append(r)
-    event(c, sid, "item-given-back", {"items": [r["id"] for r in back],
-                                      "taken": {str(r["id"]): r["holder"] for r in taken}})
     parts = []
     if back:
         parts.append("Items given back to you (the bus freed them while you were closed): "
@@ -3394,6 +3444,8 @@ def item_give_back(c, sid):
                      + "; ".join(f"#{r['id']} {clip_text(r['title'] or '', 60)} (now {r['holder'][:8]})"
                                  for r in taken) + ".")
     line = " ".join(parts)
+    event(c, sid, "item-given-back", {"items": [r["id"] for r in back], "started": bool(started),
+                                      "taken": {str(r["id"]): r["holder"] for r in taken}, "line": line})
     if line:
         ITEM_BACK_LINES[sid] = line
     return line
@@ -3407,9 +3459,9 @@ def item_release_cards():
 def item_release_sweep(c, probe=None, cards=None):
     """The one path that frees items: release the items of every closed session (item_release_due). SessionEnd and
     dead_sweep only set ended_at; this sweep (each the server pull) waits ITEM_RELEASE_GRACE_S, so a resume under the
-    same id or a /clear's new id comes first. One read when nothing is due; Polar (`cards`, item_release_cards) only
-    when a holder is a candidate, tmux and ps only for a due the server row. Polar does not answer: no release in
-    this run (the error goes to the caller's log). Returns the released ids."""
+    same id or a /clear's new id comes first. One read when nothing is due. The keep set is read once; Polar
+    (`cards`, item_release_cards) only when a holder passed every other check, tmux and ps only for a due the server
+    row. Polar does not answer: no release in this run, one log line an hour. Returns the released ids."""
     try:
         holders = [r["holder"] for r in c.execute(
             """SELECT DISTINCT i.holder FROM initiative_items i JOIN sessions s ON s.session_id=i.holder
@@ -3419,10 +3471,22 @@ def item_release_sweep(c, probe=None, cards=None):
         return []
     if not holders:
         return []
-    out, runs = [], (probe or item_release_probe)()
-    cards = item_release_cards() if cards is None else cards
-    for h in holders:
-        if item_release_due(c, h, runs, cards):
+    keep, runs = release_keep_set(c), (probe or item_release_probe)()
+    due = [h for h in holders if item_release_due(c, h, runs, keep)]
+    if not due:
+        return []
+    if cards is None:
+        try:
+            cards = item_release_cards()
+        except Exception as e:
+            sweep_log_once("item-release:polar", "item-release", "skip", "polar not read", repeat=3600,
+                           error=str(e)[:120], holders=len(due))
+            return []
+    if cards:
+        keep = waiting_sids(c, cards)  # the seeds again, with the cards: one more read
+    out = []
+    for h in due:
+        if not set(lineage(c, h)) & keep:
             with c:
                 out += item_release_closed(c, h)
     return out
@@ -12639,6 +12703,18 @@ def cli(argv):
         sys.exit(__doc__)
 
 
+def hook_context(raw):
+    """After a SessionStart hook in this process (a the server or agent-machine session; a laptop hook goes to the
+    outbox and gets no answer): the item_give_back line goes to the model as additionalContext, the hook's own
+    output channel. Prints nothing else."""
+    p = json.loads(raw)
+    line = ITEM_BACK_LINES.pop(p.get("session_id") or "", "") if p.get("hook_event_name") == "SessionStart" else ""
+    if line:
+        sys.stdout.write(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                                            "additionalContext": clip_text(line, 600)}}))
+        sys.stdout.flush()
+
+
 def main():
     if sys.argv[1:2] == ["hook"] and bus_role() == "client":
         try:
@@ -12650,6 +12726,7 @@ def main():
         try:
             raw = sys.stdin.read()
             hook(raw, flag(sys.argv[2:], "--host"), flag(sys.argv[2:], "--tmux"), flag(sys.argv[2:], "--pane"))
+            hook_context(raw)
         except BaseException:
             pass
         os._exit(0)
