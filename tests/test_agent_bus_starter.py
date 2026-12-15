@@ -601,8 +601,8 @@ class PromptTest(Base):
     def test_large_lane_prompt_has_design_page_sentence(self):
         self.add('alpha', 'Big flow', lane='large')
         self.tick()
-        self.assertIn('This is large work: publish the design page first, send its card, build as a draft PR, and '
-                      'never merge before the owner approves the page', self.spawns[0]['text'])
+        self.assertIn('This is large work: put the design page on one decision card first, build as a draft PR, and '
+                      'never merge before the owner approves the card', self.spawns[0]['text'])
 
     def test_start_dir_is_work_default(self):
         self.add('alpha', 'a1')

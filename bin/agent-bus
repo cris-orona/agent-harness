@@ -3484,8 +3484,8 @@ def starter_prompt(ini, it):
              f"If it needs a person or the owner, write the wait on the item with `agent-bus initiative item wait {iid} "
              f"--on \"<who>\" --kind person|owner` and take the next free item (`agent-bus initiative item take <id>`)."]
     if it.get("lane") == "large":
-        lines.append("This is large work: publish the design page first, send its card, build as a draft PR, and "
-                     "never merge before the owner approves the page.")
+        lines.append("This is large work: put the design page on one decision card first, build as a draft PR, "
+                     "and never merge before the owner approves the card.")
     lines.append("Finish with one `polar report` in Spanish; line 1 is `Resultado:`.")
     return "\n".join(lines)
 
