@@ -69,6 +69,9 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus meet task <taskid> --summary TEXT --session ID --add   (Polar task for a parked session; then wake)
   agent-bus handoff --note-file - [--about "<line>"] [--allow-dirty]   (long session: continue as a NEW session from the note)
   agent-bus waits [--open] | unpark SESSION | note [SESSION]
+  agent-bus harness-sync [--json]   (laptop only: fast-forward the harness repo to origin main and install it with sync.py;
+      never forced. The laptop pull starts it when the server reports a new harness commit. Result ok | updated |
+      not_main | dirty | fetch_failed | not_ff | ahead | conflict | apply_failed; shown in `agent-bus machines`)
   A session that stops at a Claude Code question before its input box («Resume this conversation?», the folder
       trust question): the bus presses no key; the owner gets one Polar card. A message for a live session with no
       free input box stays queued and is typed when the box is free; the router gets one note after 30 min.
@@ -9379,6 +9382,255 @@ def laptop_heartbeat(c, agents=None):
                   "seen=excluded.seen, data=excluded.data", (t, json.dumps(data)))
 
 
+HARNESS_FOLLOW_EVERY_S = 60   # s between two looks of the laptop pull at the server commit
+HARNESS_SYNC_RETRY_S = 300    # s before a run that did not end ok or updated is tried again for the same commit
+HARNESS_SYNC_STATE = "harness-sync.json"
+HARNESS_SYNC_GOOD = ("ok", "updated")
+HARNESS_SYNC_QUIET = ("fetch_failed", "not_main", "dirty", "not_ff", "ahead", "apply_failed")  # alarm log only
+HARNESS_SYNC_TEXT = {
+    "fetch_failed": "no se pudo leer main del servidor",
+    "not_main": "el repo del arnés no está en main",
+    "dirty": "el repo del arnés tiene cambios sin guardar",
+    "not_ff": "main local no se puede avanzar sin mezcla",
+    "ahead": "main local tiene commits que no están en el servidor",
+    "apply_failed": "sync.py apply falló",
+}
+
+
+def harness_sync_state():
+    """The last outcome of `harness-sync` ({} when there is none)."""
+    try:
+        with open(os.path.join(client_dir(), HARNESS_SYNC_STATE)) as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def harness_sync_save(d):
+    """Write the outcome in one move. Never raises."""
+    try:
+        os.makedirs(client_dir(), exist_ok=True)
+        path = os.path.join(client_dir(), HARNESS_SYNC_STATE)
+        with open(path + ".tmp", "w") as fh:
+            json.dump(d, fh, ensure_ascii=False)
+        os.replace(path + ".tmp", path)
+    except Exception:
+        pass
+
+
+def harness_server_commit(c):
+    """The harness commit the server reports in its machines row (40 hex), or None."""
+    r = c.execute("SELECT data FROM machines WHERE name=?", (SERVER_TICK_NAME,)).fetchone()
+    h = (json.loads(r["data"] or "{}") or {}).get("harness") if r else None
+    v = h.get("commit") if isinstance(h, dict) else None
+    return v if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{40}", v) else None
+
+
+def start_harness_sync(target):
+    """Start `agent-bus harness-sync` in the background unless one runs now (as kick_flush). No git or ssh here:
+    the child does it. True when started."""
+    fd = _lock("harness-sync.lock", wait=0)
+    if fd is None:
+        return False
+    _unlock(fd)
+    try:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "harness-sync", "--quiet", "--target", target],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return True
+    except OSError:
+        return False
+
+
+def harness_follow(c):
+    """Laptop pull step: when the server reports a harness commit this laptop has not followed (or the last run
+    failed and is older than HARNESS_SYNC_RETRY_S), start `harness-sync` in the background. One look each
+    HARNESS_FOLLOW_EVERY_S. Only one bus read; no git, no ssh. Never raises. True when a run was started."""
+    try:
+        if bus_role() != "client" or machine_label():
+            return False
+        stamp = os.path.join(client_dir(), "harness-follow.stamp")
+        try:
+            if time.time() - os.path.getmtime(stamp) < HARNESS_FOLLOW_EVERY_S:
+                return False
+        except OSError:
+            pass
+        os.makedirs(client_dir(), exist_ok=True)
+        with open(stamp, "a"):
+            os.utime(stamp, None)
+        target = harness_server_commit(c)
+        if not target:
+            return False
+        st = harness_sync_state()
+        if target == st.get("target") and (st.get("result") in HARNESS_SYNC_GOOD or
+                                           time.time() - _ts_epoch(st.get("at")) < HARNESS_SYNC_RETRY_S):
+            return False
+        return start_harness_sync(target)
+    except Exception:  # BusOffline too: heartbeat, the first step, already says the bus is away
+        return False
+
+
+def _hs_run(repo, args, env, timeout=60):
+    """One command; (exit code, output). A timeout or a missing program is (124, text)."""
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env, cwd=repo)
+        return r.returncode, ((r.stdout or "") + (r.stderr or "")).strip()
+    except Exception as e:
+        return 124, f"{type(e).__name__}: {e}"
+
+
+def harness_sync_run(target=None):
+    """Bring the laptop's harness repo to origin/main and install it. One dict (result, detail, files, before, after):
+    ok | updated | not_main | dirty | fetch_failed | not_ff | ahead | conflict | apply_failed. Installs only what is on
+    origin main, only when every target is free of local drift; `apply` is never forced and `adopt` never runs."""
+    repo = os.environ.get("AGENT_HARNESS_REPO") or os.path.expanduser("~/agent-harness")
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_SSH_COMMAND=os.environ.get("GIT_SSH_COMMAND") or
+               "ssh -o BatchMode=yes -o ConnectTimeout=10")
+
+    def git(*a, timeout=60):
+        return _hs_run(repo, ["git", "-C", repo] + list(a), env, timeout)
+
+    def head():
+        rc, out = git("rev-parse", "HEAD", timeout=10)
+        return out if rc == 0 and re.fullmatch(r"[0-9a-f]{40}", out) else None
+
+    before = head()
+    res = {"at": now(), "target": target, "before": before, "after": before, "result": "", "detail": "", "files": []}
+
+    def done(result, detail="", files=None):
+        res.update(result=result, detail=detail[:300], files=files or [], after=head() or before)
+        return res
+
+    if before is None:
+        return done("not_main", "no git repo at " + repo)
+    rc, br = git("rev-parse", "--abbrev-ref", "HEAD", timeout=10)
+    if br != "main":
+        return done("not_main", "branch " + (br or "?"))
+    rc, out = git("status", "--porcelain", "--untracked-files=no", timeout=30)
+    if rc != 0 or out:
+        return done("dirty", out[:200] if out else "git status failed")
+    rc, out = git("fetch", "--quiet", "origin", "main")
+    if rc != 0:
+        return done("fetch_failed", out)
+    rc, out = git("merge", "--ff-only", "--quiet", "origin/main")
+    if rc != 0:
+        return done("not_ff", out)
+    rc, remote = git("rev-parse", "origin/main", timeout=10)
+    if head() != remote:
+        return done("ahead", "local main is ahead of origin/main")
+    sync = [sys.executable, os.path.join(repo, "scripts/sync.py")]
+
+    def sync_json(mode):
+        rc, out = _hs_run(repo, sync + [mode], env, 120)
+        try:
+            return rc, json.loads(out)
+        except ValueError:
+            return rc, {"error_type": "BadOutput", "message": out[:200]}
+
+    rc, chk = sync_json("check")
+    try:
+        states = {f["target"]: f["state"] for f in chk["files"]}
+    except (KeyError, TypeError):
+        return done("apply_failed", "sync.py check: " + str(chk.get("message") or chk)[:200])
+    bad = sorted(t for t, st in states.items() if st == "conflict")
+    if bad:
+        return done("conflict", ", ".join(bad), bad)
+    todo = sorted(t for t, st in states.items() if st != "matching")
+    if not todo:
+        return done("ok")
+    rc, ap = sync_json("apply")
+    if rc != 0 or not ap.get("ok"):
+        return done("apply_failed", str(ap.get("message") or ap.get("files") or ap)[:200], todo)
+    return done("updated", "", sorted(ap.get("updated") or todo))
+
+
+def harness_sync_notify(res, prev):
+    """Tell the owner only what he must act on (once for each commit and cause, kept in `alarmed`). conflict and a
+    changed launchd job: a push alarm. The other failures: the alarm log only, visible in `agent-bus machines`.
+    harness-alarm itself repeats a key after 60 min, so the once-rule is kept here. Never raises."""
+    try:
+        alarmed = dict((prev or {}).get("alarmed") or {})
+        tgt = (res.get("target") or res.get("after") or "")[:12]
+        jobs = sorted(f for f in res.get("files") or [] if "Library/LaunchAgents/" in f) if res["result"] == "updated" else []
+        items = []
+        if res["result"] == "conflict":
+            items.append(("conflict", "arnés: cambios locales en la laptop impiden instalar",
+                          "Archivos con cambios locales: %s. Corre: python3 ~/agent-harness/scripts/sync.py check" %
+                          ", ".join(res["files"][:5]), False))
+        elif res["result"] in HARNESS_SYNC_QUIET:
+            items.append((res["result"], "arnés: la laptop no se sincroniza (" + res["result"] + ")",
+                          HARNESS_SYNC_TEXT[res["result"]] + ". " + res.get("detail", ""), True))
+        if jobs:
+            labels = ", ".join(os.path.basename(f)[:-6] if f.endswith(".plist") else os.path.basename(f) for f in jobs)
+            items.append(("launchd", "arnés: recarga el job " + labels,
+                          "El arnés cambió la definición de %s. El job corre la anterior hasta que lo recargues." % labels, False))
+        for cause, title, text, quiet in items:
+            key = f"agent-bus:harness-sync:{cause}:{tgt}"
+            if key not in alarmed and harness_alarm(key, title, text, log_only=quiet):
+                alarmed[key] = res["at"]
+        res["alarmed"] = dict(sorted(alarmed.items(), key=lambda kv: kv[1])[-20:])
+    except Exception:
+        res["alarmed"] = (prev or {}).get("alarmed") or {}
+
+
+def harness_sync_row(res):
+    """Write the outcome into the laptop's machines row at once (the 300 s harness_version cache would show the old
+    commit). Best effort: a bus that is away changes nothing."""
+    try:
+        c = connect()
+        r = c.execute("SELECT data FROM machines WHERE name='laptop'").fetchone()
+        if not r:
+            return
+        d = json.loads(r["data"] or "{}")
+        d = d if isinstance(d, dict) else {}
+        d["harness"] = harness_version(None)
+        d["harness_sync"] = {"result": res["result"], "at": res["at"], "target": res.get("target"),
+                             "commit": res.get("after"), "files": len(res.get("files") or [])}
+        with c:
+            c.execute("UPDATE machines SET data=? WHERE name='laptop'", (json.dumps(d),))
+    except Exception:
+        pass
+
+
+def harness_sync_cli(args):
+    """`agent-bus harness-sync [--json] [--quiet] [--target SHA]`: laptop only. Exit 0 for ok and updated, 1 for the
+    rest, 2 when a run is going already."""
+    if bus_role() != "client" or machine_label():
+        print("agent-bus harness-sync: laptop only; this machine does not install the harness by itself.")
+        return 0
+    fd = _lock("harness-sync.lock", wait=0)
+    if fd is None:
+        if "--quiet" not in args:
+            print("a harness-sync runs already")
+        return 2
+    try:
+        target = flag(args, "--target")
+        target = target if target and re.fullmatch(r"[0-9a-f]{40}", target) else None
+        prev = harness_sync_state()
+        res = harness_sync_run(target)
+        res["server_commit"] = target
+        res["matches_server"] = (res["after"] == target) if target else None
+        harness_sync_notify(res, prev)
+        harness_sync_save(res)
+        if res["result"] != "ok" or res["before"] != res["after"]:
+            try:
+                with open(os.path.join(client_dir(), "harness-sync.log"), "a") as fh:
+                    fh.write(f"{res['at']} {res['result']} {(res['before'] or '-')[:7]}->{(res['after'] or '-')[:7]} "
+                             f"{' '.join(res['files'][:8])} {res['detail']}".rstrip() + "\n")
+            except OSError:
+                pass
+        harness_sync_row(res)
+    finally:
+        _unlock(fd)
+    if "--json" in args:
+        print(json.dumps({k: v for k, v in res.items() if k != "alarmed"}, ensure_ascii=False))
+    elif "--quiet" not in args:
+        print(f"harness-sync {res['result']} {(res['before'] or '-')[:7]}->{(res['after'] or '-')[:7]}"
+              + (" " + ", ".join(res["files"][:8]) if res["files"] else "") + (" " + res["detail"] if res["detail"] else ""))
+    return 0 if res["result"] in HARNESS_SYNC_GOOD else 1
+
+
 def laptop_present_for_s(c):
     """Seconds the laptop has been present since its last return, or None when it is away (no heartbeat for
     LAPTOP_AWAY_S). No heartbeat row at all (old laptop code) counts as present for a long time: today's rule."""
@@ -9444,7 +9696,8 @@ def machine_versions(c):
             d = {}
         h = d.get("harness") if isinstance(d, dict) else None
         h = h if isinstance(h, dict) else {}
-        rows.append({"name": r["name"], "seen": r["seen"], "away": bool(not r["seen"] or r["seen"] < ago_s(LAPTOP_AWAY_S)),
+        sy = d.get("harness_sync") if isinstance(d, dict) else None
+        rows.append({"name": r["name"], "seen": r["seen"], "sync": sy if isinstance(sy, dict) else None, "away": bool(not r["seen"] or r["seen"] < ago_s(LAPTOP_AWAY_S)),
                      "commit": h.get("commit"), "bus": h.get("bus"), "repo_bus": h.get("repo_bus"), "at": h.get("at"),
                      "installed_matches_repo": (h["bus"] == h["repo_bus"]) if h.get("bus") and h.get("repo_bus") else None})
     rows.sort(key=lambda m: (m["name"] != SERVER_TICK_NAME, m["name"]))
@@ -9454,19 +9707,26 @@ def machine_versions(c):
     return rows
 
 
+def _age_text(ts):
+    """«5m ago» for a bus timestamp; «-» when there is none."""
+    if not ts:
+        return "-"
+    n = max(0, int(time.time() - _ts_epoch(ts)))
+    return f"{n}s ago" if n < 90 else f"{n // 60}m ago" if n < 5400 else f"{n // 3600}h ago" if n < 172800 else f"{n // 86400}d ago"
+
+
 def machines_text(rows):
     out = []
     for m in rows:
-        age = "-"
-        if m["seen"]:
-            n = max(0, int(time.time() - _ts_epoch(m["seen"])))
-            age = f"{n}s ago" if n < 90 else f"{n // 60}m ago" if n < 5400 else f"{n // 3600}h ago" if n < 172800 else f"{n // 86400}d ago"
+        age = _age_text(m["seen"])
+        sy = m.get("sync")
+        sync = f"{sy.get('result') or '?'} {_age_text(sy.get('at'))}" if sy else "-"
         m2 = {"machine": m["name"], "seen": age + (" (away)" if m["away"] else ""),
               "commit": (m["commit"] or "-")[:7], "bus": (m["bus"] or "-")[:7],
               "installed": {True: "= repo", False: "differs from repo", None: "-"}[m["installed_matches_repo"]],
-              "vs server": {True: "same", False: "different", None: "-"}[m["same_as_server"]]}
+              "vs server": {True: "same", False: "different", None: "-"}[m["same_as_server"]], "sync": sync}
         out.append(m2)
-    return table(out, ["machine", "seen", "commit", "bus", "installed", "vs server"])
+    return table(out, ["machine", "seen", "commit", "bus", "installed", "vs server", "sync"])
 
 
 def laptop_away(c, after=None):
@@ -10980,7 +11240,8 @@ def pull(c, max_n=5, budget=60.0):
             clear_taken_over_markers(c)
             for sid in reap_taken_over(c, agents=agents):
                 out.append(f"closed laptop copy of {sid[:8]}: {SERVER_LABEL} took it over")
-        for step in (lambda: laptop_heartbeat(c, agents), reap, lambda: stage_idle(c, agents=agents)):
+        for step in (lambda: laptop_heartbeat(c, agents), reap, lambda: stage_idle(c, agents=agents),
+                     lambda: harness_follow(c)):
             try:  # one failing step does not stop the others
                 step()
             except BusOffline:
@@ -12756,6 +13017,8 @@ def main():
         sys.exit(__doc__)
     if sys.argv[1] == "dbd" and bus_role() != "client":
         sys.exit(dbd())
+    if sys.argv[1] == "harness-sync":  # git and files of this machine: no bus link until the row update
+        sys.exit(harness_sync_cli(sys.argv[2:]))
     if sys.argv[1] == "trust":  # a file edit on this machine: no bus link
         print(trust_folder(sys.argv[2] if len(sys.argv) > 2 else "", imports="--imports" in sys.argv[3:]))
         return

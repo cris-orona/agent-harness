@@ -7,6 +7,7 @@ os.environ['AGENT_BUS_ROLE'] = 'local'
 os.environ['AGENT_BUS_BIN'] = str(Path(__file__).resolve().parents[1] / "bin/agent-bus")
 DEFAULT_DB = os.path.join(tempfile.mkdtemp(prefix='bus-test-'), 'bus.db')
 os.environ.setdefault('AGENT_BUS_DB', DEFAULT_DB)
+os.environ.setdefault('AGENT_BUS_CLIENT_DIR', os.path.join(os.path.dirname(DEFAULT_DB), 'client'))  # never the real laptop state (follow stamp, harness-sync)
 os.environ.setdefault('AGENT_BUS_PARKED_DIR', os.path.join(os.path.dirname(DEFAULT_DB), 'parked'))
 os.environ.setdefault('AGENT_BUS_INBOX', os.path.join(os.path.dirname(DEFAULT_DB), 'inbox.md'))  # never the router's
 os.environ.setdefault('HERDR_DELIVER_BIN', '/usr/bin/false')  # a test that types must use its own fake

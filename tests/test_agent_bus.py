@@ -6327,26 +6327,28 @@ class PullClientRoleStepsTest(BusBase):
         for name, f in (('laptop_heartbeat', lambda c, *a: self.calls.append('heartbeat')),
                         ('reap_taken_over', lambda c, *a, **k: self.calls.append('reap') or [A]),
                         ('stage_idle', lambda c, *a, **k: self.calls.append('idle') or []),
+                        ('harness_follow', lambda c, *a, **k: self.calls.append('follow') or False),
                         ('apply_done_journal', lambda c: set())):
             p = mock.patch.object(bus, name, f)
             p.start()
             self.addCleanup(p.stop)
 
-    def test_client_pull_runs_the_three_steps_in_order(self):
+    def test_client_pull_runs_the_four_steps_in_order(self):
         out = bus.pull(self.c)
-        self.assertEqual(self.calls, ['heartbeat', 'reap', 'idle'])
+        self.assertEqual(self.calls, ['heartbeat', 'reap', 'idle', 'follow'])
         self.assertEqual(out, [f'closed laptop copy of {A[:8]}: server took it over'])
 
     def test_a_failing_step_does_not_stop_pull(self):
         with mock.patch.object(bus, 'stage_idle', side_effect=RuntimeError('x')):
             self.assertEqual(len(bus.pull(self.c)), 1)
+        self.assertEqual(self.calls[-1], 'follow')  # the step after the failing one still ran
 
     def test_a_bad_herdr_answer_still_runs_the_steps(self):
         for answer in ([], {'agents': 'x'}, {'agents': [1, None]}):
             self.calls.clear()
             with mock.patch.object(bus, 'herdr_json', lambda *a: answer):
                 bus.pull(self.c)
-            self.assertEqual(self.calls, ['heartbeat', 'reap', 'idle'], answer)
+            self.assertEqual(self.calls, ['heartbeat', 'reap', 'idle', 'follow'], answer)
 
     def test_other_roles_skip_the_steps(self):
         for role in ('server', 'local'):

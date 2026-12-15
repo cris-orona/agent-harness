@@ -140,6 +140,19 @@ class Machines(unittest.TestCase):
         txt = bus.machines_text(bus.machine_versions(self.c))
         self.assertIn("laptop", txt)
 
+    def test_sync_column(self):
+        h = {"bus": "a" * 40, "commit": "b" * 40, "repo_bus": "a" * 40, "at": bus.now()}
+        self.put(bus.SERVER_TICK_NAME, h)
+        self.put("laptop", h)
+        self.assertIsNone(bus.machine_versions(self.c)[1]["sync"])  # an old row
+        self.assertIn("sync", self.run_cli().splitlines()[0])
+        with self.c:
+            self.c.execute("UPDATE machines SET data=? WHERE name='laptop'", (json.dumps(
+                {"harness": h, "harness_sync": {"result": "conflict", "at": bus.ago_s(600), "commit": "b" * 40}}),))
+        self.assertEqual(bus.machine_versions(self.c)[1]["sync"]["result"], "conflict")
+        self.assertIn("conflict 10m ago", self.run_cli())
+        self.assertEqual(json.loads(self.run_cli("--json"))[1]["sync"]["result"], "conflict")
+
     def run_cli(self, *args):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
