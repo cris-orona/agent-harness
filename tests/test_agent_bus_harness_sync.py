@@ -18,6 +18,8 @@ import json, os, sys
 p = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "STUB.json")
 s = json.load(open(p))
 mode = sys.argv[1]
+if s.get("warn"):
+    sys.stderr.write("warning: something on stderr\n")
 open(p + ".calls", "a").write(mode + "\n")
 if mode == "check":
     print(json.dumps({"mode": "check", "files": [{"target": t, "state": st} for t, st in s["states"].items()],
@@ -194,6 +196,13 @@ class Run(Base):
         self.assertFalse(self.alarms[0][1])
         self.assertIn("com.x.job", self.alarms[0][2])
 
+    def test_stderr_text_does_not_break_the_json(self):
+        self.stub({"/h/a": "managed_update"}, warn=True)
+        self.assertEqual(json.loads(self.run_cli("--json")[1])["result"], "updated")
+        self.assertEqual(self.calls(), ["check", "apply"])
+        self.stub({"/h/a": "matching"}, warn=True)
+        self.assertEqual(json.loads(self.run_cli("--json")[1])["result"], "ok")
+
     def test_lock_busy(self):
         fd = bus._lock("harness-sync.lock", wait=0)
         self.addCleanup(bus._unlock, fd)
@@ -270,6 +279,33 @@ class Follow(Base):
         self.forget_stamp()
         with mock.patch.object(bus, "harness_server_commit", side_effect=bus.BusOffline("x")):
             self.assertFalse(self.follow())
+
+
+class Summary(Base):
+    def row(self):
+        r = self.c.execute("SELECT data FROM machines WHERE name='laptop'").fetchone()
+        return json.loads(r["data"]) if r else None
+
+    def test_summary_none_without_a_result(self):
+        self.assertIsNone(bus.harness_sync_summary({}))
+        self.assertIsNone(bus.harness_sync_summary({"at": bus.now()}))
+        self.assertIsNone(bus.harness_sync_summary(None))
+        self.assertEqual(bus.harness_sync_summary({"result": "ok", "at": "t", "after": "c", "files": ["a"]})["files"], 1)
+
+    def test_heartbeat_carries_the_file_summary(self):
+        with mock.patch.dict(os.environ, {"AGENT_BUS_ROLE": "local", "AGENT_BUS_DB": os.path.join(self.tmp.name, "bus.db")}):
+            self.c = bus.connect()
+            bus.laptop_heartbeat(self.c, agents=[])
+            self.assertNotIn("harness_sync", self.row())  # no file: no key
+            bus.harness_sync_save({"result": "conflict", "at": bus.now(), "target": "t" * 40, "after": "c" * 40,
+                                   "files": ["/h/a", "/h/b"]})
+            bus.laptop_heartbeat(self.c, agents=[])
+            self.assertEqual(self.row()["harness_sync"]["result"], "conflict")
+            self.assertEqual(self.row()["harness_sync"]["files"], 2)
+            bus.harness_sync_save({"result": "ok", "at": bus.now(), "after": "d" * 40, "files": []})
+            bus.laptop_heartbeat(self.c)  # replaces the older value
+            self.assertEqual(self.row()["harness_sync"]["result"], "ok")
+            self.assertEqual(self.row()["harness_sync"]["commit"], "d" * 40)
 
 
 class Start(Base):

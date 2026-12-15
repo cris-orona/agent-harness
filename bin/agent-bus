@@ -9375,6 +9375,9 @@ def laptop_heartbeat(c, agents=None):
     data = dict(old)
     data["present_since"] = since
     data["harness"] = harness_version(old.get("harness"))
+    sy = harness_sync_summary(harness_sync_state())  # the file is the source: a row write that was lost heals here
+    if sy:
+        data["harness_sync"] = sy
     if agents is not None:
         data.update({"at": t, "status": st})
     with c:  # no agent list (a heartbeat during a long wake): the last status stays
@@ -9405,6 +9408,15 @@ def harness_sync_state():
         return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def harness_sync_summary(res):
+    """The part of an outcome that goes into the laptop's machines row (data.harness_sync); None when there is none."""
+    if not isinstance(res, dict) or not res.get("result"):
+        return None
+    files = res.get("files")
+    return {"result": res["result"], "at": res.get("at"), "target": res.get("target"), "commit": res.get("after"),
+            "files": len(files) if isinstance(files, list) else 0}
 
 
 def harness_sync_save(d):
@@ -9522,11 +9534,16 @@ def harness_sync_run(target=None):
     sync = [sys.executable, os.path.join(repo, "scripts/sync.py")]
 
     def sync_json(mode):
-        rc, out = _hs_run(repo, sync + [mode], env, 120)
+        try:  # the JSON is on stdout; a warning on stderr must not break the read
+            r = subprocess.run(sync + [mode], capture_output=True, text=True, timeout=120, env=env, cwd=repo)
+            rc, out, err = r.returncode, r.stdout or "", r.stderr or ""
+        except Exception as e:
+            return 124, {"error_type": type(e).__name__, "message": str(e)[:200]}
         try:
-            return rc, json.loads(out)
+            d = json.loads(out)
+            return rc, d if isinstance(d, dict) else {"error_type": "BadOutput", "message": out[:200]}
         except ValueError:
-            return rc, {"error_type": "BadOutput", "message": out[:200]}
+            return rc, {"error_type": "BadOutput", "message": (out + err).strip()[:200]}
 
     rc, chk = sync_json("check")
     try:
@@ -9585,8 +9602,7 @@ def harness_sync_row(res):
         d = json.loads(r["data"] or "{}")
         d = d if isinstance(d, dict) else {}
         d["harness"] = harness_version(None)
-        d["harness_sync"] = {"result": res["result"], "at": res["at"], "target": res.get("target"),
-                             "commit": res.get("after"), "files": len(res.get("files") or [])}
+        d["harness_sync"] = harness_sync_summary(res)
         with c:
             c.execute("UPDATE machines SET data=? WHERE name='laptop'", (json.dumps(d),))
     except Exception:
