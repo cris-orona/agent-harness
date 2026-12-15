@@ -926,6 +926,45 @@ class ReleaseClosedTest(Base):
         polar.assert_not_called()
         self.assertEqual(self.item(i)['holder'], A)
 
+    def test_wake_during_the_polar_read_releases_nothing(self):
+        i = self.taken()
+        self.end_hook()
+        self.age()
+
+        def polar_and_a_wake():  # a delivery resumes A while Polar answers: woken_at and ended_at in one write
+            with self.c:
+                self.c.execute('UPDATE sessions SET ended_at=NULL, last_seen=? WHERE session_id=?', (bus.now(), A))
+            return set()
+        with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'server'}), \
+                mock.patch.object(bus, 'item_release_probe', return_value=lambda r: False), \
+                mock.patch.object(bus, 'polar_waiting_sids', side_effect=polar_and_a_wake):
+            self.assertEqual(bus.item_release_sweep(self.c), [])
+        self.assertEqual(self.item(i)['holder'], A)
+        self.assertEqual(self.notes(), [])
+
+    def test_bus_error_logs_once_an_hour_and_releases_nothing(self):
+        i = self.taken()
+        self.end_hook()
+        self.age()
+        with mock.patch.object(bus, 'waiting_sids', side_effect=bus.sqlite3.OperationalError('no such table: x')), \
+                mock.patch.object(bus, 'sweep_log_once') as log:
+            self.assertEqual(bus.item_release_sweep(self.c), [])
+        self.assertEqual(log.call_args.args[:4], ('item-release:db', 'item-release', 'skip', 'bus not read'))
+        self.assertEqual(log.call_args.kwargs['repeat'], 3600)
+        self.assertEqual(self.item(i)['holder'], A)
+
+    def test_start_adds_the_indexes_to_an_existing_bus(self):
+        with self.c:
+            for x in ('events_refused_exit', 'events_restart', 'sessions_handoff'):
+                self.c.execute(f'DROP INDEX {x}')
+        c2 = bus.connect()
+        names = {r[0] for r in c2.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        plan = ' '.join(str(tuple(r)) for r in c2.execute('EXPLAIN QUERY PLAN ' + bus.WAITING_SQL, ('', '[]')))
+        c2.close()
+        self.assertLessEqual({'events_refused_exit', 'events_restart', 'sessions_handoff'}, names)
+        self.assertIn('events_refused_exit', plan)
+        self.assertIn('events_restart', plan)
+
     def test_queued_delivery_or_refused_exit_keeps_items(self):
         # _delivery_try resumes successor() of the delivery's session; refused_restart_sweep resumes after its /exit
         i = self.taken()
@@ -1035,6 +1074,22 @@ class ReleaseClosedTest(Base):
         with self.c:
             self.assertIn(f'#{i} uno', bus.item_give_back(self.c, B))
         self.assertEqual(self.item(i)['holder'], B)
+
+    def test_successor_resumed_by_hand_gets_the_items_of_its_chain(self):
+        i = self.taken('uno')
+        self.end_hook()
+        self.age()
+        self.assertEqual(bus.item_release_sweep(self.c), [i])  # freed from A
+        with self.c:
+            bus.touch(self.c, C)
+            self.c.execute('UPDATE sessions SET handoff_from=? WHERE session_id=?', (A, C))
+        bus.hook(json.dumps({'session_id': C, 'hook_event_name': 'SessionStart', 'cwd': self.tmp.name,
+                             'source': 'resume'}), host=bus.SERVER_LABEL, tmux='t', c=self.c)
+        self.assertEqual((self.item(i)['holder'], self.item(i)['state']), (C, 'doing'))
+        self.assertIn(f'#{i} uno', bus.ITEM_BACK_LINES.pop(C, ''))
+        with self.c:
+            bus.item_give_back(self.c, A)  # a later resume of A: the item stays with C
+        self.assertEqual(self.item(i)['holder'], C)
 
     def test_failed_wake_then_a_second_release_writes_no_second_note(self):
         i = self.taken('uno')

@@ -402,6 +402,8 @@ CREATE TABLE IF NOT EXISTS sessions(session_id TEXT PRIMARY KEY, pane TEXT, cwd 
 CREATE TABLE IF NOT EXISTS claims(kind TEXT, key TEXT, session_id TEXT, role TEXT, at TEXT, released_at TEXT);
 CREATE INDEX IF NOT EXISTS claims_key ON claims(kind, key);
 CREATE TABLE IF NOT EXISTS events(at TEXT, session_id TEXT, type TEXT, data TEXT);
+CREATE INDEX IF NOT EXISTS events_refused_exit ON events(at) WHERE type='refused-exit';
+CREATE INDEX IF NOT EXISTS events_restart ON events(session_id, at) WHERE type IN ('refused-restart', 'start');
 CREATE TABLE IF NOT EXISTS waits(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, kind TEXT, key TEXT, about TEXT,
   created_at TEXT, met_at TEXT, met_by TEXT, cancelled_at TEXT, woken_at TEXT, deferred_at TEXT);
 CREATE INDEX IF NOT EXISTS waits_session ON waits(session_id);
@@ -563,6 +565,8 @@ def connect():
             c.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
         except sqlite3.Error:
             pass
+    # after the ALTERs: handoff_from is a later column (waiting_sids and successor walk it)
+    c.execute("CREATE INDEX IF NOT EXISTS sessions_handoff ON sessions(handoff_from, started_at)")
     return c
 
 
@@ -2957,6 +2961,8 @@ def session_alive(row):
 
 
 # SELECT first: RemoteConnection.execute counts any other start as a write (it would open a transaction).
+# Indexes: events_refused_exit and events_restart (partial: no other events query changes plan or row order),
+# sessions_handoff (connect). Without them a pull spent ~0.2 s here (47k events, 2026-12-15).
 WAITING_SQL = """SELECT DISTINCT id FROM (WITH RECURSIVE w(id) AS (
   SELECT session_id FROM waits WHERE cancelled_at IS NULL AND woken_at IS NULL
   UNION SELECT session_id FROM followups WHERE delivered_at IS NULL AND cancelled_at IS NULL
@@ -2991,7 +2997,11 @@ def waiting_sids(c, cards=()):
     - refused_restart_sweep: /exit (refused-exit) then a resume on a later pull: seed: a refused-exit with no
       refused-restart or start after it (REFUSED_MAX_AGE).
     - refused restart of the release desk (restart_desk): the same refused-exit seed.
-    - dead_sweep: only ends a row; nothing restarts it.
+    - dead_sweep: only ends a row; nothing restarts it. coord-tick's watchdog only sends a Polar card (requester
+      watchdog); it restarts no session.
+    - server-tasks /exit of an idle session (close_idle_server, also its laptop RAM exit): a later card answer,
+      follow-up or delivery resumes it: the card, follow-up and delivery seeds; close_idle_server parks a session on
+      its own card and keeps open one whose card is under an older id of its chain (older_card).
     - the starter (starter_start): starts NEW sessions on free items; starter_close frees its own. No resume.
     - /clear and handoff: a new id; item_holder_move gives it the items (lineage keeps the old id's).
     - a resume by hand (`claude --resume`, Herdr): not known before it happens: inside ITEM_RELEASE_GRACE_S its
@@ -3395,18 +3405,20 @@ ITEM_BACK_LINES = {}  # sid -> the wake text line of its last give-back in this 
 def item_give_back(c, sid, started=False):
     """The session `sid` runs again (a wake, a resume under the same id): give back the items that item_release_closed
     freed from it and that nobody touched since (no holder, open, last written by ITEM_RELEASE_BY), each in its state
-    of then. Only when the newest item-released event that names the item is of `sid`: an item that a later holder
-    also lost is that holder's. An item that another session took stays with it. Reads the item-released events after
-    the last item-given-back; writes one item-given-back event (`started`: from SessionStart, the session runs; else
-    a wake that can still fail, item_release_repeat). The caller holds the write. Returns the line for the wake text
-    or the SessionStart context ('' when nothing)."""
+    of then. The items freed from an earlier id of its chain (handoff_chain: a handoff, fresh wake or /clear whose
+    holder had not moved yet) come to `sid` too. Only when the newest item-released event that names the item is of
+    `sid` or of its chain: an item that a later holder also lost is that holder's. An item that another session took
+    stays with it. Reads the item-released events after the last item-given-back of `sid`; writes one item-given-back
+    event (`started`: from SessionStart, the session runs; else a wake that can still fail, item_release_repeat).
+    The caller holds the write. Returns the line for the wake text or the SessionStart context ('' when nothing)."""
     if not sid:
         return ""
+    chain = handoff_chain(c, sid)
     last = c.execute("SELECT MAX(rowid) AS r FROM events WHERE session_id=? AND type='item-given-back'",
                      (sid,)).fetchone()
     states = {}
-    for e in c.execute("SELECT data FROM events WHERE session_id=? AND type='item-released' AND rowid>? ORDER BY rowid",
-                       (sid, (last["r"] if last and last["r"] else 0))):
+    for e in c.execute("SELECT data FROM events WHERE type='item-released' AND rowid>? AND session_id IN (SELECT value "
+                       "FROM json_each(?)) ORDER BY rowid", ((last["r"] if last and last["r"] else 0), json.dumps(chain))):
         try:
             d = json.loads(e["data"] or "{}")
             for i in d.get("items") or []:
@@ -3423,7 +3435,7 @@ def item_give_back(c, sid, started=False):
         last_rel = c.execute("SELECT e.session_id FROM events e WHERE e.type='item-released' AND EXISTS (SELECT 1 FROM "
                              "json_each(e.data, '$.items') j WHERE j.value=?) ORDER BY e.rowid DESC LIMIT 1",
                              (iid,)).fetchone()
-        if last_rel and last_rel["session_id"] != sid:  # another session held it later and lost it: not ours
+        if last_rel and last_rel["session_id"] not in chain:  # another session held it later and lost it: not ours
             continue
         if not r["holder"] and r["state"] == "open" and r["updated_by"] == ITEM_RELEASE_BY:
             try:
@@ -3433,7 +3445,7 @@ def item_give_back(c, sid, started=False):
                 continue
             except ItemError:  # taken in this moment
                 r = c.execute("SELECT id, title, holder, state FROM initiative_items WHERE id=?", (iid,)).fetchone()
-        if r["holder"] and r["holder"] != sid and r["state"] not in ("done", "dropped"):
+        if r["holder"] and r["holder"] not in chain and r["state"] not in ("done", "dropped"):
             taken.append(r)
     parts = []
     if back:
@@ -3459,9 +3471,12 @@ def item_release_cards():
 def item_release_sweep(c, probe=None, cards=None):
     """The one path that frees items: release the items of every closed session (item_release_due). SessionEnd and
     dead_sweep only set ended_at; this sweep (each the server pull) waits ITEM_RELEASE_GRACE_S, so a resume under the
-    same id or a /clear's new id comes first. One read when nothing is due. The keep set is read once; Polar
-    (`cards`, item_release_cards) only when a holder passed every other check, tmux and ps only for a due the server
-    row. Polar does not answer: no release in this run, one log line an hour. Returns the released ids."""
+    same id or a /clear's new id comes first. One read when no holder is ended, past the grace and not parked; the
+    keep set only then, and Polar (`cards`, item_release_cards) only when a holder passed every other check; tmux and
+    ps only for a due the server row. A wake can land during the Polar read (up to 20 s): each release checks the
+    whole rule again, with the cards, in the same write transaction as its write (BEGIN IMMEDIATE takes the write
+    lock first, so no wake, resume or take of another writer can come between the check and the write). Polar or the
+    bus does not answer: no release in this run, one log line an hour. Returns the released ids."""
     try:
         holders = [r["holder"] for r in c.execute(
             """SELECT DISTINCT i.holder FROM initiative_items i JOIN sessions s ON s.session_id=i.holder
@@ -3471,24 +3486,31 @@ def item_release_sweep(c, probe=None, cards=None):
         return []
     if not holders:
         return []
-    keep, runs = release_keep_set(c), (probe or item_release_probe)()
-    due = [h for h in holders if item_release_due(c, h, runs, keep)]
-    if not due:
-        return []
-    if cards is None:
-        try:
-            cards = item_release_cards()
-        except Exception as e:
-            sweep_log_once("item-release:polar", "item-release", "skip", "polar not read", repeat=3600,
-                           error=str(e)[:120], holders=len(due))
-            return []
-    if cards:
-        keep = waiting_sids(c, cards)  # the seeds again, with the cards: one more read
     out = []
-    for h in due:
-        if not set(lineage(c, h)) & keep:
+    try:
+        keep, runs = release_keep_set(c), (probe or item_release_probe)()
+        due = [h for h in holders if item_release_due(c, h, runs, keep)]
+        if not due:
+            return []
+        if cards is None:
+            try:
+                cards = item_release_cards()
+            except Exception as e:
+                sweep_log_once("item-release:polar", "item-release", "skip", "polar not read", repeat=3600,
+                               error=str(e)[:120], holders=len(due))
+                return []
+        runs = (probe or item_release_probe)()  # a new look: a process may have started during the Polar read
+        keep = release_keep_set(c, cards)
+        due = [h for h in due if item_release_due(c, h, runs, keep)]  # tmux and ps run here, out of the lock
+        for h in due:
+            if not getattr(c, "in_transaction", True):  # sqlite3 starts a deferred one only at the first write
+                c.execute("BEGIN IMMEDIATE")
             with c:
-                out += item_release_closed(c, h)
+                if item_release_due(c, h, runs, release_keep_set(c, cards)):
+                    out += item_release_closed(c, h)
+    except sqlite3.Error as e:  # an old bus without a table, a lock that did not come: nothing more in this run
+        sweep_log_once("item-release:db", "item-release", "skip", "bus not read", repeat=3600,
+                       error=f"{type(e).__name__}: {e}"[:120], released=len(out))
     return out
 
 
