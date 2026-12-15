@@ -2193,6 +2193,11 @@ def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
                 # Laptop sessions too (2026-12-07): without it a resumed laptop process counts as old as its row.
                 c.execute("INSERT INTO events VALUES(?,?,?,?)",
                           (t, sid, "start", json.dumps({"source": p.get("source", "startup")})))
+            if p.get("source") == "resume":  # a resume outside wake (the owner, «Reanudar»): its items come back too
+                try:
+                    item_give_back(c, sid)
+                except Exception as e:
+                    log_line(f"item give-back {sid[:8]}: {type(e).__name__}: {e}")
             if host and runs_here(host):  # server session seen on server: its cwd is here
                 cwd = p.get("cwd") or os.getcwd()
                 branch = git(cwd, "branch", "--show-current")
@@ -2722,24 +2727,40 @@ def shlex_quote(x):
     return shlex.quote(str(x))
 
 
-def polar_open_ids(sid):
-    """Ids of this session's Polar cards that wait for the owner (pending, shown). Raises on failure.
-    Not `revise`: the owner already answered it («Pedir cambios» or a follow-up), so a wait on it is never met
-    (owner, 2026-11-24: «dicen esperando tarjeta, pero ya completé todas»)."""
+def polar_open_cards():
+    """The Polar cards that wait for the owner (pending, shown), as rows of `polar list --status open`. Raises on
+    failure. Not `revise`: the owner already answered it («Pedir cambios» or a follow-up), so a wait on it is never
+    met (owner, 2026-11-24: «dicen esperando tarjeta, pero ya completé todas»)."""
     polar = polar_bin()
     r = subprocess.run([polar, "list", "--status", "open"], capture_output=True, text=True, timeout=20)
     if r.returncode != 0:
         raise RuntimeError((r.stderr or "polar failed").strip()[:120])
-    ids = []
+    out = []
     for line in r.stdout.splitlines():
         try:
             row = json.loads(line)
         except Exception:
             continue
-        if (row.get("requester") or "").startswith(sid) and row.get("status") in ("pending", "shown") \
+        if isinstance(row, dict) and row.get("status") in ("pending", "shown") \
                 and re.fullmatch(r"[0-9a-f]{12}", str(row.get("id"))):
-            ids.append(row["id"])
-    return ids
+            out.append(row)
+    return out
+
+
+def polar_open_ids(sid):
+    """Ids of this session's Polar cards that wait for the owner (polar_open_cards). Raises on failure."""
+    return [row["id"] for row in polar_open_cards() if (row.get("requester") or "").startswith(sid)]
+
+
+def polar_waiting_sids():
+    """Session ids (the first word of the requester) that have a Polar card waiting for the owner. The answer of such
+    a card resumes the session, or the last session of its chain (retarget_delivery). Raises on failure."""
+    out = set()
+    for row in polar_open_cards():
+        words = (row.get("requester") or "").split()
+        if words:
+            out.add(words[0])
+    return out
 
 
 ASK_KINDS = ("decision", "questions", "reply", "email")  # cards that ask the owner for an answer
@@ -2932,9 +2953,37 @@ def session_alive(row):
     return not row["ended_at"] and (row["last_seen"] or "") >= ago(LIVE_DAYS)
 
 
-def item_alive_set(c):
-    return {r["session_id"] for r in c.execute("SELECT session_id, parked_at, ended_at, last_seen FROM sessions")
-            if session_alive(r)}
+# SELECT first: RemoteConnection.execute counts any other start as a write (it would open a transaction).
+WAITING_SQL = """SELECT DISTINCT id FROM (WITH RECURSIVE w(id) AS (
+  SELECT session_id FROM waits WHERE cancelled_at IS NULL AND woken_at IS NULL
+  UNION SELECT session_id FROM followups WHERE delivered_at IS NULL AND cancelled_at IS NULL
+  UNION SELECT value FROM json_each(?)),
+ d(id, n) AS (SELECT id, 0 FROM w WHERE id IS NOT NULL AND id!=''
+  UNION SELECT (SELECT s.session_id FROM sessions s WHERE s.handoff_from=d.id ORDER BY s.started_at DESC LIMIT 1), d.n+1
+  FROM d WHERE d.n<10 AND EXISTS (SELECT 1 FROM sessions s WHERE s.handoff_from=d.id))
+SELECT id FROM d)"""
+
+
+def waiting_sids(c, cards=()):
+    """Sessions that something can still wake, and the sessions it resumes. A seed is a session with an open wait
+    (not cancelled, not woken: unmet, or met with its resume still to come), an open follow-up (not delivered, not
+    cancelled) or an id of `cards` (polar_waiting_sids). These are the rows the wake machinery reads (open_waits,
+    met_waits, the follow-up and card deliveries); a delivery resumes successor() of its session (retarget_delivery),
+    so every session on that path from a seed is in the set too. One query (a laptop reads the bus over the network).
+    A seed can have no parked_at: server-tasks /exit closes an idle session and its card or follow-up resumes it
+    later (meet(resume=True)); a fresh wake keeps the old id's cards and follow-ups (seen 2026-12-15)."""
+    try:
+        return {r["id"] for r in c.execute(WAITING_SQL, (json.dumps(sorted(cards or ())),)) if r["id"]}
+    except sqlite3.Error:  # a test or an old bus without the table
+        return set()
+
+
+def item_alive_set(c, cards=()):
+    """Sessions that hold their items: live or parked (session_alive), or waiting (waiting_sids). item_release_due
+    frees no item whose holder, or any session that goes on from it (lineage), is in this set."""
+    alive = {r["session_id"] for r in c.execute("SELECT session_id, parked_at, ended_at, last_seen FROM sessions")
+             if session_alive(r)}
+    return alive | waiting_sids(c, cards)
 
 
 def item_who(r, alive):
@@ -3236,15 +3285,19 @@ def item_release_probe():
     return runs
 
 
-def item_release_due(c, sid, runs=None):
-    """True when the session `sid` is closed for good: the bus knows it, it ended at least ITEM_RELEASE_GRACE_S ago
-    (a resume clears ended_at), it is not parked and no session goes on from it, or the last session of its chain
-    (successor(): handoff, fresh wake) is closed for good the same way. A text holder or an unknown id: False. A row
-    that a take-over ended (take_over, take_over_lost_one) moves to the server under the same id: False. `runs`
-    (item_release_probe): a row whose process still runs is not closed."""
+def item_release_due(c, sid, runs=None, cards=()):
+    """True when the session `sid` is closed for good: nothing can wake it or the task it went on as. False when
+    `sid` or any session that goes on from it (lineage: handoff, fresh wake, /clear) is in item_alive_set with the
+    Polar cards that wait for the owner (`cards`, polar_waiting_sids): live, parked, or waiting (waiting_sids: an open
+    wait, follow-up or card resumes it). Also False when the row of `sid` or of its last session (successor()) ended
+    less than ITEM_RELEASE_GRACE_S ago (a resume clears ended_at), when a take-over ended it (take_over,
+    take_over_lost_one: it moves to the server under the same id) or when `runs` (item_release_probe) sees its
+    process. A text holder or an unknown id: False."""
     if not sid:
         return False
     before = ago_s(ITEM_RELEASE_GRACE_S)
+    if set(lineage(c, sid)) & item_alive_set(c, cards):
+        return False
     for s in dict.fromkeys((sid, successor(c, sid))):
         r = c.execute("SELECT session_id, ended_at, parked_at, host, tmux FROM sessions WHERE session_id=?",
                       (s,)).fetchone()
@@ -3284,14 +3337,79 @@ def item_release_closed(c, sid):
         text = (f"La sesión {sid[:8]} cerró con {n} {'punto abierto' if n == 1 else 'puntos abiertos'}: {what}. "
                 + ("Quedó libre." if n == 1 else "Quedaron libres."))
         c.execute("INSERT INTO initiative_notes(slug, at, session_id, text) VALUES(?,?,?,?)", (slug, t, "", text))
+    if done:  # what item_give_back reads when the session comes back
+        event(c, sid, "item-released", {"items": done, "states": {str(r["id"]): r["state"] for r in rows
+                                                                  if r["id"] in done}})
     return done
 
 
-def item_release_sweep(c, probe=None):
+ITEM_BACK_BY = "session-resumed"  # updated_by of an item that item_give_back gave back
+ITEM_BACK_LINES = {}  # sid -> the wake text line of its last give-back in this process (with_date_tail takes it)
+
+
+def item_give_back(c, sid):
+    """The session `sid` runs again (a wake, a resume under the same id): give back the items that item_release_closed
+    freed from it and that nobody touched since (no holder, open, last written by ITEM_RELEASE_BY), each in its state
+    of then. An item that another session took stays with it. Reads the item-released events after the last
+    item-given-back; writes one item-given-back event. The caller holds the write. Returns the line for the wake text
+    ('' when nothing)."""
+    if not sid:
+        return ""
+    last = c.execute("SELECT MAX(rowid) AS r FROM events WHERE session_id=? AND type='item-given-back'",
+                     (sid,)).fetchone()
+    states = {}
+    for e in c.execute("SELECT data FROM events WHERE session_id=? AND type='item-released' AND rowid>? ORDER BY rowid",
+                       (sid, (last["r"] if last and last["r"] else 0))):
+        try:
+            d = json.loads(e["data"] or "{}")
+            for i in d.get("items") or []:
+                states[int(i)] = (d.get("states") or {}).get(str(i)) or "open"
+        except (ValueError, TypeError, AttributeError):
+            continue
+    if not states:
+        return ""
+    back, taken = [], []
+    for iid, st in states.items():
+        r = c.execute("SELECT id, title, holder, state, updated_by FROM initiative_items WHERE id=?", (iid,)).fetchone()
+        if not r:
+            continue
+        if not r["holder"] and r["state"] == "open" and r["updated_by"] == ITEM_RELEASE_BY:
+            try:
+                item_write(c, iid, ITEM_BACK_BY, guard=(["open"], ""), holder=sid,
+                           state=st if st in ("open", "doing") else "open")
+                back.append(r)
+                continue
+            except ItemError:  # taken in this moment
+                r = c.execute("SELECT id, title, holder, state FROM initiative_items WHERE id=?", (iid,)).fetchone()
+        if r["holder"] and r["holder"] != sid and r["state"] not in ("done", "dropped"):
+            taken.append(r)
+    event(c, sid, "item-given-back", {"items": [r["id"] for r in back],
+                                      "taken": {str(r["id"]): r["holder"] for r in taken}})
+    parts = []
+    if back:
+        parts.append("Items given back to you (the bus freed them while you were closed): "
+                     + "; ".join(f"#{r['id']} {clip_text(r['title'] or '', 60)}" for r in back) + ".")
+    if taken:
+        parts.append("Taken by another session while you were closed, leave them to it: "
+                     + "; ".join(f"#{r['id']} {clip_text(r['title'] or '', 60)} (now {r['holder'][:8]})"
+                                 for r in taken) + ".")
+    line = " ".join(parts)
+    if line:
+        ITEM_BACK_LINES[sid] = line
+    return line
+
+
+def item_release_cards():
+    """polar_waiting_sids on the server, the one machine that runs the sweep; set() elsewhere (tests, a laptop)."""
+    return polar_waiting_sids() if bus_role() == "server" else set()
+
+
+def item_release_sweep(c, probe=None, cards=None):
     """The one path that frees items: release the items of every closed session (item_release_due). SessionEnd and
     dead_sweep only set ended_at; this sweep (each the server pull) waits ITEM_RELEASE_GRACE_S, so a resume under the
-    same id or a /clear's new id comes first. One read when nothing is due; tmux and ps only for a due the server
-    row. Returns the released ids."""
+    same id or a /clear's new id comes first. One read when nothing is due; Polar (`cards`, item_release_cards) only
+    when a holder is a candidate, tmux and ps only for a due the server row. Polar does not answer: no release in
+    this run (the error goes to the caller's log). Returns the released ids."""
     try:
         holders = [r["holder"] for r in c.execute(
             """SELECT DISTINCT i.holder FROM initiative_items i JOIN sessions s ON s.session_id=i.holder
@@ -3299,9 +3417,12 @@ def item_release_sweep(c, probe=None):
             (ago_s(ITEM_RELEASE_GRACE_S),))]
     except sqlite3.Error:  # a bus server from before the items table
         return []
+    if not holders:
+        return []
     out, runs = [], (probe or item_release_probe)()
+    cards = item_release_cards() if cards is None else cards
     for h in holders:
-        if item_release_due(c, h, runs):
+        if item_release_due(c, h, runs, cards):
             with c:
                 out += item_release_closed(c, h)
     return out
@@ -5429,7 +5550,10 @@ def keep_date_tail(c, wsid, room=None):
 def with_date_tail(c, wsid, text, cap=None):
     """`text` as one line under `cap` (wake_prompt), then the follow-up commands of `wsid` in the room left.
     The met waits and the note pointer come first: only the tail gives way. `cap` None: the text as it is."""
-    text = text if cap is None else wake_prompt(text, cap)
+    back = clip_text(ITEM_BACK_LINES.pop(wsid, ""), 600)  # item_give_back of this wake: one line, before the follow-up commands
+    text = text if cap is None else wake_prompt(text, cap - (len(back) + 1 if back else 0))
+    if back:
+        text += " " + back
     try:  # the tail is an extra: an error in it must not stop a wake
         return text + keep_date_tail(c, wsid, None if cap is None else cap - len(text))
     except Exception as e:
@@ -8345,6 +8469,11 @@ def wake_one(c, sid, wait_rows, ready_timeout=60, poll=2):
     # A fresh start whose result is not known keeps the lease too (keep): the next wake looks for the new session
     # only after WAKE_LEASE, so a slow start is seen running and not started twice.
     keep = False
+    try:  # before the resume or the fresh start (its item_holder_move takes them on): the line goes in the wake text
+        with c:
+            item_give_back(c, sid)
+    except Exception as e:
+        log_line(f"item give-back {sid[:8]}: {type(e).__name__}: {e}")
     try:
         why = {}
         fresh = fresh_wake(c, sid, s, wait_rows, ready_timeout, poll, why)

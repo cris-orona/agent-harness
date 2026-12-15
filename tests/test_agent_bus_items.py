@@ -803,7 +803,8 @@ class ReleaseClosedTest(Base):
         i = self.taken()
         self.end(A, bus.ago(1))
         with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'server'}), \
-                mock.patch.object(bus, 'dead_candidates', return_value=[]):
+                mock.patch.object(bus, 'dead_candidates', return_value=[]), \
+                mock.patch.object(bus, 'polar_waiting_sids', return_value=set()):
             bus.pull(self.c)
         self.assertEqual(self.item(i)['holder'], '')
 
@@ -834,10 +835,11 @@ class ReleaseClosedTest(Base):
         with self.c:
             self.c.execute("UPDATE sessions SET host=?, tmux=? WHERE session_id=?", (bus.SERVER_LABEL, tmux, A))
 
-    def server_sweep(self, names, ps):
+    def server_sweep(self, names, ps, cards=()):
         with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'server'}), \
                 mock.patch.object(bus, 'dead_server_names', return_value=names), \
-                mock.patch.object(bus, 'dead_server_ps', return_value=ps):
+                mock.patch.object(bus, 'dead_server_ps', return_value=ps), \
+                mock.patch.object(bus, 'polar_waiting_sids', return_value=set(cards)):
             return bus.item_release_sweep(self.c)
 
     def test_server_row_whose_tmux_or_process_runs_keeps_its_items(self):
@@ -874,6 +876,90 @@ class ReleaseClosedTest(Base):
                              'source': 'resume'}), host=bus.SERVER_LABEL, tmux='task-waaaaaaaa', c=self.c)
         self.assertEqual(self.server_sweep({'other'}, 'zsh\n'), [])
         self.assertEqual(self.item(i)['holder'], A)
+
+    def test_idle_closed_successor_whose_card_has_the_old_id_keeps_its_items(self):
+        # Seen 2026-12-15: a fresh wake of A runs as C; its card has A as requester (POLAR_SESSION_ID of A).
+        # server-tasks found no card of C, typed /exit: C ended with no park and no wait. 31 min later the sweep freed
+        # its item before the owner answered the card.
+        i = self.taken()
+        code, msg = bus.handoff(self.c, A, 'x', 'n', new_sid=C, allow_dirty=True, spawn=False)
+        self.assertEqual(code, 0, msg)
+        with self.c:
+            self.c.execute("UPDATE sessions SET host=?, tmux='task-wcccccccc' WHERE session_id=?", (bus.SERVER_LABEL, C))
+        self.end_hook(C, reason='prompt_input_exit')
+        self.age(A, C)
+        self.assertEqual(self.server_sweep({'other'}, 'zsh\n', cards={A}), [])  # the card of the old id
+        self.assertEqual(self.server_sweep({'other'}, 'zsh\n', cards={C}), [])  # «Terminó sin informe» of C
+        with self.c:  # a follow-up kept under the old id: its delivery resumes C (retarget_delivery)
+            self.c.execute("INSERT INTO followups(session_id, kind, key, text, created_at) VALUES(?,?,?,?,?)",
+                           (A, 'time', '2026-12-17T16:00:00Z', 'revisar', bus.now()))
+        self.assertIn(C, bus.item_alive_set(self.c))
+        self.assertEqual(self.server_sweep({'other'}, 'zsh\n'), [])
+        with self.c:
+            self.c.execute("UPDATE followups SET cancelled_at=? WHERE session_id=?", (bus.now(), A))
+        self.assertEqual((self.item(i)['holder'], self.item(i)['state']), (C, 'doing'))
+        self.assertEqual(self.notes(), [])
+        with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'server'}), \
+                mock.patch.object(bus, 'polar_waiting_sids', side_effect=RuntimeError('polar failed')):
+            with self.assertRaises(RuntimeError):  # Polar did not answer: no release in this run
+                bus.item_release_sweep(self.c)
+        self.assertEqual(self.item(i)['holder'], C)
+
+    def test_open_date_followup_or_pending_wake_keeps_items(self):
+        i = self.taken()
+        self.end_hook()
+        self.age()
+        with self.c:
+            self.c.execute("INSERT INTO followups(session_id, kind, key, text, created_at) VALUES(?,?,?,?,?)",
+                           (A, 'time', '2026-12-15T14:00:00Z', 'revisar', bus.now()))
+        self.assertIn(A, bus.item_alive_set(self.c))
+        self.assertEqual(self.server_sweep({'other'}, 'zsh\n'), [])
+        self.assertEqual(self.item(i)['holder'], A)
+        with self.c:
+            self.c.execute("UPDATE followups SET cancelled_at=? WHERE session_id=?", (bus.now(), A))
+            # a met wait whose resume did not run yet (meet(resume=True) before wake)
+            self.c.execute("INSERT INTO waits(session_id, kind, key, about, created_at, met_at) VALUES(?,?,?,?,?,?)",
+                           (A, 'polar', 'abcdefabcdef', 'card', bus.now(), bus.now()))
+        self.assertEqual(self.server_sweep({'other'}, 'zsh\n'), [])
+        with self.c:
+            self.c.execute("UPDATE waits SET woken_at=? WHERE session_id=?", (bus.now(), A))
+        self.assertNotIn(A, bus.item_alive_set(self.c))
+        self.assertEqual(self.server_sweep({'other'}, 'zsh\n', cards={B}), [i])  # closed for good
+
+    def test_resume_gives_the_items_back_in_their_state(self):
+        i = self.taken('uno')
+        j = self.taken('dos')
+        with self.c:
+            self.c.execute("UPDATE initiative_items SET state='open' WHERE id=?", (j,))
+        self.end_hook()
+        self.age()
+        self.assertEqual(sorted(bus.item_release_sweep(self.c)), sorted([i, j]))
+        bus.hook(json.dumps({'session_id': A, 'hook_event_name': 'SessionStart', 'cwd': self.tmp.name,
+                             'source': 'resume'}), host=bus.SERVER_LABEL, tmux='t', c=self.c)
+        self.assertEqual([(self.item(x)['holder'], self.item(x)['state']) for x in (i, j)], [(A, 'doing'), (A, 'open')])
+        self.assertEqual(self.item(i)['updated_by'], bus.ITEM_BACK_BY)
+        text = bus.with_date_tail(self.c, A, 'Resumed by agent-bus.', bus.WAKE_PROMPT_CAP)
+        self.assertIn(f'Items given back to you (the bus freed them while you were closed): #{i} uno; #{j} dos.', text)
+        self.assertNotIn('Items given back', bus.with_date_tail(self.c, A, 'x', bus.WAKE_PROMPT_CAP))  # one time
+        with self.c:
+            self.assertEqual(bus.item_give_back(self.c, A), '')  # nothing new
+
+    def test_resume_after_another_session_took_the_item(self):
+        i = self.taken('uno')
+        j = self.taken('dos')
+        self.end_hook()
+        self.age()
+        bus.item_release_sweep(self.c)
+        with self.c:
+            bus.touch(self.c, B)
+        self.cli('initiative', 'item', 'take', str(i), '--session', B)
+        with self.c:
+            line = bus.item_give_back(self.c, A)
+        self.assertEqual((self.item(i)['holder'], self.item(j)['holder']), (B, A))
+        self.assertIn(f'#{j} dos.', line)
+        self.assertIn(f'Taken by another session while you were closed, leave them to it: #{i} uno (now {B[:8]}).', line)
+        with self.c:
+            self.assertEqual(bus.item_give_back(self.c, A), '')  # told once
 
 
 class OldServerTest(Base):
