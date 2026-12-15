@@ -168,6 +168,18 @@ class BusTest(BusBase):
         o = bus.owners(self.c, 'pr', 'app-db#2601')
         self.assertEqual((o[0]['session_id'], o[0]['role']), (A, 'primary'))
 
+    def test_extra_repo_matches_but_other_repo_of_same_owner_and_third_owner_do_not(self):
+        with mock.patch.dict(os.environ, {'AGENT_BUS_GH_EXTRA_REPOS': 'acme-user/widget'}):  # the hook runs in a subprocess
+            self.bash(A, 'gh pr create', 'https://github.com/acme-user/widget/pull/514\n')
+            self.assertEqual(bus.owners(self.c, 'pr', 'widget#514')[0]['session_id'], A)
+            self.bash(B, 'gh pr checks 9 --repo acme-user/widget')
+            self.assertEqual(bus.owners(self.c, 'pr', 'widget#9')[0]['session_id'], B)
+            self.bash(A, 'gh pr create', 'https://github.com/acme-user/other/pull/5\n')
+            self.bash(A, 'gh pr create', 'https://github.com/someone/widget/pull/6\n')
+            self.bash(A, 'gh pr checks 7 --repo acme-user/widget-x')
+            self.bash(A, 'gh pr checks 8 --repo someone/widget')
+            self.assertEqual(self.c.execute("SELECT count(*) FROM claims WHERE kind='pr'").fetchone()[0], 2)
+
     def test_gh_pr_create_without_url_does_nothing(self):
         self.bash(A, 'gh pr create', 'error')
         self.assertEqual(self.c.execute('SELECT count(*) FROM claims').fetchone()[0], 0)

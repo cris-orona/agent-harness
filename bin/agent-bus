@@ -445,6 +445,8 @@ WAIT_KINDS = ("person", "thread", "time", "prod", "ci", "polar", "task")
 # lower-case names or ids of the human owner (Slack name, user id), comma separated in the env var
 OWNER_NAMES = tuple(x.strip().lower() for x in (os.environ.get("AGENT_BUS_OWNER_NAMES") or "owner").split(",") if x.strip())
 GH_ORG = os.environ.get("AGENT_BUS_GH_ORG", "your-org")  # GitHub org (or user) whose PRs the hook tracks
+# comma separated owner/repo names outside GH_ORG whose PRs the hook also tracks (those repos only, no other repo of the owner)
+GH_EXTRA_REPOS = tuple(x.strip() for x in (os.environ.get("AGENT_BUS_GH_EXTRA_REPOS") or "").split(",") if x.strip().count("/") == 1)
 
 
 def now():
@@ -1431,9 +1433,16 @@ def settle(c, kind, key, sid=None):
 
 
 # ---- hook -------------------------------------------------------------------
-PR_URL = re.compile(r"github\.com/" + re.escape(GH_ORG) + r"/([\w.-]+)/pull/(\d+)")
+def gh_patterns(org, extra=()):
+    """(PR_URL, REPO) regexes for the PRs of `org` and of the exact `extra` owner/repo names. Group 1 is the repo, 2 the number."""
+    owners = [re.escape(org) + "/"] + [re.escape(x.split("/")[0]) + "/(?=" + re.escape(x.split("/")[1]) + "/)" for x in extra]
+    owners_cmd = [re.escape(org) + "/"] + [re.escape(x.split("/")[0]) + "/(?=" + re.escape(x.split("/")[1]) + r"(?![\w.-]))" for x in extra]
+    return (re.compile(r"github\.com/(?:" + "|".join(owners) + r")([\w.-]+)/pull/(\d+)"),
+            re.compile(r"(?:--repo|-R)[=\s]+(?:" + "|".join(owners_cmd) + r")([\w.-]+)"))
+
+
+PR_URL, REPO = gh_patterns(GH_ORG, GH_EXTRA_REPOS)
 PR_CMD = re.compile(r"gh\s+pr\s+(?:checks|view|merge|ready)\s+(\d+)")
-REPO = re.compile(r"(?:--repo|-R)[=\s]+" + re.escape(GH_ORG) + r"/([\w.-]+)")
 POLAR = re.compile(r"\bpolar\s+ask\s+(?:reply|decision|questions)\b")
 POLAR_CMD = os.environ.get("POLAR_BIN") or "polar"  # how to call polar in a shell line (ssh or sh -c)
 
