@@ -606,6 +606,276 @@ class HolderFollowsSuccessorTest(Base):
         self.assertEqual(self.holder(i), A)
 
 
+class ReleaseClosedTest(Base):
+    """A session that closes for good (no successor, not parked) leaves its open and doing items free. Only the pull
+    sweep frees them, ITEM_RELEASE_GRACE_S after the end: SessionEnd and dead_sweep only set ended_at."""
+    def item(self, iid):
+        return self.c.execute('SELECT * FROM initiative_items WHERE id=?', (iid,)).fetchone()
+
+    def taken(self, title='x', *extra, sess=A, slug='demo'):
+        i = self.add(title, *extra, slug=slug)
+        self.cli('initiative', 'item', 'take', str(i), '--session', sess)
+        return i
+
+    def notes(self, slug='demo'):
+        return [r['text'] for r in self.c.execute(
+            "SELECT text FROM initiative_notes WHERE slug=? AND text LIKE 'La sesión%' ORDER BY id", (slug,))]
+
+    def end_hook(self, s=A, reason='prompt_input_exit'):
+        bus.hook(json.dumps({'session_id': s, 'hook_event_name': 'SessionEnd', 'reason': reason}),
+                 host=bus.SERVER_LABEL, tmux='t', c=self.c)
+
+    def end(self, s, at):
+        with self.c:
+            self.c.execute('UPDATE sessions SET ended_at=? WHERE session_id=?', (at, s))
+
+    def age(self, *sids):
+        """The grace is over for these ended rows."""
+        for s in sids or (A,):
+            self.end(s, bus.ago_s(bus.ITEM_RELEASE_GRACE_S + 60))
+
+    def holders(self, *ids):
+        return [self.item(x)['holder'] for x in ids]
+
+    def test_grace_constant(self):
+        self.assertEqual(bus.ITEM_RELEASE_GRACE_S, 1800)
+        self.assertGreaterEqual(bus.ITEM_RELEASE_GRACE_S, bus.CLEAR_WINDOW_S)
+
+    def test_session_end_releases_only_after_the_grace_with_one_note_per_slug(self):
+        bus.initiative_set(self.c, 'otra', None, title='Otra')
+        i = self.taken('uno')
+        j = self.taken('dos')
+        k = self.taken('tres', slug='otra')
+        d = self.taken('hecho')
+        self.cli('initiative', 'item', 'done', str(d), '--session', A)
+        q = "SELECT kind, key, released_at FROM claims WHERE session_id=? ORDER BY kind, key"
+        claims = [tuple(r) for r in self.c.execute(q, (A,))]
+        self.end_hook()
+        self.assertEqual(self.holders(i, j, k), [A, A, A])  # no release at the end itself
+        self.assertEqual(bus.item_release_sweep(self.c), [])  # inside the grace
+        self.age()
+        self.assertEqual(sorted(bus.item_release_sweep(self.c)), sorted([i, j, k]))
+        self.assertEqual([tuple(r) for r in self.c.execute(q, (A,))], claims)  # the note binds no head
+        for x in (i, j, k):
+            self.assertEqual((self.item(x)['holder'], self.item(x)['state']), ('', 'open'))
+        self.assertEqual(self.item(d)['holder'], A)
+        self.assertEqual(self.notes(), [f'La sesión {A[:8]} cerró con 2 puntos abiertos: #{i} uno; #{j} dos. '
+                                        'Quedaron libres.'])
+        self.assertEqual(self.notes('otra'), [f'La sesión {A[:8]} cerró con 1 punto abierto: #{k} tres. Quedó libre.'])
+
+    def test_session_resumed_inside_the_grace_keeps_its_items(self):
+        i = self.taken()
+        self.end_hook()
+        bus.hook(json.dumps({'session_id': A, 'hook_event_name': 'SessionStart', 'cwd': self.tmp.name,
+                             'source': 'resume'}), host=bus.SERVER_LABEL, tmux='t', c=self.c)
+        self.assertIsNone(self.c.execute('SELECT ended_at FROM sessions WHERE session_id=?', (A,)).fetchone()[0])
+        with mock.patch.object(bus, 'ITEM_RELEASE_GRACE_S', 0):
+            self.assertEqual(bus.item_release_sweep(self.c), [])
+        self.assertEqual(self.item(i)['holder'], A)
+
+    def test_wait_fields_and_deferred_or_owner_kinds_stay(self):
+        o = self.taken('o', '--waits', 'Alex', '--wait-kind', 'owner')
+        df = self.taken('d')
+        self.cli('initiative', 'item', 'wait', str(df), '--on', 'después', '--kind', 'deferred')
+        before = {x: tuple(self.item(x)[k] for k in ('waits_on', 'wait_kind', 'wait_since')) for x in (o, df)}
+        self.end_hook()
+        self.age()
+        bus.item_release_sweep(self.c)
+        for x in (o, df):
+            self.assertEqual(tuple(self.item(x)[k] for k in ('waits_on', 'wait_kind', 'wait_since')), before[x])
+            self.assertEqual(self.item(x)['holder'], '')
+        self.assertEqual((self.item(o)['wait_kind'], self.item(df)['wait_kind']), ('owner', 'deferred'))
+
+    def test_second_call_does_nothing(self):
+        i = self.taken()
+        self.end_hook()
+        self.age()
+        self.assertEqual(bus.item_release_sweep(self.c), [i])
+        n = len(self.notes())
+        with self.c:
+            self.assertEqual(bus.item_release_closed(self.c, A), [])
+        self.assertEqual(bus.item_release_sweep(self.c), [])
+        self.assertEqual(len(self.notes()), n)
+        self.assertEqual(self.item(i)['holder'], '')
+
+    def test_parked_session_keeps_its_items(self):
+        i = self.taken()
+        with self.c:
+            self.c.execute('UPDATE sessions SET parked_at=? WHERE session_id=?', (bus.now(), A))
+        self.end_hook()
+        self.end(A, bus.ago(1))
+        self.assertEqual(bus.item_release_sweep(self.c), [])
+        self.assertEqual(self.item(i)['holder'], A)
+        self.assertEqual(self.notes(), [])
+
+    def test_clear_still_moves_the_items_to_the_new_id(self):
+        i = self.taken()
+        start = lambda s, src: bus.hook(json.dumps({'session_id': s, 'hook_event_name': 'SessionStart',  # noqa: E731
+                                                     'cwd': self.tmp.name, 'source': src}),
+                                         host=bus.SERVER_LABEL, tmux='release-desk', c=self.c)
+        start(A, 'startup')
+        bus.hook(json.dumps({'session_id': A, 'hook_event_name': 'SessionEnd', 'reason': 'clear'}),
+                 host=bus.SERVER_LABEL, tmux='release-desk', c=self.c)
+        start(C, 'clear')
+        self.age(A)
+        self.assertEqual(bus.item_release_sweep(self.c), [])
+        self.assertEqual(self.item(i)['holder'], C)
+
+    def test_handoff_keeps_items_on_the_successor(self):
+        i = self.taken()
+        code, msg = bus.handoff(self.c, A, 'x', 'n', new_sid=C, allow_dirty=True, spawn=False)
+        self.assertEqual(code, 0, msg)
+        self.end_hook()
+        self.end(A, bus.ago(1))
+        self.assertEqual(bus.item_release_sweep(self.c), [])
+        self.assertEqual((self.item(i)['holder'], self.item(i)['state']), (C, 'doing'))
+        self.assertEqual(self.notes(), [])
+
+    def test_successor_keeps_items_left_on_the_old_id(self):
+        i = self.taken()
+        with self.c:
+            bus.touch(self.c, C)
+            self.c.execute('UPDATE sessions SET handoff_from=? WHERE session_id=?', (A, C))
+        self.end_hook()
+        self.age(A)
+        self.assertEqual(bus.item_release_sweep(self.c), [])
+        self.assertEqual(self.item(i)['holder'], A)
+        self.end_hook(C)  # the last session of the chain closes too
+        self.assertEqual(bus.item_release_sweep(self.c), [])  # its grace runs
+        self.age(C)
+        self.assertEqual(bus.item_release_sweep(self.c), [i])
+        self.assertEqual(self.item(i)['holder'], '')
+
+    def test_parked_successor_keeps_items_left_on_the_old_id(self):
+        i = self.taken()
+        with self.c:
+            bus.touch(self.c, C)
+            self.c.execute('UPDATE sessions SET handoff_from=?, parked_at=?, ended_at=? WHERE session_id=?',
+                           (A, bus.ago(1), bus.ago(1), C))
+        self.end(A, bus.ago(1))
+        self.assertEqual(bus.item_release_sweep(self.c), [])
+        self.assertEqual(self.item(i)['holder'], A)
+
+    def test_dead_sweep_only_ends_and_the_sweep_releases_after_the_grace(self):
+        i = self.taken()
+        with mock.patch.object(bus, 'dead_candidates', return_value=[(A, 'local', 'pane gone')]):
+            self.assertEqual([x[0] for x in bus.dead_sweep(self.c)], [A])
+        self.assertEqual(self.item(i)['holder'], A)
+        self.assertEqual(bus.item_release_sweep(self.c), [])
+        self.age()
+        self.assertEqual(bus.item_release_sweep(self.c), [i])
+        self.assertEqual((self.item(i)['holder'], self.item(i)['state']), ('', 'open'))
+        self.assertEqual(len(self.notes()), 1)
+
+    def test_taken_over_row_keeps_its_items(self):
+        i = self.taken()
+        with self.c:
+            bus.take_over(self.c, A, {'pane': 'w1:p1'}, {'id': 1})
+        self.end(A, bus.ago(1))
+        with self.c:
+            self.c.execute("UPDATE events SET at=? WHERE session_id=? AND type='taken-over'", (bus.ago(1), A))
+        self.assertEqual(bus.item_release_sweep(self.c), [])
+        self.assertEqual(self.item(i)['holder'], A)
+
+    def test_sweep_releases_ended_holder_and_leaves_the_others(self):
+        D, P = sid('d'), sid('e')
+        with self.c:
+            bus.touch(self.c, C)
+            bus.touch(self.c, D)
+            bus.touch(self.c, P)
+        gone = self.taken('gone', sess=A)
+        live = self.taken('live', sess=B)
+        parked = self.taken('parked', sess=P)
+        fresh = self.taken('fresh', sess=D)
+        text = self.add('text')
+        unknown = self.add('unknown')
+        with self.c:
+            self.c.execute("UPDATE initiative_items SET holder='Laura', state='doing' WHERE id=?", (text,))
+            self.c.execute("UPDATE initiative_items SET holder=?, state='doing' WHERE id=?", (sid('f'), unknown))
+            self.c.execute('UPDATE sessions SET parked_at=? WHERE session_id=?', (bus.ago(1), P))
+        self.end(A, bus.ago(1))
+        self.end(P, bus.ago(1))
+        self.end(D, bus.ago_s(bus.ITEM_RELEASE_GRACE_S - 120))  # inside the grace: a later pull
+        self.assertEqual(bus.item_release_sweep(self.c), [gone])
+        self.assertEqual(self.holders(gone, live, parked, fresh, text, unknown), ['', B, P, D, 'Laura', sid('f')])
+
+    def test_pull_runs_the_sweep(self):
+        i = self.taken()
+        self.end(A, bus.ago(1))
+        with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'server'}), \
+                mock.patch.object(bus, 'dead_candidates', return_value=[]):
+            bus.pull(self.c)
+        self.assertEqual(self.item(i)['holder'], '')
+
+    def test_laptop_pull_does_not_sweep(self):
+        i = self.taken()
+        self.end(A, bus.ago(1))
+        with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'client'}), \
+                mock.patch.object(bus, 'item_release_sweep') as sweep, \
+                mock.patch.object(bus, 'dead_candidates', return_value=[]), \
+                mock.patch.object(bus, 'herdr_json', return_value={}):
+            bus.pull(self.c)
+        sweep.assert_not_called()
+        self.assertEqual(self.item(i)['holder'], A)
+
+    def test_note_has_no_session_so_the_session_still_owes_its_own_note(self):
+        self.taken()
+        with self.c:
+            bus.claim(self.c, 'initiative', 'demo', A, 'also')
+        self.end_hook()
+        self.age()
+        bus.item_release_sweep(self.c)
+        r = self.c.execute("SELECT session_id, text FROM initiative_notes WHERE text LIKE 'La sesión%'").fetchone()
+        self.assertEqual(r['session_id'], '')
+        self.assertIn(A[:8], r['text'])
+        self.assertIn('demo', bus.initiative_note_due(self.c, A))
+
+    def server_row(self, tmux='task-waaaaaaaa'):
+        with self.c:
+            self.c.execute("UPDATE sessions SET host=?, tmux=? WHERE session_id=?", (bus.SERVER_LABEL, tmux, A))
+
+    def server_sweep(self, names, ps):
+        with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'server'}), \
+                mock.patch.object(bus, 'dead_server_names', return_value=names), \
+                mock.patch.object(bus, 'dead_server_ps', return_value=ps):
+            return bus.item_release_sweep(self.c)
+
+    def test_server_row_whose_tmux_or_process_runs_keeps_its_items(self):
+        i = self.taken()
+        self.server_row()
+        self.age()
+        self.assertEqual(self.server_sweep({'task-waaaaaaaa'}, 'zsh\n'), [])  # tmux alive
+        self.assertEqual(self.server_sweep({'other'}, f'claude --resume {A}\n'), [])  # process alive
+        self.assertEqual(self.server_sweep(None, 'zsh\n'), [])  # tmux did not answer: a doubt
+        self.assertEqual(self.item(i)['holder'], A)
+        self.assertEqual(self.server_sweep({'other'}, 'zsh\n'), [i])  # gone
+
+    def test_laptop_session_end_of_a_taken_over_copy_ends_nothing(self):
+        i = self.taken()
+        with self.c:
+            self.c.execute("UPDATE sessions SET pane='w1:p1' WHERE session_id=?", (A,))
+            bus.take_over(self.c, A, {'pane': 'w1:p1'}, {'id': 1})
+        bus.hook(json.dumps({'session_id': A, 'hook_event_name': 'SessionStart', 'cwd': self.tmp.name,
+                             'source': 'resume'}), host=bus.SERVER_LABEL, tmux='task-waaaaaaaa', c=self.c)
+        self.assertIsNone(self.c.execute('SELECT ended_at FROM sessions WHERE session_id=?', (A,)).fetchone()[0])
+        # reap_taken_over closes the laptop tab later: its SessionEnd comes as a laptop hook
+        bus.hook(json.dumps({'session_id': A, 'hook_event_name': 'SessionEnd', 'reason': 'other'}),
+                 pre={'pane': 'w1:p1', 'cwd': self.tmp.name}, c=self.c)
+        self.assertIsNone(self.c.execute('SELECT ended_at FROM sessions WHERE session_id=?', (A,)).fetchone()[0])
+        with mock.patch.object(bus, 'ITEM_RELEASE_GRACE_S', 0):
+            self.assertEqual(bus.item_release_sweep(self.c), [])
+        self.assertEqual(self.item(i)['holder'], A)
+
+    def test_refused_restart_inside_the_grace_keeps_items(self):
+        # refused_restart_sweep: /exit, then `claude --resume` of the same id on the new account
+        i = self.taken()
+        self.end_hook(reason='prompt_input_exit')
+        bus.hook(json.dumps({'session_id': A, 'hook_event_name': 'SessionStart', 'cwd': self.tmp.name,
+                             'source': 'resume'}), host=bus.SERVER_LABEL, tmux='task-waaaaaaaa', c=self.c)
+        self.assertEqual(self.server_sweep({'other'}, 'zsh\n'), [])
+        self.assertEqual(self.item(i)['holder'], A)
+
+
 class OldServerTest(Base):
     def test_old_server_without_table(self):
         self.add('a')

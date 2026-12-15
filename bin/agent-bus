@@ -172,6 +172,9 @@ ENDED_DAYS = 1
 FRESH_AFTER_S = int(os.environ.get("AGENT_BUS_FRESH_AFTER_S", "3600") or 0)
 PIN_GONE_KEEP_S = 7 * 86400  # s: a pin on an ended session stays this long (a reboot ends all; the owner resumes the same id)
 CLEAR_WINDOW_S = 300  # a /clear's SessionEnd and the new SessionStart come seconds apart
+# s: a closed session's items go free only this long after its end. The harness ends and resumes sessions under the
+# same id within minutes (refused restart, laptop restart, resume for an answer); the starter must not race it.
+ITEM_RELEASE_GRACE_S = max(CLEAR_WINDOW_S, int(os.environ.get("AGENT_BUS_ITEM_RELEASE_GRACE_S", "1800") or 0))
 
 
 TIER_ROUTINE = "routine"  # the router's answer for a task that is not a build (Polar `tier`): it starts on sonnet
@@ -3208,6 +3211,100 @@ def item_holder_move(c, old, new):
                          (new, old)).rowcount
     except sqlite3.Error:  # a bus server from before the items table: the handoff itself must still work
         return 0
+
+
+ITEM_RELEASE_BY = "session-closed"  # updated_by of an item that a closed session left free
+
+
+def item_release_probe():
+    """row -> True when the process of that session may still run. Only the server can look (its rows: tmux and ps,
+    the dead_candidates rule); a failed look counts as running (no release from a doubt). Laptop and agent-machine
+    rows: False, the grace alone decides (their SessionEnd and dead_sweep end a row only when its process is gone;
+    the laptop copy of a taken-over session ends nothing: hook() drops it)."""
+    cache = {}
+
+    def runs(r):
+        if bus_role() != "server" or (r["host"] or "local") != SERVER_LABEL:
+            return False
+        if "s" not in cache:
+            cache["s"] = (dead_server_names(), dead_server_ps())
+        names, text = cache["s"]
+        if names is None or text is None:
+            return True
+        sid = r["session_id"]
+        return bool((r["tmux"] and r["tmux"] in names) or sid in text or any(sid[:8] in n for n in names))
+    return runs
+
+
+def item_release_due(c, sid, runs=None):
+    """True when the session `sid` is closed for good: the bus knows it, it ended at least ITEM_RELEASE_GRACE_S ago
+    (a resume clears ended_at), it is not parked and no session goes on from it, or the last session of its chain
+    (successor(): handoff, fresh wake) is closed for good the same way. A text holder or an unknown id: False. A row
+    that a take-over ended (take_over, take_over_lost_one) moves to the server under the same id: False. `runs`
+    (item_release_probe): a row whose process still runs is not closed."""
+    if not sid:
+        return False
+    before = ago_s(ITEM_RELEASE_GRACE_S)
+    for s in dict.fromkeys((sid, successor(c, sid))):
+        r = c.execute("SELECT session_id, ended_at, parked_at, host, tmux FROM sessions WHERE session_id=?",
+                      (s,)).fetchone()
+        if not (r and r["ended_at"] and r["ended_at"] <= before and not r["parked_at"]):
+            return False
+        if c.execute("SELECT 1 FROM events WHERE session_id=? AND type='taken-over' AND at>=? LIMIT 1",
+                     (s, r["ended_at"])).fetchone():
+            return False
+        if runs and runs(r):
+            return False
+    return True
+
+
+def item_release_closed(c, sid):
+    """The session `sid` closed with items in its name: each open or doing item goes back to open with no holder.
+    The wait (waits_on, wait_kind, wait_since) and the rest stay. One note for each initiative, with no session (a
+    bus note: `sid` is only in the text, so it does not count as that session's note in initiative_note_due). The
+    caller checks item_release_due and holds the write. Returns the ids it released; a second call finds none and
+    writes nothing."""
+    try:
+        rows = c.execute("SELECT id, slug, title, state FROM initiative_items WHERE holder=? AND state IN ('open', "
+                         "'doing') ORDER BY slug, pos, id", (sid,)).fetchall() if sid else []
+    except sqlite3.Error:  # a bus server from before the items table
+        return []
+    done, by_slug = [], {}
+    for r in rows:
+        try:
+            item_write(c, r["id"], ITEM_RELEASE_BY, guard=(["open", "doing"], sid), holder="", state="open")
+        except ItemError:  # someone took it meanwhile
+            continue
+        done.append(r["id"])
+        by_slug.setdefault(r["slug"], []).append(r)
+    t = now()
+    for slug, its in by_slug.items():
+        n = len(its)
+        what = "; ".join(f"#{r['id']} {clip_text(r['title'] or '', 60)}" for r in its)
+        text = (f"La sesión {sid[:8]} cerró con {n} {'punto abierto' if n == 1 else 'puntos abiertos'}: {what}. "
+                + ("Quedó libre." if n == 1 else "Quedaron libres."))
+        c.execute("INSERT INTO initiative_notes(slug, at, session_id, text) VALUES(?,?,?,?)", (slug, t, "", text))
+    return done
+
+
+def item_release_sweep(c, probe=None):
+    """The one path that frees items: release the items of every closed session (item_release_due). SessionEnd and
+    dead_sweep only set ended_at; this sweep (each the server pull) waits ITEM_RELEASE_GRACE_S, so a resume under the
+    same id or a /clear's new id comes first. One read when nothing is due; tmux and ps only for a due the server
+    row. Returns the released ids."""
+    try:
+        holders = [r["holder"] for r in c.execute(
+            """SELECT DISTINCT i.holder FROM initiative_items i JOIN sessions s ON s.session_id=i.holder
+               WHERE i.state IN ('open', 'doing') AND s.ended_at IS NOT NULL AND s.ended_at<=? AND s.parked_at IS NULL""",
+            (ago_s(ITEM_RELEASE_GRACE_S),))]
+    except sqlite3.Error:  # a bus server from before the items table
+        return []
+    out, runs = [], (probe or item_release_probe)()
+    for h in holders:
+        if item_release_due(c, h, runs):
+            with c:
+                out += item_release_closed(c, h)
+    return out
 
 
 def item_take(c, iid, sid):
@@ -10682,6 +10779,14 @@ def pull(c, max_n=5, budget=60.0):
             raise
         except Exception as e:
             log_line(f"dead sweep: {e}")
+    if role == "server":  # items of a session that closed for good go free; only the server can see its tmux
+        try:
+            for iid in item_release_sweep(c):
+                log_line(f"item {iid}: released, its session closed")
+        except BusOffline:
+            raise
+        except Exception as e:
+            log_line(f"item release sweep: {e}")
     try:  # a pin follows its session; this catches a successor no hook point saw (one read when no pin exists)
         pin_sweep(c)
     except BusOffline:
