@@ -108,6 +108,7 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       `notmine` writes a «no es mío» line itself.
   agent-bus pull [--max 5] [--budget 60]   (retry the queued deliveries of this machine's sessions)
   agent-bus deliveries [--open] [--max 30] [--session ID] [--json]
+  agent-bus machines [--json]   (each machine: harness commit, installed agent-bus, same or different from the server)
   agent-bus limit-log [--since 24h|7d|ISO] [--session ID|NAME] [--json] [-n 200]   (what the limit sweeps did and why
       they did not act: lines of limit-sweeps.jsonl in the state folder of this machine; `.1` is read first)
   agent-bus trust <dir> [--imports]   (pre-accept Claude folder trust, only inside ~/work or AGENT_BUS_TRUST_ROOTS; --imports: also
@@ -9006,6 +9007,37 @@ IDLE_STAGE_MAX = 2         # stages started in one pull
 HERDR_WORKING = "working"  # `herdr agent list` agent_status of a turn that runs (others: idle, done, blocked, unknown)
 
 
+HARNESS_VERSION_TTL_S = 300  # s: the git reads of harness_version are reused this long while the script is the same
+HARNESS_BUS_PATH = "bin/agent-bus"
+
+
+def harness_version(old=None, now_t=None):
+    """What this machine runs, for the machines row (data.harness): bus = git blob sha1 of the installed script (the
+    same value as `git rev-parse <commit>:bin/agent-bus`), commit and repo_bus = HEAD of the harness
+    repo here (None when it is missing). Never raises: a heartbeat must not fail for this."""
+    old = old if isinstance(old, dict) else None
+    t = now_t or now()
+    try:
+        with open(os.path.realpath(__file__), "rb") as f:
+            raw = f.read()
+        bus_sha = hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()
+        if old and old.get("bus") == bus_sha and time.time() - _ts_epoch(old.get("at")) < HARNESS_VERSION_TTL_S:
+            return old
+        repo = os.environ.get("AGENT_HARNESS_REPO") or os.path.expanduser("~/agent-harness")
+        out = {"bus": bus_sha, "commit": None, "repo_bus": None, "at": t}
+        if os.path.isdir(repo):
+            for key, rev in (("commit", "HEAD"), ("repo_bus", "HEAD:" + HARNESS_BUS_PATH)):
+                try:
+                    r = subprocess.run(["git", "-C", repo, "rev-parse", rev], capture_output=True, text=True, timeout=5)
+                    v = r.stdout.strip()
+                    out[key] = v if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", v) else None
+                except Exception:
+                    pass
+        return out
+    except Exception:
+        return old or {"bus": None, "commit": None, "repo_bus": None, "at": t}
+
+
 def laptop_heartbeat(c, agents=None):
     """Laptop pull: the heartbeat, with the Herdr status of each Claude session at this time (data: {at, status}).
     A lost-laptop takeover moves only a session that was working at the last heartbeat."""
@@ -9027,6 +9059,7 @@ def laptop_heartbeat(c, agents=None):
         old, since = {}, t
     data = dict(old)
     data["present_since"] = since
+    data["harness"] = harness_version(old.get("harness"))
     if agents is not None:
         data.update({"at": t, "status": st})
     with c:  # no agent list (a heartbeat during a long wake): the last status stays
@@ -9077,14 +9110,51 @@ def server_tick(c, busy=False):
     t = now()
     r = c.execute("SELECT seen, data FROM machines WHERE name=?", (SERVER_TICK_NAME,)).fetchone()
     try:
-        up = json.loads(r["data"] or "{}").get("up_since") if r else None
-    except ValueError:
-        up = None
+        od = json.loads(r["data"] or "{}") if r else {}
+        up = od.get("up_since")
+    except (ValueError, AttributeError):
+        od, up = {}, None
     if not r or not up or (not busy and (r["seen"] or "") < ago_s(SERVER_GAP_S)):
         up = t
     with c:
         c.execute("INSERT INTO machines(name, seen, data) VALUES(?, ?, ?) ON CONFLICT(name) DO UPDATE SET "
-                  "seen=excluded.seen, data=excluded.data", (SERVER_TICK_NAME, t, json.dumps({"up_since": up})))
+                  "seen=excluded.seen, data=excluded.data", (SERVER_TICK_NAME, t, json.dumps({"up_since": up, "harness": harness_version(od.get("harness"))})))
+
+
+def machine_versions(c):
+    """One dict per machines row (the server first, then by name): the harness version it reported and how it compares
+    with the harness repo on that machine and with the server. None = not known (a row from an old bus version)."""
+    rows = []
+    for r in c.execute("SELECT name, seen, data FROM machines").fetchall():
+        try:
+            d = json.loads(r["data"] or "{}")
+        except ValueError:
+            d = {}
+        h = d.get("harness") if isinstance(d, dict) else None
+        h = h if isinstance(h, dict) else {}
+        rows.append({"name": r["name"], "seen": r["seen"], "away": bool(not r["seen"] or r["seen"] < ago_s(LAPTOP_AWAY_S)),
+                     "commit": h.get("commit"), "bus": h.get("bus"), "repo_bus": h.get("repo_bus"), "at": h.get("at"),
+                     "installed_matches_repo": (h["bus"] == h["repo_bus"]) if h.get("bus") and h.get("repo_bus") else None})
+    rows.sort(key=lambda m: (m["name"] != SERVER_TICK_NAME, m["name"]))
+    srv = next((m["bus"] for m in rows if m["name"] == SERVER_TICK_NAME), None)
+    for m in rows:
+        m["same_as_server"] = (m["bus"] == srv) if m["name"] != SERVER_TICK_NAME and m["bus"] and srv else None
+    return rows
+
+
+def machines_text(rows):
+    out = []
+    for m in rows:
+        age = "-"
+        if m["seen"]:
+            n = max(0, int(time.time() - _ts_epoch(m["seen"])))
+            age = f"{n}s ago" if n < 90 else f"{n // 60}m ago" if n < 5400 else f"{n // 3600}h ago" if n < 172800 else f"{n // 86400}d ago"
+        m2 = {"machine": m["name"], "seen": age + (" (away)" if m["away"] else ""),
+              "commit": (m["commit"] or "-")[:7], "bus": (m["bus"] or "-")[:7],
+              "installed": {True: "= repo", False: "differs from repo", None: "-"}[m["installed_matches_repo"]],
+              "vs server": {True: "same", False: "different", None: "-"}[m["same_as_server"]]}
+        out.append(m2)
+    return table(out, ["machine", "seen", "commit", "bus", "installed", "vs server"])
 
 
 def laptop_away(c, after=None):
@@ -12296,6 +12366,9 @@ def cli(argv):
             d["outcome"] = (d["outcome"] or "")[:90]
             rows.append(d)
         print(table(rows, ["id", "session", "host", "source", "created_at", "tries", "status", "outcome"]))
+    elif cmd == "machines":
+        rows = machine_versions(c)
+        print(json.dumps(rows, ensure_ascii=False) if "--json" in args else machines_text(rows))
     elif cmd == "due":
         n = due(c)
         try:

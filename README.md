@@ -157,6 +157,7 @@ set. The result of the last run is in `<state>/last.json`. `harness-canary --rea
 | `HARNESS_CANARY_PUSH_HINT` | text of the push-off alarm (one alarm per 12 h) | a generic «turn push on again» line |
 | `HARNESS_CANARY_DRIFT_REPOS` | colon-separated git repos that must match `origin/main` (dirty tree or unmerged HEAD alarms once per 12 h) | none: drift step skipped |
 | `HARNESS_CANARY_FETCH_TIMEOUT` | seconds for the drift step's `git fetch` (a failed fetch is not drift) | `20` |
+| `AGENT_HARNESS_REPO` | harness git repo that `agent-bus machines` reads the commit from | `~/agent-harness` |
 | `AGENT_BUS_TZ` | time zone of `agent-bus followup` times (an IANA name) | `UTC` |
 | `AGENT_BUS_TRUST_ROOTS` | comma list of folders in `~` where `agent-bus trust` may pre-accept Claude folder trust | `work` |
 | `HARNESS_CANARY_MANDO_CWD` | folder where those two commands run | current folder |

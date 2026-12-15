@@ -89,3 +89,4 @@ _unittest.TestCase.run = _run_with_polar_guard
 os.environ.setdefault('HARNESS_ALARM', '0')  # no test may push or notify the owner; a test of a wire-in uses its own fake bin
 os.environ['HARNESS_ALARM_SLACK_TOKEN_FILE'] = '/nonexistent/harness-alarm-test-token'  # never the real bot token
 os.environ['HARNESS_ALARM_SLACK_URL'] = 'http://127.0.0.1:9/never'
+os.environ.setdefault('AGENT_HARNESS_REPO', os.path.join(os.path.dirname(DEFAULT_DB), 'no-harness-repo'))  # no git run on the real ~/agent-harness
