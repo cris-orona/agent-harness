@@ -19,7 +19,15 @@ if a[:2] == ["ask", "decision"]:
                   "context": a[a.index("--context") + 1], "chosen_option": None,
                   "options": [a[i + 1] for i, x in enumerate(a) if x == "--option"],
                   "text": open(a[a.index("--text-file") + 1]).read() if "--text-file" in a else None}
+    cards[cid]["requester"] = a[a.index("--requester") + 1]
+    if "--replaces" in a:
+        old = cards[cid]["replaces"] = a[a.index("--replaces") + 1]
+        if os.path.exists(os.path.join(os.environ["HOME"], "go-now")): cards[old].update(status="chosen", chosen_option="go")
+        if cards[old]["status"] in ("shown", "pending", "revise", "noted"): cards[old]["status"] = "replaced"
     json.dump(cards, open(path, "w")); print(json.dumps({"id": cid}))
+elif a[:1] == ["discard"]:
+    cards[a[1]]["status"] = "discarded"
+    json.dump(cards, open(path, "w")); print(json.dumps({"id": a[1]}))
 elif a[:1] == ["status"]:
     print(json.dumps(cards[a[1]]))
 else:
@@ -144,6 +152,96 @@ class ProdOpTest(unittest.TestCase):
         card = next(iter(self.cards().values()))
         self.assertTrue(card['title'].startswith('Producción: toy hi'))
         self.assertEqual(card['options'], ['go:Correr en producción', 'no:No correr'])
+
+    DESK = 'aaaa1111 release-desk'
+
+    def make_script(self, name):
+        d = self.home / 'scripts' / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / 'run.sh').write_text('echo "mode=$1"; [ "$1" = apply ] && touch "$HOME/applied"; exit 0\n')
+
+    def rehearsal(self, n, requester=DESK, name='rehearsal-%s'):
+        self.make_script(name % n)
+        p = self.run_tool('request', 'script', '--name', name % n, '--why', 'Rehearse', '--requester', requester)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        op = next(o for o in self.ops() if o['spec']['name'] == name % n)
+        return op, self.cards()[op['polar_id']]
+
+    def ops(self):
+        return [json.loads(f.read_text()) for f in (self.home / '.local/state/prod-op/ops').glob('*/op.json')]
+
+    def op(self, op_id):
+        return json.loads((self.home / '.local/state/prod-op/ops' / op_id / 'op.json').read_text())
+
+    def set_status(self, card_id, status, option=None):
+        cards = self.cards()
+        cards[card_id].update(status=status, chosen_option=option)
+        (self.home / 'polar.json').write_text(json.dumps(cards))
+
+    def test_a_new_rehearsal_takes_the_place_of_the_open_card(self):
+        old, card = self.rehearsal(3814)
+        self.assertNotIn('replaces', card)
+        new, card = self.rehearsal('3816b')
+        self.assertEqual(card['replaces'], old['polar_id'])
+        self.assertIn('3814', card['text'])
+        self.assertEqual(self.cards()[old['polar_id']]['status'], 'replaced')
+        self.assertEqual((self.op(old['id'])['state'], self.op(old['id'])['superseded_by']), ('superseded', new['id']))
+        self.assertEqual([c['status'] for c in self.cards().values()].count('shown'), 1)
+        p = self.run_tool('run', old['id'])
+        self.assertEqual(p.returncode, 2)
+        self.assertIn('superseded', p.stderr)
+        self.set_status(new['polar_id'], 'chosen', 'go')
+        self.assertEqual(self.run_tool('run', new['id']).returncode, 0)
+
+    def test_an_answered_rehearsal_card_is_not_replaced(self):
+        for n, status in ((1, 'chosen'), (2, 'discarded'), (3, 'expired'), (4, 'revise')):
+            old, _ = self.rehearsal(n)
+            self.set_status(old['polar_id'], status, 'go' if status == 'chosen' else None)
+            new, card = self.rehearsal(n + 10)
+            self.assertNotIn('replaces', card, status)     # the phone must ring: the owner has to answer again
+            self.assertEqual(self.op(old['id'])['state'], 'pending')
+            self.set_status(new['polar_id'], 'discarded')
+
+    def test_a_go_in_the_same_moment_withdraws_the_new_card(self):
+        old, _ = self.rehearsal(70)
+        self.make_script('rehearsal-71')
+        (self.home / 'go-now').touch()      # the Go lands after prod-op read the old card as open
+        p = self.run_tool('request', 'script', '--name', 'rehearsal-71', '--why', 'x', '--requester', self.DESK)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn('answered the open rehearsal card ' + old['polar_id'], p.stderr)
+        self.assertEqual(sorted(c['status'] for c in self.cards().values()), ['chosen', 'discarded'])
+        self.assertEqual([(o['id'], o['state']) for o in self.ops()], [(old['id'], 'pending')])
+        (self.home / 'go-now').unlink()
+        _, card = self.rehearsal('71b')
+        self.assertNotIn('replaces', card)  # this one reaches the phone
+
+    def test_only_desk_rehearsals_replace_each_other(self):
+        other, _ = self.rehearsal('x', name='seed-%s')                     # another script of the desk
+        feature, _ = self.rehearsal(50, requester='aaaa laptop-tab')       # a rehearsal of a feature session
+        _, card = self.rehearsal(51)
+        self.assertNotIn('replaces', card)
+        _, card = self.rehearsal(52, requester='bbbb laptop-tab')
+        self.assertNotIn('replaces', card)
+        for op in (other, feature):
+            self.assertEqual(self.cards()[op['polar_id']]['status'], 'shown')
+            self.assertEqual(self.op(op['id'])['state'], 'pending')
+
+    def test_older_open_rehearsal_cards_are_withdrawn(self):
+        a, _ = self.rehearsal(60)
+        b, _ = self.rehearsal(61, requester='aaaa laptop-tab')
+        for op, at in ((a, '2'), (b, '1')):     # two open desk cards from before this rule
+            f = self.home / f'.local/state/prod-op/ops/{op["id"]}/op.json'
+            o = json.loads(f.read_text())
+            o['created_at'] = o['created_at'][:-2] + at + 'Z'
+            f.write_text(json.dumps(o))
+        cards = self.cards()
+        cards[b['polar_id']]['requester'] = 'prod-op x aaaa1111 release-desk'
+        (self.home / 'polar.json').write_text(json.dumps(cards))
+        _, card = self.rehearsal(62)
+        self.assertEqual(card['replaces'], a['polar_id'])
+        self.assertEqual(self.cards()[a['polar_id']]['status'], 'replaced')
+        self.assertEqual(self.cards()[b['polar_id']]['status'], 'discarded')
+        self.assertEqual({self.op(o['id'])['state'] for o in (a, b)}, {'superseded'})
 
     def test_script_kind_uses_the_pinned_copy(self):
         src = self.home / 'scripts/seed-x'

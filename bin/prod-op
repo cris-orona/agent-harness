@@ -41,7 +41,9 @@ build_<kind> and apply_<kind> function and registering them in BUILD and APPLY.
 Environment: POLAR_BIN (approval app CLI, default `polar`), PROD_OP_SCRIPT_ROOT (default ~/.local/share/agent-tasks),
 PROD_OP_PLUGINS (a folder of *.py plugins, see below), PROD_OP_S_ORG (GitHub organisation for lane S; unset =
 lane S off), PROD_OP_STANDING, PROD_OP_S_DAILY_MAX, PROD_OP_DRY_TIMEOUT (lane S), PROD_OP_SECRET_EXTRA (one more regex to hide in output),
-PROD_OP_TMUX (tmux path if it is not on PATH), AGENT_BUS_LANG (en or es: the owner-facing card text).
+PROD_OP_TMUX (tmux path if it is not on PATH), PROD_OP_REHEARSAL_RE (script names that count as a
+rehearsal; one group for its number; default `rehearsal-(\d+)[a-z]?`), PROD_OP_DESK_REQUESTER (requester word of the
+release desk; default `release-desk`), AGENT_BUS_LANG (en or es: the owner-facing card text).
 
 Plugins: PROD_OP_PLUGINS=<dir>. prod-op imports each <dir>/*.py in name order and calls its `register(op)`.
 `op` is this module. A plugin adds one kind with
@@ -179,7 +181,7 @@ TEXTS = {
            'why_err': '--why: one plain line for the owner',
            'script_detail': 'Script {name}, files: {names}. Read it first: prod-op show ID',
            'dry_head': 'Dry run (first 20 lines)', 'no_output': '(no output)', 'files_head': 'Files',
-           'read_first': 'Read first:', 'a_ok_title': 'Production (A, ran): ', 'a_fail_title': 'Production (A, failed): ',
+           'read_first': 'Read first:', 'replaces': 'Replaces the card of rehearsal #{n}, which no longer runs.', 'a_ok_title': 'Production (A, ran): ', 'a_fail_title': 'Production (A, failed): ',
            'a_ok_line': 'Done without a Go by a fixed rule: ', 'a_fail_line': 'Failed; nothing changed, or check it: ',
            'a_section': '## Lane A\nIt ran without a Go because the rule "{rule}" allows it. ',
            'a_undo': '"Undo" puts it back.', 'a_failed': 'It failed: read the output.',
@@ -204,7 +206,7 @@ TEXTS = {
            'why_err': '--why: one plain line in Spanish for the owner',
            'script_detail': 'Script {name}, archivos: {names}. Ver antes: prod-op show ID',
            'dry_head': 'Prueba en seco (primeras 20 líneas)', 'no_output': '(sin salida)', 'files_head': 'Archivos',
-           'read_first': 'Ver antes:', 'a_ok_title': 'Producción (A, ya corrió): ', 'a_fail_title': 'Producción (A, falló): ',
+           'read_first': 'Ver antes:', 'replaces': 'Reemplaza la tarjeta del ensayo #{n}, que ya no corre.', 'a_ok_title': 'Producción (A, ya corrió): ', 'a_fail_title': 'Producción (A, falló): ',
            'a_ok_line': 'Hecho sin Go por regla fija: ', 'a_fail_line': 'Falló; no cambió nada o revisa: ',
            'a_section': '## Carril A\nCorrió sin Go porque la regla «{rule}» lo permite. ',
            'a_undo': '«Deshacer» lo regresa a como estaba.', 'a_failed': 'Falló: revisa la salida.',
@@ -881,6 +883,55 @@ def card_text(explain, dry, files, op_id):
             + '\n```\n\n## ' + txt('files_head') + f'\n{files}\n\n' + txt('read_first') + f' prod-op show {op_id}\n')
 
 
+# A rehearsal request is a script whose name matches this (one group: its number). A desk request carries the
+# requester word below. Both are settings: PROD_OP_REHEARSAL_RE and PROD_OP_DESK_REQUESTER.
+REHEARSAL = re.compile(os.environ.get('PROD_OP_REHEARSAL_RE') or r'rehearsal-(\d+)[a-z]?')
+DESK_REQUESTER = os.environ.get('PROD_OP_DESK_REQUESTER') or 'release-desk'
+
+
+def open_rehearsals(spec, requester):
+    """The release desk's rehearsal requests whose card still waits for the owner, newest first: [(folder, op)].
+    Empty unless this request is a desk rehearsal too. A card with a Go, or one that the owner answered in another
+    way, is never in the list: the next card must reach his phone."""
+    if spec['kind'] != 'script' or not REHEARSAL.fullmatch(spec.get('name', '')) or DESK_REQUESTER not in requester.split():
+        return []
+    rows = []
+    for d in OPS.iterdir():
+        try:
+            op = json.loads((d / 'op.json').read_text())
+            if op['state'] != 'pending' or not op.get('polar_id') or op['spec'].get('lane') in ('A', 'S') \
+                    or not REHEARSAL.fullmatch(op['spec'].get('name', '')):
+                continue
+            age = datetime.now(timezone.utc) - datetime.strptime(op['created_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+            if age.total_seconds() > GO_HOURS * 3600:
+                continue   # its card expired; do not ask Polar about every old request
+            st = polar(['status', op['polar_id']])
+        except (OSError, ValueError, KeyError, Refuse):
+            continue
+        if st.get('status') in ('shown', 'pending') and DESK_REQUESTER in str(st.get('requester') or '').split():
+            rows.append((d, op))
+    return sorted(rows, key=lambda r: r[1]['created_at'], reverse=True)
+
+
+def close_rehearsals(olds, op_id):
+    """After the new card exists: the requests it replaces never run. `--replaces` closed the newest old card; any
+    other open one is withdrawn here. An old one that is not closed keeps its request."""
+    for i, (d, op) in enumerate(olds):
+        try:
+            if i:
+                polar(['discard', op['polar_id']])
+            status = polar(['status', op['polar_id']]).get('status')
+            if status not in ('replaced', 'discarded'):
+                raise Refuse(f'it is {status}')
+            op['state'], op['superseded_by'] = 'superseded', op_id
+            save(d, op)
+            ledger({'at': now(), 'event': 'superseded', 'id': op['id'], 'polar_id': op['polar_id'], 'by': op_id})
+        except (ValueError, OSError, Refuse) as e:
+            print(f'old rehearsal {op["id"]}: card {op["polar_id"]} not closed ({e})')
+            continue
+        print(f'old rehearsal {op["id"]} ({op["spec"]["name"]}): card {op["polar_id"]} {status}; it never runs')
+
+
 def lane_lock():
     """An exclusive lock on the state folder, held from the lane A check until the A run is logged, so two
     requests at the same time cannot both pass the daily cap. Close the returned file to release it."""
@@ -930,12 +981,26 @@ def cmd_request(a):
             line2, room = line2[:200] + '…', 79
         context = (why if len(why) <= room else why[:room - 1] + '…') + '\n' + line2
         files = ', '.join(sorted(spec['files'])) if spec.get('files') else detail
+        olds = open_rehearsals(spec, requester)
+        if olds:   # one open rehearsal card: this one takes its place, with no second phone notice
+            explain += '\n\n' + txt('replaces', n=REHEARSAL.fullmatch(olds[0][1]['spec']['name'])[1])
         (d / 'card.md').write_text(card_text(explain, dry, files, op_id))
         card = polar(['ask', 'decision', '--text-file', str(d / 'card.md'), '--title', title, '--context', context, '--force-context',
                       '--expires-hours', str(GO_HOURS),
+                      *(['--replaces', olds[0][1]['polar_id']] if olds else []),
                       '--requester', requester,
                       '--requester-label', a.requester_label or f'prod-op {lane} {a.kind}',
                       '--option', 'go:' + txt('go'), '--option', 'no:' + txt('no')])
+        if olds:
+            old = olds[0][1]['polar_id']
+            try:
+                status = polar(['status', old]).get('status')
+            except (ValueError, Refuse):
+                status = 'replaced'    # not read: keep the request, its card is out; `run` still needs a Go on it
+            if status != 'replaced':   # he answered it in this same moment: a quiet new card would wait unseen
+                polar(['discard', card['id']])
+                raise Refuse(f'the owner answered the open rehearsal card {old} just now ({status}); the new card '
+                             f'{card["id"]} is withdrawn. Read that answer, then make this request again if you still need it')
     except BaseException:
         # Delete only an op that never got its op.json. A lane A op saves op.json before it writes, so a crash or
         # Ctrl-C after the write keeps the record and its undo.
@@ -953,6 +1018,7 @@ def cmd_request(a):
     print(f'op {op_id}: lane {lane} ({rule}). Polar card {card["id"]} sent: «{title}»\n{context}')
     print(f'dry run (full: {d}/dry.out):\n{tail(dry, 20)}')
     print(f'After Go: prod-op run {op_id}')
+    close_rehearsals(olds, op_id)
     return 0
 
 
