@@ -3676,7 +3676,7 @@ def item_command(c, args, pos):
         if cols.get("lane", "small") not in ITEM_LANES or cols.get("source", "native") not in ITEM_SOURCES:
             raise ItemError("bad --lane or --source.")
         if "tier" in cols or "lane" in cols:  # the pair after the edit: routine never goes with large work
-            item_check_tier(cols.get("tier", r["tier"]), cols.get("lane", r["lane"]))
+            item_check_tier(cols.get("tier", dict(r).get("tier", "")), cols.get("lane", r["lane"]))
         if cols.get("source") == "github":
             raise ItemError("only sync-mirror writes GitHub items.")
     with c:
