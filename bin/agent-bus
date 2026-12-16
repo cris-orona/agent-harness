@@ -70,8 +70,10 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus handoff --note-file - [--about "<line>"] [--allow-dirty]   (long session: continue as a NEW session from the note)
   agent-bus waits [--open] | unpark SESSION | note [SESSION]
   agent-bus harness-sync [--json]   (laptop only: fast-forward the harness repo to origin main and install it with sync.py;
-      never forced. The laptop pull starts it when the server reports a new harness commit. Result ok | updated |
+      never forced. The laptop starts it seconds after a push of main. Result ok | updated |
       not_main | dirty | fetch_failed | not_ff | ahead | conflict | apply_failed; shown in `agent-bus machines`)
+  agent-bus harness-listen   (laptop only, the pull keeps one running: one ssh link to `agent-bus harness-watch` on
+      the server, which prints the commit of main when a push changes it; each new commit starts harness-sync)
   A session that stops at a Claude Code question before its input box («Resume this conversation?», the folder
       trust question): the bus presses no key; the owner gets one Polar card. A message for a live session with no
       free input box stays queued and is typed when the box is free; the router gets one note after 30 min.
@@ -9326,6 +9328,14 @@ HARNESS_VERSION_TTL_S = 300  # s: the git reads of harness_version are reused th
 HARNESS_BUS_PATH = "bin/agent-bus"
 
 
+def harness_head_mark(repo):
+    """The mtime of the repo's HEAD log: it changes when HEAD moves (commit, merge, checkout). None: no such file."""
+    try:
+        return os.stat(os.path.join(repo, ".git", "logs", "HEAD")).st_mtime_ns
+    except OSError:
+        return None
+
+
 def harness_version(old=None, now_t=None):
     """What this machine runs, for the machines row (data.harness): bus = git blob sha1 of the installed script (the
     same value as `git rev-parse <commit>:bin/agent-bus`), commit and repo_bus = HEAD of the harness
@@ -9336,10 +9346,12 @@ def harness_version(old=None, now_t=None):
         with open(os.path.realpath(__file__), "rb") as f:
             raw = f.read()
         bus_sha = hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()
-        if old and old.get("bus") == bus_sha and time.time() - _ts_epoch(old.get("at")) < HARNESS_VERSION_TTL_S:
-            return old
         repo = os.environ.get("AGENT_HARNESS_REPO") or os.path.expanduser("~/agent-harness")
-        out = {"bus": bus_sha, "commit": None, "repo_bus": None, "at": t}
+        mark = harness_head_mark(repo)  # read before the git calls: a HEAD that moves during them is read again
+        if old and old.get("bus") == bus_sha and old.get("head_mark") == mark and \
+                time.time() - _ts_epoch(old.get("at")) < HARNESS_VERSION_TTL_S:
+            return old
+        out = {"bus": bus_sha, "commit": None, "repo_bus": None, "at": t, "head_mark": mark}
         if os.path.isdir(repo):
             for key, rev in (("commit", "HEAD"), ("repo_bus", "HEAD:" + HARNESS_BUS_PATH)):
                 try:
@@ -9432,10 +9444,14 @@ def harness_sync_save(d):
 
 
 def harness_server_commit(c):
-    """The harness commit the server reports in its machines row (40 hex), or None."""
+    """The harness commit the server reports in its machines row (40 hex), or None. None too when the last good run
+    here started after the server read that commit: the run installed the same commit or a newer one."""
     r = c.execute("SELECT data FROM machines WHERE name=?", (SERVER_TICK_NAME,)).fetchone()
     h = (json.loads(r["data"] or "{}") or {}).get("harness") if r else None
     v = h.get("commit") if isinstance(h, dict) else None
+    st = harness_sync_state()
+    if v and st.get("result") in HARNESS_SYNC_GOOD and _ts_epoch(st.get("at")) > _ts_epoch(h.get("at")):
+        return None
     return v if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{40}", v) else None
 
 
@@ -9455,13 +9471,147 @@ def start_harness_sync(target):
         return False
 
 
+def harness_sync_due(target):
+    """Does commit `target` need a run now? No: the last good run was for it or installed it, or the last run for it
+    failed less than HARNESS_SYNC_RETRY_S ago."""
+    st = harness_sync_state()
+    if st.get("result") in HARNESS_SYNC_GOOD:
+        return target not in (st.get("target"), st.get("after"))
+    return target != st.get("target") or time.time() - _ts_epoch(st.get("at")) >= HARNESS_SYNC_RETRY_S
+
+
+# The fast path (2026-12-15). the server cannot reach the laptop (no ssh server there), so the laptop holds one ssh
+# link: `harness-listen` here reads the lines of `harness-watch` there. harness_follow below stays as the fallback.
+HARNESS_WATCH_EVERY_S = 1     # s between two reads of the main ref on the server (one small file)
+HARNESS_WATCH_BEAT_S = 15     # s between two «.» lines: a side whose link is gone learns it and ends
+HARNESS_LISTEN_SILENT_S = 45  # s with no line before the listener ends; the next laptop pull starts a new one
+
+
+def harness_main_ref(bare):
+    """The commit of main in the bare harness repo (40 hex), or None."""
+    try:
+        with open(os.path.join(bare, "refs", "heads", "main")) as fh:
+            v = fh.read().strip()
+    except OSError:  # a packed ref
+        v = _hs_run(bare, ["git", "-C", bare, "rev-parse", "refs/heads/main"], dict(os.environ), 10)[1]
+    return v if re.fullmatch(r"[0-9a-f]{40}", v) else None
+
+
+def harness_watch():
+    """`agent-bus harness-watch` (the server; the laptop runs it over ssh): print the commit of main at the start and
+    after each push, and «.» each HARNESS_WATCH_BEAT_S. Ends when nobody reads."""
+    bare = os.environ.get("AGENT_HARNESS_BARE") or os.path.expanduser("~/git/agent-harness.git")
+    last, beat = None, 0.0
+    try:
+        while True:
+            v = harness_main_ref(bare)
+            if v and v != last:
+                last, beat = v, time.time()
+                print(v, flush=True)
+            elif time.time() - beat >= HARNESS_WATCH_BEAT_S:
+                beat = time.time()
+                print(".", flush=True)
+            time.sleep(HARNESS_WATCH_EVERY_S)
+    except (BrokenPipeError, KeyboardInterrupt):
+        os._exit(0)  # no flush of the broken stdout
+
+
+def harness_watch_cmd():
+    """The command that starts harness-watch on the server. AGENT_BUS_WATCH_CMD (tests) is a shell line. ControlPath
+    none: a link of its own, so a stale shared link cannot hold it."""
+    import shlex
+    cmd = os.environ.get("AGENT_BUS_WATCH_CMD")
+    if cmd:
+        return shlex.split(cmd)
+    return ["ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=10",
+            "-o", "ServerAliveCountMax=3", "-o", "ControlPath=none", SERVER_HOST,
+            '"$HOME/.local/bin/agent-bus" harness-watch']
+
+
+def start_harness_listen():
+    """Laptop pull: start `agent-bus harness-listen` in the background unless one runs. AGENT_BUS_HARNESS_LISTEN=0
+    turns it off (tests, rollback). True when started."""
+    if os.environ.get("AGENT_BUS_HARNESS_LISTEN") == "0":
+        return False
+    fd = _lock("harness-listen.lock", wait=0)
+    if fd is None:
+        return False
+    _unlock(fd)
+    try:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "harness-listen"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+    except OSError:
+        return False
+
+
+def harness_listen_sync(target):
+    """Run harness-sync for `target` and wait for it. Exit 2 = another run holds the lock, and it may have fetched
+    before this push: try again for up to a minute."""
+    for _ in range(30):
+        rc = _hs_run(None, [sys.executable, os.path.abspath(__file__), "harness-sync", "--quiet", "--target", target],
+                     dict(os.environ), 400)[0]
+        if rc != 2:
+            return rc
+        time.sleep(2)
+    return 2
+
+
+def harness_listen():
+    """`agent-bus harness-listen` (laptop): hold the link to harness-watch and install each new commit of main. One
+    process (a lock). Ends when the link ends or is silent. After an install that changed this script it starts itself
+    again with the new code. Exit 2: one runs already."""
+    import select
+    if bus_role() != "client" or machine_label():
+        print("agent-bus harness-listen: laptop only")
+        return 0
+    fd = _lock("harness-listen.lock", wait=0)
+    if fd is None:
+        return 2
+    script = os.path.abspath(__file__)
+
+    def mark():
+        try:
+            st = os.stat(script)
+            return st.st_ino, st.st_mtime_ns
+        except OSError:
+            return None
+    first, p, buf = mark(), None, b""
+    try:
+        p = subprocess.Popen(harness_watch_cmd(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL)
+        out = p.stdout.fileno()
+        while True:
+            if not select.select([out], [], [], HARNESS_LISTEN_SILENT_S)[0]:
+                return 1
+            chunk = os.read(out, 65536)
+            if not chunk:
+                return 1
+            *lines, buf = (buf + chunk).split(b"\n")
+            shas = [x for x in (ln.decode("ascii", "replace").strip() for ln in lines) if re.fullmatch(r"[0-9a-f]{40}", x)]
+            if shas and harness_sync_due(shas[-1]):  # only the newest: harness-sync installs what main is now
+                harness_listen_sync(shas[-1])
+            if mark() not in (first, None):
+                break
+    except OSError:
+        return 1
+    finally:
+        if p:
+            p.kill()
+            p.wait()
+        _unlock(fd)
+    os.execv(sys.executable, [sys.executable, script, "harness-listen"])
+
+
 def harness_follow(c):
-    """Laptop pull step: when the server reports a harness commit this laptop has not followed (or the last run
-    failed and is older than HARNESS_SYNC_RETRY_S), start `harness-sync` in the background. One look each
-    HARNESS_FOLLOW_EVERY_S. Only one bus read; no git, no ssh. Never raises. True when a run was started."""
+    """Laptop pull step: keep harness-listen (the fast path) running. Then the fallback: when the server reports a
+    harness commit this laptop has not followed (or the last run failed and is older than HARNESS_SYNC_RETRY_S), start
+    `harness-sync` in the background. One look each HARNESS_FOLLOW_EVERY_S. Only one bus read; no git, no ssh here.
+    Never raises. True when a run was started."""
     try:
         if bus_role() != "client" or machine_label():
             return False
+        start_harness_listen()
         stamp = os.path.join(client_dir(), "harness-follow.stamp")
         try:
             if time.time() - os.path.getmtime(stamp) < HARNESS_FOLLOW_EVERY_S:
@@ -9472,11 +9622,7 @@ def harness_follow(c):
         with open(stamp, "a"):
             os.utime(stamp, None)
         target = harness_server_commit(c)
-        if not target:
-            return False
-        st = harness_sync_state()
-        if target == st.get("target") and (st.get("result") in HARNESS_SYNC_GOOD or
-                                           time.time() - _ts_epoch(st.get("at")) < HARNESS_SYNC_RETRY_S):
+        if not target or not harness_sync_due(target):
             return False
         return start_harness_sync(target)
     except Exception:  # BusOffline too: heartbeat, the first step, already says the bus is away
@@ -13035,6 +13181,10 @@ def main():
         sys.exit(dbd())
     if sys.argv[1] == "harness-sync":  # git and files of this machine: no bus link until the row update
         sys.exit(harness_sync_cli(sys.argv[2:]))
+    if sys.argv[1] == "harness-watch":  # reads one ref of the bare repo: no bus link
+        sys.exit(harness_watch())
+    if sys.argv[1] == "harness-listen":
+        sys.exit(harness_listen())
     if sys.argv[1] == "trust":  # a file edit on this machine: no bus link
         print(trust_folder(sys.argv[2] if len(sys.argv) > 2 else "", imports="--imports" in sys.argv[3:]))
         return

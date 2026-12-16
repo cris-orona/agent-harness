@@ -281,6 +281,132 @@ class Follow(Base):
             self.assertFalse(self.follow())
 
 
+class Due(Base):
+    def test_due(self):
+        a, b = "a" * 40, "b" * 40
+        self.assertTrue(bus.harness_sync_due(a))  # no state yet
+        bus.harness_sync_save({"target": a, "after": b, "result": "updated", "at": bus.ago_s(9999)})
+        self.assertFalse(bus.harness_sync_due(a))
+        self.assertFalse(bus.harness_sync_due(b))  # the run installed it, whatever it was started for
+        self.assertTrue(bus.harness_sync_due("c" * 40))
+        bus.harness_sync_save({"target": a, "after": b, "result": "dirty", "at": bus.now()})
+        self.assertFalse(bus.harness_sync_due(a))
+        self.assertTrue(bus.harness_sync_due(b))
+        bus.harness_sync_save({"target": a, "result": "dirty", "at": bus.ago_s(bus.HARNESS_SYNC_RETRY_S + 5)})
+        self.assertTrue(bus.harness_sync_due(a))
+
+
+class ServerCommit(Base):
+    def commit_at(self, at):
+        row = {"data": json.dumps({"harness": {"commit": "a" * 40, "at": at}})}
+        c = mock.Mock()
+        c.execute.return_value.fetchone.return_value = row
+        return bus.harness_server_commit(c)
+
+    def test_a_report_older_than_the_last_good_run_is_ignored(self):
+        self.assertEqual(self.commit_at(bus.now()), "a" * 40)  # no run yet
+        bus.harness_sync_save({"target": "b" * 40, "result": "updated", "at": bus.ago_s(60)})
+        self.assertIsNone(self.commit_at(bus.ago_s(200)))
+        self.assertEqual(self.commit_at(bus.now()), "a" * 40)
+        bus.harness_sync_save({"target": "b" * 40, "result": "dirty", "at": bus.ago_s(60)})
+        self.assertEqual(self.commit_at(bus.ago_s(200)), "a" * 40)  # a failed run proves nothing
+
+
+class Listen(Base):
+    """The real commands in child processes: harness-listen here, harness-watch on the «server» over a plain pipe."""
+    def setUp(self):
+        super().setUp()
+        self.bin = os.path.join(self.tmp.name, "agent-bus")
+        with open(PATH) as f:
+            self.source = f.read()
+        self.write_bin()
+        self.env = {**os.environ, "AGENT_HARNESS_BARE": self.origin, "AGENT_BUS_HARNESS_LISTEN": "1", "HARNESS_ALARM": "0",
+                    "AGENT_BUS_REMOTE_CMD": "/usr/bin/false",
+                    "AGENT_BUS_WATCH_CMD": f"/usr/bin/env AGENT_BUS_ROLE=server {sys.executable} {self.bin} harness-watch"}
+
+    def write_bin(self, extra=""):
+        with open(self.bin + ".new", "w") as f:
+            f.write(self.source + extra)
+        os.replace(self.bin + ".new", self.bin)
+
+    def listen(self):
+        p = subprocess.Popen([sys.executable, self.bin, "harness-listen"], env=self.env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def wait_head(self, sha, s=20):
+        end = time.time() + s
+        while time.time() < end:
+            if bus.harness_sync_state().get("after") == sha:
+                return True
+            time.sleep(0.1)
+        return False
+
+    def push(self, name):
+        self.commit(name)
+        return git(self.pusher, "rev-parse", "HEAD")
+
+    def test_installs_each_push_and_survives_its_own_update(self):
+        p = self.listen()
+        self.assertTrue(self.wait_head(git(self.pusher, "rev-parse", "HEAD")))  # the first line: catch up
+        self.assertTrue(self.wait_head(self.push("two")))
+        self.write_bin("# new version\n")  # an install replaced the script: the next line starts the new code
+        self.assertTrue(self.wait_head(self.push("three")))
+        time.sleep(1)
+        self.assertTrue(self.wait_head(self.push("four")))
+        self.assertIsNone(p.poll())
+        other = subprocess.run([sys.executable, self.bin, "harness-listen"], env=self.env, timeout=20)
+        self.assertEqual(other.returncode, 2)  # one listener only
+
+    def test_ends_when_the_link_ends(self):
+        self.env["AGENT_BUS_WATCH_CMD"] = "/usr/bin/true"
+        self.assertEqual(self.listen().wait(timeout=20), 1)
+
+    def test_silent_link_ends(self):
+        with mock.patch.object(bus, "HARNESS_LISTEN_SILENT_S", 0.2), \
+                mock.patch.object(bus, "harness_watch_cmd", lambda: ["/bin/sleep", "30"]):
+            self.assertEqual(bus.harness_listen(), 1)
+
+    def test_watch_ends_when_nobody_reads(self):
+        src = self.source.replace("HARNESS_WATCH_BEAT_S = 15 ", "HARNESS_WATCH_BEAT_S = 1 ")
+        self.assertNotEqual(src, self.source)
+        self.source = src
+        self.write_bin()
+        p = subprocess.Popen([sys.executable, self.bin, "harness-watch"], env=self.env, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.kill)
+        self.assertEqual(p.stdout.readline().strip(), git(self.pusher, "rev-parse", "HEAD"))
+        self.assertEqual(p.stdout.readline().strip(), ".")
+        p.stdout.close()
+        self.assertEqual(p.wait(timeout=10), 0)
+
+    def test_main_ref_also_when_packed(self):
+        sha = git(self.pusher, "rev-parse", "HEAD")
+        self.assertEqual(bus.harness_main_ref(self.origin), sha)
+        git(self.origin, "pack-refs", "--all")
+        self.assertFalse(os.path.exists(os.path.join(self.origin, "refs/heads/main")))
+        self.assertEqual(bus.harness_main_ref(self.origin), sha)
+        self.assertIsNone(bus.harness_main_ref(os.path.join(self.tmp.name, "none")))
+
+    def test_busy_sync_is_tried_again(self):
+        rcs = [(2, ""), (2, ""), (0, "")]
+        with mock.patch.object(bus, "_hs_run", lambda *a: rcs.pop(0)), mock.patch.object(bus.time, "sleep"):
+            self.assertEqual(bus.harness_listen_sync("a" * 40), 0)
+
+    def test_pull_starts_one_listener_and_can_be_turned_off(self):
+        with mock.patch.object(bus.subprocess, "Popen") as po:
+            with mock.patch.dict(os.environ, {"AGENT_BUS_HARNESS_LISTEN": "0"}):
+                self.assertFalse(bus.start_harness_listen())
+            with mock.patch.dict(os.environ, {"AGENT_BUS_HARNESS_LISTEN": "1"}):
+                fd = bus._lock("harness-listen.lock", wait=0)
+                self.assertFalse(bus.start_harness_listen())
+                bus._unlock(fd)
+                po.assert_not_called()
+                self.assertTrue(bus.start_harness_listen())
+                self.assertEqual(po.call_args[0][0][-1], "harness-listen")
+
+
 class Summary(Base):
     def row(self):
         r = self.c.execute("SELECT data FROM machines WHERE name='laptop'").fetchone()

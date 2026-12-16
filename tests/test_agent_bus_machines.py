@@ -85,6 +85,17 @@ class Machines(unittest.TestCase):
             bus.harness_version(other)
             self.assertEqual(run.call_count, 2)
 
+    def test_a_moved_head_is_read_at_once(self):
+        repo, head = make_repo(self.tmp.name, b"x\n")
+        with mock.patch.dict(os.environ, {"AGENT_HARNESS_REPO": repo}):
+            h = bus.harness_version()
+            self.assertIs(bus.harness_version(h), h)
+            subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty",
+                            "-m", "two"], check=True, capture_output=True)
+            h2 = bus.harness_version(h)
+        self.assertEqual(h["commit"], head)
+        self.assertNotEqual(h2["commit"], head)
+
     def test_never_raises(self):
         with mock.patch("builtins.open", side_effect=OSError):
             self.assertIsNone(bus.harness_version()["bus"])
