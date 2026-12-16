@@ -120,6 +120,7 @@ class Run(Base):
         self.assertEqual(d["files"], ["/h/.local/bin/agent-bus"])
         self.assertTrue(d["matches_server"])
         self.assertEqual(bus.harness_sync_state()["result"], "updated")
+        self.assertIsInstance(bus.harness_sync_summary(bus.harness_sync_state())["took_s"], float)
         self.assertIn("updated", open(os.path.join(self.client, "harness-sync.log")).read())
 
     def test_missing_file_is_created(self):

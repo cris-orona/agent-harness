@@ -9428,7 +9428,7 @@ def harness_sync_summary(res):
         return None
     files = res.get("files")
     return {"result": res["result"], "at": res.get("at"), "target": res.get("target"), "commit": res.get("after"),
-            "files": len(files) if isinstance(files, list) else 0}
+            "files": len(files) if isinstance(files, list) else 0, "took_s": res.get("took_s")}
 
 
 def harness_sync_save(d):
@@ -9769,8 +9769,9 @@ def harness_sync_cli(args):
     try:
         target = flag(args, "--target")
         target = target if target and re.fullmatch(r"[0-9a-f]{40}", target) else None
-        prev = harness_sync_state()
+        prev, t0 = harness_sync_state(), time.time()
         res = harness_sync_run(target)
+        res["took_s"] = round(time.time() - t0, 1)  # a slow run shows here, in the log and in the machines row
         res["server_commit"] = target
         res["matches_server"] = (res["after"] == target) if target else None
         harness_sync_notify(res, prev)
@@ -9779,7 +9780,7 @@ def harness_sync_cli(args):
             try:
                 with open(os.path.join(client_dir(), "harness-sync.log"), "a") as fh:
                     fh.write(f"{res['at']} {res['result']} {(res['before'] or '-')[:7]}->{(res['after'] or '-')[:7]} "
-                             f"{' '.join(res['files'][:8])} {res['detail']}".rstrip() + "\n")
+                             f"{res['took_s']}s {' '.join(res['files'][:8])} {res['detail']}".rstrip() + "\n")
             except OSError:
                 pass
         harness_sync_row(res)
