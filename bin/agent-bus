@@ -47,10 +47,10 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus initiative set <slug> --title T [--pmo <PMO task id>] [--state S] [--next T] [--waits T]
                                    [--progress <done>/<total> [--doing <n>]]   (alone: sets the count, no claim, no note;
                                    --progress and --doing work only on set and note)
-  agent-bus initiative item add <slug> --title T [--lane small|large] [--ref R] [--source native|pmo|github]
+  agent-bus initiative item add <slug> --title T [--lane small|large] [--tier routine|build] [--ref R] [--source native|pmo|github]
                                    [--source-ref X] [--waits T --wait-kind owner|person|date|release|deferred] [--take] [--if-new]
   agent-bus initiative item take|release|unblock|reopen <id>   |   item done <id> [--ref R]   |   item drop <id> --why T
-  agent-bus initiative item wait <id> --on T --kind owner|person|date|release|deferred   |   item edit <id> [--title …]
+  agent-bus initiative item wait <id> --on T --kind owner|person|date|release|deferred   |   item edit <id> [--title …] [--tier routine|build|none]
   agent-bus initiative item sync-mirror <slug> --json-file <path|->   (upsert the rows with source github from a JSON list
                                    {source_ref,title,ref,state open|doing|done,holder}; those rows change only this way)
   agent-bus initiative item move <id> (--before <id2> | --first | --last)   |   initiative items <slug> [--json] [--all]
@@ -446,7 +446,7 @@ CREATE TABLE IF NOT EXISTS overlaps(id TEXT PRIMARY KEY, a TEXT NOT NULL, b TEXT
 CREATE TABLE IF NOT EXISTS initiative_items(id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, title TEXT NOT NULL,
   state TEXT NOT NULL DEFAULT 'open', holder TEXT NOT NULL DEFAULT '', waits_on TEXT NOT NULL DEFAULT '',
   wait_kind TEXT NOT NULL DEFAULT '', wait_since TEXT, ref TEXT NOT NULL DEFAULT '', lane TEXT NOT NULL DEFAULT 'small',
-  source TEXT NOT NULL DEFAULT 'native', source_ref TEXT NOT NULL DEFAULT '', pos INTEGER NOT NULL DEFAULT 0,
+  tier TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'native', source_ref TEXT NOT NULL DEFAULT '', pos INTEGER NOT NULL DEFAULT 0,
   created_at TEXT, created_by TEXT, updated_at TEXT, updated_by TEXT, done_at TEXT);
 CREATE INDEX IF NOT EXISTS initiative_items_slug ON initiative_items(slug, state);
 CREATE UNIQUE INDEX IF NOT EXISTS initiative_items_github ON initiative_items(slug, source_ref) WHERE source='github';
@@ -565,7 +565,8 @@ def connect():
                        ("sessions", "last_prompt_at TEXT"),
                        ("initiatives", "progress_done INTEGER"), ("initiatives", "progress_doing INTEGER"),
                        ("initiatives", "progress_total INTEGER"), ("initiatives", "progress_at TEXT"),
-                       ("initiatives", "progress_by TEXT")):
+                       ("initiatives", "progress_by TEXT"),
+                       ("initiative_items", "tier TEXT NOT NULL DEFAULT ''")):
         try:
             c.execute(f"ALTER TABLE {table} ADD COLUMN {col}")
         except sqlite3.Error:
@@ -2947,6 +2948,9 @@ ITEM_STATES = ("open", "doing", "done", "dropped")
 # (it leaves «Te espera»), and no session takes it until someone unblocks it.
 ITEM_WAIT_KINDS = ("owner", "person", "date", "release", "deferred")
 ITEM_LANES = ("small", "large")
+ITEM_TIERS = (TIER_ROUTINE, "build")  # an item's tier; "" = not set (the starter uses opus). Routine never goes with a large lane
+ITEM_NUDGE = ("no --tier: the starter will use Opus. routine = answer, look up, read data, write a card, reply or report; "
+              "build = code, migration, design, money, permissions, production, or unclear scope.")
 ITEM_SOURCES = ("native", "pmo", "github")
 ITEM_TITLE_MAX = 200
 ITEM_NEEDS_SERVER = "agent-bus: this bus has no initiative items yet (update the server first)."
@@ -3182,8 +3186,16 @@ def item_dup_check(c, slug, title, skip_id=None, if_new=False):
     return None
 
 
+def item_check_tier(tier, lane):
+    """The tier ("" = not set) must be allowed, and routine never goes with large work."""
+    if tier and tier not in ITEM_TIERS:
+        raise ItemError("--tier is one of " + ", ".join(ITEM_TIERS) + " (edit: or none).")
+    if tier == TIER_ROUTINE and lane == "large":
+        raise ItemError("--tier routine is refused for --lane large: large work is never routine.")
+
+
 def item_add(c, slug, title, by, lane="small", ref="", source="native", source_ref="", waits="", wait_kind="",
-             take_sid=None, if_new=False):
+             take_sid=None, if_new=False, tier=""):
     title = " ".join((title or "").split())
     if not title:
         raise ItemError("the title is empty.")
@@ -3191,6 +3203,7 @@ def item_add(c, slug, title, by, lane="small", ref="", source="native", source_r
         raise ItemError(f"the title is longer than {ITEM_TITLE_MAX} characters.")
     if lane not in ITEM_LANES:
         raise ItemError("--lane is one of " + ", ".join(ITEM_LANES) + ".")
+    item_check_tier(tier, lane)
     if source not in ITEM_SOURCES:
         raise ItemError("--source is one of " + ", ".join(ITEM_SOURCES) + ".")
     if source == "github":
@@ -3212,10 +3225,10 @@ def item_add(c, slug, title, by, lane="small", ref="", source="native", source_r
     with c:
         pos = (c.execute("SELECT COALESCE(MAX(pos), 0) FROM initiative_items WHERE slug=?", (slug,)).fetchone()[0]) + 1
         cur = c.execute(
-            "INSERT INTO initiative_items(slug, title, state, holder, waits_on, wait_kind, wait_since, ref, lane, source,"
-            " source_ref, pos, created_at, created_by, updated_at, updated_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO initiative_items(slug, title, state, holder, waits_on, wait_kind, wait_since, ref, lane, tier, source,"
+            " source_ref, pos, created_at, created_by, updated_at, updated_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (slug, title, "doing" if take_sid else "open", take_sid or "", (waits or "").strip(), wait_kind or "",
-             t if wait_kind else None, ref or "", lane, source, source_ref or "", pos, t, by, t, by))
+             t if wait_kind else None, ref or "", lane, tier or "", source, source_ref or "", pos, t, by, t, by))
         c.execute("UPDATE initiatives SET updated_at=?, updated_by=? WHERE slug=?", (t, by, slug))
     return {"id": cur.lastrowid}
 
@@ -3586,7 +3599,8 @@ def item_command(c, args, pos):
         for d in rows:
             d["holder"] = (d["holder"] or "")[:8]
         return 0, None, table(rows, ["id", "who", "state"] + (["source"] if any(d["source"] == "github" for d in rows) else [])
-                                + ["lane", "title", "waits_on", "holder", "ref"])
+                                + ["lane"] + (["tier"] if any(d.get("tier") for d in rows) else [])
+                                + ["title", "waits_on", "holder", "ref"])
     action, arg = (pos[1] if len(pos) > 1 else ""), (pos[2] if len(pos) > 2 else "")
     if action == "add":
         take = None
@@ -3594,9 +3608,13 @@ def item_command(c, args, pos):
             if not sid:
                 raise ItemError("no session id (use --session or CLAUDE_SESSION_ID).")
             take = sid
-        return 0, item_add(c, arg, flag(args, "--title"), by, flag(args, "--lane") or "small", flag(args, "--ref") or "",
-                           flag(args, "--source") or "native", flag(args, "--source-ref") or "",
-                           flag(args, "--waits") or "", flag(args, "--wait-kind") or "", take, "--if-new" in args), None
+        lane, tier = flag(args, "--lane") or "small", flag(args, "--tier") or ""
+        res = item_add(c, arg, flag(args, "--title"), by, lane, flag(args, "--ref") or "",
+                       flag(args, "--source") or "native", flag(args, "--source-ref") or "",
+                       flag(args, "--waits") or "", flag(args, "--wait-kind") or "", take, "--if-new" in args, tier)
+        if not tier and lane == "small" and not res.get("existing"):
+            print(ITEM_NUDGE, file=sys.stderr)
+        return 0, res, None
     if action == "take":
         item_github_guard(item_get(c, arg))
         return 0, item_take(c, arg, sid), None
@@ -3645,18 +3663,20 @@ def item_command(c, args, pos):
     else:  # edit
         cols = {}
         for fl, col in (("--title", "title"), ("--lane", "lane"), ("--ref", "ref"), ("--source", "source"),
-                        ("--source-ref", "source_ref")):
+                        ("--source-ref", "source_ref"), ("--tier", "tier")):
             v = flag(args, fl)
             if v is not None:
-                cols[col] = " ".join(v.split()) if col == "title" else v
+                cols[col] = " ".join(v.split()) if col == "title" else ("" if col == "tier" and v == "none" else v)
         if not cols:
-            raise ItemError("edit needs one of --title --lane --ref --source --source-ref.")
+            raise ItemError("edit needs one of --title --lane --ref --source --source-ref --tier.")
         if "title" in cols and (not cols["title"] or len(cols["title"]) > ITEM_TITLE_MAX):
             raise ItemError(f"the title is empty or longer than {ITEM_TITLE_MAX} characters.")
         if "title" in cols and r["state"] != "dropped":
             item_dup_check(c, r["slug"], cols["title"], r["id"])
         if cols.get("lane", "small") not in ITEM_LANES or cols.get("source", "native") not in ITEM_SOURCES:
             raise ItemError("bad --lane or --source.")
+        if "tier" in cols or "lane" in cols:  # the pair after the edit: routine never goes with large work
+            item_check_tier(cols.get("tier", r["tier"]), cols.get("lane", r["lane"]))
         if cols.get("source") == "github":
             raise ItemError("only sync-mirror writes GitHub items.")
     with c:
@@ -3897,6 +3917,11 @@ def starter_dir(c, slug):
     return os.path.join(os.path.expanduser("~"), "work")
 
 
+def starter_tier(it):
+    """The tier the starter passes to start_flag for item `it`: only a small routine item is routine."""
+    return TIER_ROUTINE if it.get("tier") == TIER_ROUTINE and it.get("lane") != "large" else None
+
+
 def starter_prompt(ini, it):
     slug, iid = ini["slug"], it["id"]
     ref = f" (ref {it['ref']})" if it.get("ref") else ""
@@ -3909,6 +3934,10 @@ def starter_prompt(ini, it):
     if it.get("lane") == "large":
         lines.append("This is large work: put the design page on one decision card first, build as a draft PR, "
                      "and never merge before the owner approves the card.")
+    if starter_tier(it):
+        lines.append("This is a routine item and runs on Sonnet. If it needs a code change, a migration, money or "
+                     f"permission logic or a production step, stop, run `agent-bus initiative item edit {iid} --tier build`, "
+                     "release the item, and say so in the note.")
     lines.append("Finish with one `polar report` in Spanish; line 1 is `Resultado:`.")
     return "\n".join(lines)
 
@@ -3923,7 +3952,7 @@ def starter_sleep(s):
     time.sleep(s)  # tests replace it
 
 
-def starter_spawn(c, new, text, cwd):
+def starter_spawn(c, new, text, cwd, tier=None):
     """The one place that starts a session for the starter: a detached tmux on server (here when this is
     server), as handoff_spawn_remote, with no Herdr tab, card or DM. Returns (ok, message). Env
     AGENT_BUS_STARTER_DRY=1: log the command and return (False, "dry run: …") with no spawn. Tests replace it."""
@@ -3934,7 +3963,7 @@ def starter_spawn(c, new, text, cwd):
         cdir = '"$HOME/work"'
     else:
         cdir = server_start_dir(cwd)[0]
-    mflag = start_flag(c, new, text)
+    mflag = start_flag(c, new, text, tier)
     inner = ('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin" POLAR_SESSION_ID=%s '
              '"$HOME/.local/bin/claude" --no-chrome --session-id %s %s%s') % (new, new, mflag, shlex.quote(text))
     cmd = f"{SERVER_TMUX} new-session -d -s {name} -c {cdir} {shlex.quote(inner)}"
@@ -3974,7 +4003,7 @@ def starter_start(c, ini, it):
         event(c, new, "starter-start", {"slug": ini["slug"], "item": it["id"], "title": it["title"], "cwd": cwd,
                                         "tmux": name, "taken_at": taken})
     try:
-        ok, msg = starter_spawn(c, new, starter_prompt(ini, it), cwd)
+        ok, msg = starter_spawn(c, new, starter_prompt(ini, it), cwd, starter_tier(it))
     except Exception as e:  # noqa: BLE001 - a broken spawn must not loop
         ok, msg = False, f"{type(e).__name__}: {e}"
     if not ok:
@@ -12584,7 +12613,7 @@ def positional(args):
         elif a in ("--role", "--session", "--wait", "--about", "--note-file", "--max", "--host", "--pane", "--cwd", "--title",
                    "--tmux", "--new-session", "--text-file", "--text", "--ref", "--from", "--budget", "--summary", "--place",
                    "--days", "--pmo", "--state", "--next", "--waits", "--progress", "--doing", "--source", "--channel", "--kind", "--who", "--outcome",
-                   "--sender", "--thread", "--ts", "--name", "--lane", "--source-ref", "--wait-kind", "--on", "--why",
+                   "--sender", "--thread", "--ts", "--name", "--lane", "--tier", "--source-ref", "--wait-kind", "--on", "--why",
                    "--before", "--by", "--skip-items", "--initiative"):
             skip = True
         elif not a.startswith("--"):

@@ -65,8 +65,8 @@ class Base(unittest.TestCase):
         self.spawn_ok = True
         self.saved_spawn = bus.starter_spawn
 
-        def fake_spawn(c, new, text, cwd):
-            self.spawns.append({'sid': new, 'text': text, 'cwd': cwd})
+        def fake_spawn(c, new, text, cwd, tier=None):
+            self.spawns.append({'sid': new, 'text': text, 'cwd': cwd, 'tier': tier})
             return (True, 'started') if self.spawn_ok else (False, 'tmux failed')
         bus.starter_spawn = fake_spawn
         self.c = bus.connect()
@@ -100,8 +100,8 @@ class Base(unittest.TestCase):
             json.dump({'live': {'name': name, 'at': at},
                        'accounts': {name: {'seven_day': {'pct': pct, 'resets': int(time.time()) + 86400, 'at': at}}}}, fh)
 
-    def add(self, slug, title, lane='small'):
-        return bus.item_add(self.c, slug, title, 'test', lane=lane)['id']
+    def add(self, slug, title, lane='small', tier=''):
+        return bus.item_add(self.c, slug, title, 'test', lane=lane, tier=tier)['id']
 
     def item(self, iid):
         return dict(self.c.execute('SELECT * FROM initiative_items WHERE id=?', (iid,)).fetchone())
@@ -801,6 +801,72 @@ class SpawnTest(Base):
         cmd = msg[len('dry run: '):]
         inner = shlex.split(cmd)[-1]
         self.assertEqual(shlex.split(inner)[-1], title)
+
+
+class TierStartTest(Base):
+    """The tier of the picked item reaches start_flag: routine starts on sonnet, everything else on opus."""
+    def start(self, title, lane='small', tier='', env=None):
+        """Run one tick with the real spawn in dry-run mode; return (the dry-run command, the model event)."""
+        bus.starter_spawn = self.saved_spawn
+        self.add('alpha', title, lane, tier)
+        with mock.patch.dict(os.environ, {'AGENT_BUS_STARTER_DRY': '1'}), \
+                mock.patch.object(bus, 'ssh', side_effect=AssertionError('ssh in dry run')):
+            os.environ.pop('AGENT_TASK_MODEL', None)  # an empty value means «no flag»; patch.dict restores it
+            os.environ.update(env or {})
+            self.tick()
+        fail = self.events('starter-fail')
+        self.assertEqual(len(fail), 1)
+        new = self.events('starter-start')[0]['session_id']
+        return json.loads(fail[0]['data'])['why'], bus.model_event(self.c, new)
+
+    def test_routine_starts_on_sonnet_and_records_it(self):
+        cmd, model = self.start('look it up', tier='routine')
+        self.assertIn('--model sonnet ', cmd)
+        self.assertEqual(model, {'model': 'sonnet'})
+
+    def test_no_tier_and_build_start_on_opus(self):
+        for n, tier in enumerate(('', 'build')):
+            self.tearDown(); self.setUp()
+            cmd, model = self.start(f'work {n}', tier=tier)
+            self.assertIn('--model opus ', cmd, tier)
+            self.assertEqual(model, {'model': 'opus'}, tier)
+
+    def test_hard_marker_beats_routine(self):
+        cmd, model = self.start('hard one [fable]', tier='routine')
+        self.assertEqual(model['model'], 'fable')
+        self.assertNotIn('--model sonnet', cmd)
+
+    def test_env_override_wins(self):
+        cmd, model = self.start('x', tier='routine', env={'AGENT_TASK_MODEL': 'opus'})
+        self.assertIn('--model opus ', cmd)
+        self.assertNotIn('--model sonnet', cmd)
+
+    def test_tier_reaches_the_spawn_and_large_never_passes_routine(self):
+        self.add('alpha', 'r', tier='routine')
+        self.tick()
+        self.assertEqual(self.spawns[-1]['tier'], 'routine')
+        self.end(self.spawns[-1]['sid'])
+        self.add('beta', 'plain')
+        self.tick()
+        self.assertIn(self.spawns[-1]['tier'], (None, ''))
+        # a row that broke the rule in the table (an old edit): the starter still does not pass routine for large work
+        self.end(self.spawns[-1]['sid'])
+        i = self.add('beta', 'big', lane='large')
+        with self.c:
+            self.c.execute("UPDATE initiative_items SET tier='routine' WHERE id=?", (i,))
+        with self.c:
+            self.c.execute("UPDATE initiative_items SET state='done' WHERE title='plain'")
+        self.tick()
+        self.assertEqual(self.spawns[-1]['text'].count('large work'), 1)
+        self.assertNotEqual(self.spawns[-1]['tier'], 'routine')
+
+    def test_prompt_has_the_routine_line_for_routine_items_only(self):
+        ini = {'slug': 'alpha', 'title': 'Alpha'}
+        base = {'id': 1, 'title': 't', 'ref': '', 'lane': 'small'}
+        self.assertIn('routine item', bus.starter_prompt(ini, dict(base, tier='routine')))
+        self.assertNotIn('routine item', bus.starter_prompt(ini, dict(base, tier='build')))
+        self.assertNotIn('routine item', bus.starter_prompt(ini, dict(base, tier='')))
+        self.assertNotIn('routine item', bus.starter_prompt(ini, dict(base, tier='routine', lane='large')))
 
 
 class RemoteTest(Base):

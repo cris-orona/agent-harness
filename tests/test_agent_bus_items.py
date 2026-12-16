@@ -1140,3 +1140,82 @@ class OldServerTest(Base):
         self.assertEqual(bus.initiative_set(self.c, 'demo', A, text='n', state='waiting', waits_on='x'), (0, 'ok'))
         self.assertEqual(self.c.execute("SELECT state FROM initiatives").fetchone()[0], 'waiting')
         self.assertEqual(bus.free_items_of_session(self.c, A), [])
+
+
+NUDGE = 'no --tier: the starter will use Opus.'
+
+
+class TierTest(Base):
+    def tier_of(self, i):
+        return self.c.execute('SELECT tier FROM initiative_items WHERE id=?', (i,)).fetchone()[0]
+
+    def test_column_is_added_to_an_old_database(self):
+        import sqlite3
+        old = os.path.join(self.tmp.name, 'old.db')
+        o = sqlite3.connect(old)
+        o.execute("CREATE TABLE initiative_items(id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, title TEXT NOT NULL,"
+                  " state TEXT NOT NULL DEFAULT 'open', holder TEXT NOT NULL DEFAULT '', waits_on TEXT NOT NULL DEFAULT '',"
+                  " wait_kind TEXT NOT NULL DEFAULT '', wait_since TEXT, ref TEXT NOT NULL DEFAULT '',"
+                  " lane TEXT NOT NULL DEFAULT 'small', source TEXT NOT NULL DEFAULT 'native',"
+                  " source_ref TEXT NOT NULL DEFAULT '', pos INTEGER NOT NULL DEFAULT 0,"
+                  " created_at TEXT, created_by TEXT, updated_at TEXT, updated_by TEXT, done_at TEXT)")
+        o.execute("INSERT INTO initiative_items(slug, title) VALUES('demo', 'old row')")
+        o.commit()
+        o.close()
+        with mock.patch.dict(os.environ, {'AGENT_BUS_DB': old}):
+            c = bus.connect()
+            try:
+                row = c.execute('SELECT title, tier FROM initiative_items').fetchone()
+                self.assertEqual(tuple(row), ('old row', ''))
+                bus.connect().close()  # a second start: the guard is idempotent
+            finally:
+                c.close()
+
+    def test_add_edit_and_clear(self):
+        self.assertEqual(self.tier_of(self.add('a')), '')
+        r = self.add('b', '--tier', 'routine')
+        self.assertEqual(self.tier_of(r), 'routine')
+        self.cli('initiative', 'item', 'edit', str(r), '--tier', 'build')
+        self.assertEqual(self.tier_of(r), 'build')
+        self.cli('initiative', 'item', 'edit', str(r), '--tier', 'routine')
+        self.assertEqual(self.tier_of(r), 'routine')
+        self.cli('initiative', 'item', 'edit', str(r), '--tier', 'none')
+        self.assertEqual(self.tier_of(r), '')
+        self.assertEqual(self.tier_of(self.add('c', '--tier', 'build', '--lane', 'large')), 'build')
+
+    def test_bad_value(self):
+        self.assertIn('--tier', self.js('initiative', 'item', 'add', 'demo', '--title', 'a', '--tier', 'huge', code=2)['error'])
+        i = self.add('b')
+        self.assertIn('--tier', self.js('initiative', 'item', 'edit', str(i), '--tier', 'huge', code=2)['error'])
+        self.assertEqual(self.tier_of(i), '')
+
+    def test_routine_and_large_are_refused_both_ways(self):
+        r = self.js('initiative', 'item', 'add', 'demo', '--title', 'a', '--tier', 'routine', '--lane', 'large', code=2)
+        self.assertIn('large', r['error'])
+        small = self.add('s', '--tier', 'routine')
+        self.assertIn('routine', self.js('initiative', 'item', 'edit', str(small), '--lane', 'large', code=2)['error'])
+        self.assertEqual(self.c.execute('SELECT lane FROM initiative_items WHERE id=?', (small,)).fetchone()[0], 'small')
+        big = self.add('l', '--lane', 'large')
+        self.assertIn('large', self.js('initiative', 'item', 'edit', str(big), '--tier', 'routine', code=2)['error'])
+        self.assertEqual(self.tier_of(big), '')
+        self.cli('initiative', 'item', 'edit', str(small), '--lane', 'large', '--tier', 'build')  # both in one edit is fine
+        self.assertEqual(self.tier_of(small), 'build')
+
+    def test_listing_shows_the_tier(self):
+        a = self.add('a', '--tier', 'routine')
+        b = self.add('b')
+        items = {d['id']: d for d in self.js('initiative', 'items', 'demo', '--json')['items']}
+        self.assertEqual((items[a]['tier'], items[b]['tier']), ('routine', ''))
+        out = self.cli('initiative', 'items', 'demo').stdout
+        self.assertEqual(out.splitlines()[0].split(), ['id', 'who', 'state', 'lane', 'tier', 'title', 'waits_on', 'holder', 'ref'])
+        self.assertIn('routine', out)
+
+    def test_nudge_without_tier(self):
+        r = self.cli('initiative', 'item', 'add', 'demo', '--title', 'a')
+        self.assertIn('no --tier: the starter will use Opus. routine = answer, look up, read data, write a card, reply or '
+                      'report; build = code, migration, design, money, permissions, production, or unclear scope.', r.stderr)
+        self.assertIn('"id"', r.stdout)
+        self.assertNotIn(NUDGE, self.cli('initiative', 'item', 'add', 'demo', '--title', 'b', '--tier', 'build').stderr)
+        self.assertNotIn(NUDGE, self.cli('initiative', 'item', 'add', 'demo', '--title', 'c', '--lane', 'large').stderr)
+        self.assertNotIn(NUDGE, self.cli('initiative', 'item', 'add', 'demo', '--title', 'a', '--if-new').stderr)  # existing
+        self.assertIn(NUDGE, self.cli('initiative', 'item', 'add', 'demo', '--title', 'd', '--if-new').stderr)  # new
