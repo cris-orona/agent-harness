@@ -4402,7 +4402,7 @@ class StageBase(BusBase):
         bus.ssh = lambda cmd, timeout=40: self.ssh_calls.append(cmd) or self.ssh_rc
         bus.copy_transcript = lambda sid: self.copy_ok
         self.addCleanup(setattr, bus, 'stage_transcript', bus.stage_transcript)
-        bus.stage_transcript = lambda sid, f: os.path.getsize(f) if self.copy_ok else None
+        bus.stage_transcript = lambda sid, f, sub=True: os.path.getsize(f) if self.copy_ok else None
         self.bundle_ok, self.bundles = True, []
         self.addCleanup(setattr, bus, 'copy_bundle', bus.copy_bundle)
         bus.copy_bundle = lambda path: self.bundles.append(path) or self.bundle_ok
@@ -4473,6 +4473,20 @@ class StageSessionTest(StageBase):
         self.assertFalse(ok)
         self.assertFalse(self.stage()['ok'])
         self.assertIn('Downloads', self.stage()['why'])
+
+    def test_a_refused_stage_still_copies_the_transcript_at_the_end_only(self):
+        sent, orig = [], bus.stage_transcript
+        self.addCleanup(setattr, bus, 'stage_transcript', orig)
+        bus.stage_transcript = lambda sid, f, sub=True: sent.append((f, sub)) or 1
+        plain = os.path.join(self.home, 'plain')  # a folder that is not a repo
+        os.makedirs(plain)
+        with self.c:
+            self.c.execute('UPDATE sessions SET cwd=? WHERE session_id=?', (plain, A))
+        self.assertEqual(bus.stage_session(self.c, A, live=True), (False, 'not a git repo'))
+        self.assertEqual(sent, [])
+        self.assertEqual(bus.stage_session(self.c, A), (False, 'not a git repo'))
+        self.assertEqual(sent, [(self.transcript, False)])
+        self.assertFalse(self.stage()['ok'])
 
     def test_copy_failure(self):
         self.copy_ok = False

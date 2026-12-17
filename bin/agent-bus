@@ -6356,13 +6356,13 @@ def transcript_cut(f):
     return 0
 
 
-def stage_transcript(sid, f):
+def stage_transcript(sid, f, sub=True):
     """Laptop: copy transcript `f`, cut at its last newline, to the stage file on the server (stage_rel), not to the
     live path: a server copy of the session is never touched (move_staged copies the stage there at takeover).
     Append-style: only the bytes after the stage file's size go. Safe when the laptop file was rewritten (a JSONL
     transcript only grows; a rewrite changes or shortens the bytes the stage already has): the hash of the stage
     tail must match the same bytes here, else the whole file goes again. Returns the size on the server (verified),
-    or None. The subagent folder goes with rsync to stage/<sid>/."""
+    or None. The subagent folder goes with rsync to stage/<sid>/ (not with sub=False)."""
     try:
         cut = transcript_cut(f)
     except OSError:
@@ -6394,7 +6394,7 @@ def stage_transcript(sid, f):
     if size != cut:
         return None
     d = os.path.join(os.path.dirname(f), sid)
-    if os.path.isdir(d):
+    if sub and os.path.isdir(d):
         try:
             p = subprocess.run(["rsync", "-a", "--delete", d + "/", f"{SERVER_HOST}:{STAGE_DIR}/{sid}/"],
                                capture_output=True, timeout=120)
@@ -6594,6 +6594,8 @@ def _stage_session(c, sid, wait_close, poll, live=False):
             st["browser_until"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until + 1))
     else:
         st.update(ok=False, why=why)
+        if f and not live and size is None and why != "the transcript copy failed":
+            stage_transcript(sid, f, sub=False)  # only to read: the server then has the last words of a refused stage
     with c:
         # Not when the session left the laptop meanwhile, or the server takes it over now (taking): a late stage
         # must not replace the stage that the takeover uses.
