@@ -9428,6 +9428,7 @@ def laptop_heartbeat(c, agents=None):
 
 HARNESS_FOLLOW_EVERY_S = 60   # s between two looks of the laptop pull at the server commit
 HARNESS_SYNC_RETRY_S = 300    # s before a run that did not end ok or updated is tried again for the same commit
+HARNESS_FETCH_WAIT_S = 2      # s between two fetches when origin/main does not have the target commit yet
 HARNESS_SYNC_STATE = "harness-sync.json"
 HARNESS_SYNC_GOOD = ("ok", "updated")
 HARNESS_SYNC_QUIET = ("fetch_failed", "not_main", "dirty", "not_ff", "ahead", "apply_failed")  # alarm log only
@@ -9697,9 +9698,17 @@ def harness_sync_run(target=None):
     rc, out = git("status", "--porcelain", "--untracked-files=no", timeout=30)
     if rc != 0 or out:
         return done("dirty", out[:200] if out else "git status failed")
-    rc, out = git("fetch", "--quiet", "origin", "main")
-    if rc != 0:
-        return done("fetch_failed", out)
+    # One fetch just after a push may not bring the target. So a fetch without the target is a failed fetch,
+    # which harness_follow retries.
+    for left in (2, 1, 0):
+        rc, out = git("fetch", "--quiet", "origin", "main")
+        if rc != 0:
+            return done("fetch_failed", out)
+        if not target or git("merge-base", "--is-ancestor", target, "origin/main", timeout=10)[0] == 0:
+            break
+        if not left:
+            return done("fetch_failed", "origin/main does not have " + target[:12] + " yet")
+        time.sleep(HARNESS_FETCH_WAIT_S)
     rc, out = git("merge", "--ff-only", "--quiet", "origin/main")
     if rc != 0:
         return done("not_ff", out)

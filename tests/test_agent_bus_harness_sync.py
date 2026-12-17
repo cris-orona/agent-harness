@@ -123,24 +123,36 @@ class Run(Base):
         self.assertIsInstance(bus.harness_sync_summary(bus.harness_sync_state())["took_s"], float)
         self.assertIn("updated", open(os.path.join(self.client, "harness-sync.log")).read())
 
+    def test_fetch_without_the_target_is_not_ok(self):
+        old, new = self.head(), self.commit("two")
+        git(self.origin, "update-ref", "refs/heads/main", old)  # the fetch answers with the commit before the push
+        with mock.patch.object(bus, "HARNESS_FETCH_WAIT_S", 0, create=True):
+            rc, out = self.run_cli("--json", "--target", new)
+            self.assertEqual((rc, json.loads(out)["result"]), (1, "fetch_failed"))
+            with mock.patch.object(bus, "HARNESS_SYNC_RETRY_S", 0):
+                self.assertTrue(bus.harness_sync_due(new))  # tried again later
+            git(self.origin, "update-ref", "refs/heads/main", new)
+            self.assertEqual(self.run_cli("--target", new)[0], 0)
+        self.assertEqual(self.head(), new)
+
     def test_missing_file_is_created(self):
         self.stub({"/h/x": "missing"})
         self.assertEqual(json.loads(self.run_cli("--json")[1])["result"], "updated")
         self.assertEqual(self.calls(), ["check", "apply"])
 
     def test_conflict_applies_nothing_and_alarms_once(self):
-        self.commit("two")
+        two = self.commit("two")
         self.stub({"/h/a": "conflict", "/h/b": "managed_update"})
-        rc, out = self.run_cli("--json", "--target", "a" * 40)
+        rc, out = self.run_cli("--json", "--target", two)
         d = json.loads(out)
         self.assertEqual((rc, d["result"], d["files"]), (1, "conflict", ["/h/a"]))
         self.assertEqual(self.calls(), ["check"])
         self.assertEqual(len(self.alarms), 1)
         self.assertFalse(self.alarms[0][1])  # a push alarm
         self.assertIn("sync.py check", self.alarms[0][2])
-        self.run_cli("--target", "a" * 40)  # same commit again: no second alarm
+        self.run_cli("--target", two)  # same commit again: no second alarm
         self.assertEqual(len(self.alarms), 1)
-        self.run_cli("--target", "b" * 40)  # a new commit: a new alarm
+        self.run_cli("--target", self.commit("three"))  # a new commit: a new alarm
         self.assertEqual(len(self.alarms), 2)
 
     def test_dirty_tree_is_not_installed(self):
@@ -192,7 +204,7 @@ class Run(Base):
 
     def test_launch_agent_change_alarms_once(self):
         self.stub({"/h/Library/LaunchAgents/com.x.job.plist": "managed_update"})
-        self.run_cli("--target", "c" * 40)
+        self.run_cli("--target", self.commit("two"))
         self.assertEqual(len(self.alarms), 1)
         self.assertFalse(self.alarms[0][1])
         self.assertIn("com.x.job", self.alarms[0][2])
