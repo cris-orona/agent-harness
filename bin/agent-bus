@@ -3239,6 +3239,22 @@ def item_github_guard(r):
         raise ItemError(f"GitHub owns this item: change the issue ({r['ref'] or r['source_ref']})")
 
 
+def item_freed_from(c, sid, iid):
+    """True when the release rule freed item `iid` from the session `sid` and `sid` did not start or get it back
+    since. Its claim on the pull request stays open, so the hourly mirror names `sid` again: without this check the
+    item went back to the closed session and each sweep freed it again with a new note (56cbb18f, 18 notes)."""
+    for e in c.execute("SELECT type, data FROM events WHERE session_id=? AND type IN ('item-released', "
+                       "'item-given-back', 'start') ORDER BY rowid DESC", (sid,)):
+        if e["type"] != "item-released":
+            return False
+        try:
+            if int(iid) in {int(i) for i in json.loads(e["data"] or "{}").get("items") or []}:
+                return True
+        except (ValueError, TypeError, AttributeError):
+            continue
+    return False
+
+
 def item_sync_mirror(c, slug, rows, by):
     """Upsert GitHub-mirrored items of `slug` by (source='github', source_ref). `rows`: list of dicts source_ref, title,
     ref, state open|doing|done, holder. A row missing from the list stays as it is. Returns the counts."""
@@ -3286,6 +3302,9 @@ def item_sync_mirror(c, slug, rows, by):
                     out["done"] += state == "done"
                     continue
                 r = c.execute(*sel).fetchone()
+            if holder and state != "done" and r["state"] != "done" and holder != r["holder"] \
+                    and item_freed_from(c, holder, r["id"]):
+                state, holder = r["state"], r["holder"]
             if (r["title"], r["ref"], r["state"], r["holder"]) == (title, url, state, holder):
                 out["unchanged"] += 1
                 continue

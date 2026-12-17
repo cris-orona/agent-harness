@@ -330,6 +330,26 @@ class MirrorTest(Base):
         self.assertTrue(it['o/r#1']['done_at'])
         self.assertEqual(self.sync([self.row(1, state='done')])['unchanged'], 1)
 
+    def test_mirror_does_not_give_a_freed_item_back_to_the_closed_session(self):
+        doing = [self.row(1, state='doing', holder=A)]
+        self.sync(doing)
+        i = self.items()[0]['id']
+        with self.c:
+            bus.item_release_closed(self.c, A)
+        notes = lambda: self.c.execute('SELECT count(*) FROM initiative_notes').fetchone()[0]
+        n = notes()
+        for _ in range(2):  # each hour: the claim of the closed session on the pull request is still open
+            self.assertEqual(self.sync(doing)['unchanged'], 1)
+            with self.c:
+                self.assertEqual(bus.item_release_closed(self.c, A), [])
+        self.assertEqual((self.items()[0]['holder'], notes()), ('', n))
+        self.assertEqual(self.sync([self.row(1, state='doing', holder=B)])['updated'], 1)  # another session has the PR
+        self.assertEqual(self.items()[0]['holder'], B)
+        with self.c:
+            bus.event(self.c, A, 'start', {'source': 'resume'})
+        self.assertEqual(self.sync(doing)['updated'], 1)  # A runs again: it is the holder again
+        self.assertEqual((self.items()[0]['id'], self.items()[0]['holder']), (i, A))
+
     def test_bad_input(self):
         for rows in ([{'title': 'x'}], [self.row(1, state='dropped')], {'a': 1}):
             self.assertIn('error', self.sync(rows, code=2))
