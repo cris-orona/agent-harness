@@ -6006,7 +6006,7 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
                 elif kind == "account":
                     card = tell_account_move(c, sid, about, account_move_dialog(out), name)
                 else:
-                    card = tell_start_question(c, sid, f"una sesión de {SERVER_LABEL}", about, name)
+                    card = tell_start_question(c, sid, f"una sesión de {SERVER_LABEL}", about, name, out, SERVER_LABEL, name)
                 show_server_place(c, sid, name, poll)  # the owner answers it there
                 wake_no_box_note(c, sid, name, wait_rows)  # a question that stays, or a card that did not go out
                 return False, (f"{sid} runs in {name} on {SERVER_LABEL} at {QUESTION_WORDS[kind]}; " +
@@ -8250,7 +8250,7 @@ def told_at(c, sid, typ):
     return r
 
 
-def card_once(c, sid, typ, send):
+def card_once(c, sid, typ, send, extra=None):
     """One owner card of type `typ` for a session and the question on its screen (told_at). A card that Polar did not
     take is tried again after CARD_RETRY_S, so a Polar that is down does not leave the owner without it.
     `send()` returns True when the card went out. Returns "new" (a card went out now), "had" (the owner has the
@@ -8265,9 +8265,13 @@ def card_once(c, sid, typ, send):
             return "had"
         if not older_than(r["at"], CARD_RETRY_S):
             return ""
-    sent = bool(send())
+    got = send()
+    sent = bool(got)
+    data = {"sent": sent}
+    if sent and extra:
+        data.update(extra, card=got if isinstance(got, str) else "")
     with c:
-        event(c, sid, typ, {"sent": sent})
+        event(c, sid, typ, data)
     return "new" if sent else ""
 
 
@@ -8325,16 +8329,183 @@ def attach_line(place):
     return txt("attach_line", host=SERVER_HOST, place=place)
 
 
-def tell_start_question(c, sid, where, about, place=None):
-    """One Polar card for a start question (card_once gives the result). The bus presses no key.
-    `place`: the tmux of a server session; the card then says how to open it."""
-    body = None
+GENERIC_TITLES = ("", "claude code", "claude")
+IMPORTS_OPTIONS = (("allow", "Permitir", "Yes, allow external imports"), ("deny", "No permitir", "No, disable external imports"))
+
+
+def start_question_files(out):
+    """The paths listed under «External imports:» on this screen (top to bottom)."""
+    files, on = [], False
+    for l in (out or "").splitlines():
+        t = l.strip().strip("│|").strip()
+        if on:
+            if not t:
+                break
+            files.append(t)
+        elif t == "External imports:":
+            on = True
+    return files
+
+
+def start_fingerprint(out):
+    """A text that names the start question on this screen (kind, its question line, import files), or None."""
+    hit = start_question(out)
+    if not hit:
+        return None
+    kind = "imports" if "external CLAUDE.md" in hit else "resume"
+    return "|".join([kind, hit, ",".join(start_question_files(out))])
+
+
+def agent_label(c, sid, about):
+    """(name, topic) of a session for a card title: the bus name; the topic from its title when it is not generic, else
+    the joined initiative title, else its repo folder."""
+    name = session_name(c, sid, create=False) or ""
+    topic = "" if flat(about or "", 80).lower() in GENERIC_TITLES or (about or "") == sid[:8] else flat(about, 60)
+    if not topic:
+        r = c.execute("SELECT i.title FROM claims cl JOIN initiatives i ON i.slug=cl.key WHERE cl.kind='initiative' "
+                      "AND cl.session_id=? AND cl.released_at IS NULL AND i.state!='done' ORDER BY cl.at DESC",
+                      (sid,)).fetchone()
+        topic = flat(r["title"], 60) if r and r["title"] else ""
+    if not topic:
+        s = c.execute("SELECT cwd, repo FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        topic = (s["repo"] or os.path.basename((s["cwd"] or "").rstrip("/"))) if s else ""
+    return name, topic
+
+
+def import_file_words(files):
+    """«AGENTS.md de repo-b» for one file, «N archivos externos» for more."""
+    if len(files) == 1:
+        d = os.path.basename(os.path.dirname(files[0].rstrip("/")))
+        return os.path.basename(files[0]) + (f" de {d}" if d else "")
+    return f"{len(files)} archivos externos"
+
+
+def start_card_texts(c, sid, about, place, out):
+    """(title, context, plain, body, options, map) for a start question seen on `out`. options is None when the
+    screen gives fewer than 2 rows (the old card). map: option key -> screen row label."""
+    name, topic = agent_label(c, sid, about)
+    who = (name + (f" ({topic})" if topic else "")) if name else (topic or "Una sesión")
+    files = start_question_files(out)
+    imports = bool(start_fingerprint(out) and start_fingerprint(out).startswith("imports"))
+    rows = [lab for lab, _ in question_rows(out)]
+    if imports:
+        opts = [(k, t, r) for k, t, r in IMPORTS_OPTIONS if r in rows]
+        what = ("Claude pide permiso para leer un archivo fuera de su carpeta de trabajo (" + import_file_words(files) + ")."
+                if files else "Claude pide permiso para leer archivos fuera de su carpeta de trabajo.")
+        title = f"{who}: ¿le permito leer {import_file_words(files) if files else 'archivos externos'}?"
+        words = ["- Permitir: Claude puede leer esos archivos y sigue con su trabajo.",
+                 "- No permitir: Claude arranca sin leerlos."]
+        context = f"{who}: Claude pide permiso para leer archivos externos y espera tu respuesta."
+    else:
+        opts = [(f"opt{i + 1}", r, r) for i, r in enumerate(rows[:4])]
+        what = "Claude hace una pregunta al arrancar esta sesión (cómo reanudarla) y espera tu respuesta."
+        title = f"{who}: Claude pregunta cómo reanudar la sesión"
+        words = [f"- {r}" for r in rows[:4]]
+        context = f"{who}: Claude pregunta cómo reanudar y espera tu respuesta."
+    queue = c.execute("SELECT text FROM deliveries WHERE session_id=? AND done_at IS NULL ORDER BY id", (sid,)).fetchall()
+    wait = (f"- En espera: {len(queue)} mensaje(s). El primero: «{clip_text(strip_secrets(queue[0]['text'] or ''), 200)}»."
+            if queue else "- En espera: ningún mensaje.")
+    lines = [what]
+    lines += ([f"- Archivo(s): {', '.join('`' + f + '`' for f in files)}"] if files and imports else [])
+    lines += [wait, "- Qué hace cada opción:"] + ["  " + w for w in words]
+    lines += ["- Responde aquí: el bus presiona la tecla por ti, solo si la pregunta sigue igual en la pantalla.",
+              "- Los mensajes en espera entran solos después."]
     if place:
+        lines += ["", "Si prefieres abrir la sesión tú: " + attach_line(place).lstrip("- ")]
+    plain = "Una sesión espera tu respuesta a una pregunta de Claude al arrancar."
+    ok = len(opts) >= 2
+    return (clip_text(title, 110), clip_text(context, 270), plain, "\n".join(lines) + "\n",
+            [(k, t) for k, t, _ in opts] if ok else None, {k: r for k, _, r in opts} if ok else {})
+
+
+def tell_start_question(c, sid, where, about, place=None, out=None, host=None, pane=None):
+    """One Polar card for a start question (card_once gives the result). The bus presses no key here.
+    `place`: the tmux of a server session; the card then says how to open it. `out`: the screen. With it the card
+    names the agent, lists what waits and has the screen's options; the answer is pressed later by
+    start_question_answers. `host`, `pane`: where the question is (the sweep reads that place)."""
+    body = None
+    if out and start_question(out):
+        title, ctx, plain, body, options, mapping = start_card_texts(c, sid, about, place, out)
+        if options:
+            extra = {"fp": start_fingerprint(out), "options": mapping, "host": host or SERVER_LABEL, "place": pane or place}
+            return card_once(c, sid, "start-question-card", lambda: polar_wake_card(title, ctx, plain, body, options), extra)
+    elif place:
         body = ("Claude hace una pregunta al arrancar esta sesión: cómo reanudarla, o «Allow external CLAUDE.md file "
                 "imports?». El bus no contesta esa pregunta: es tuya.\n\n" + attach_line(place) +
                 "\n- Qué hacer: elige una opción y presiona Enter. Para los imports de un repo de ~/work, «Yes, allow "
                 "external imports». Los mensajes en espera entran solos después.\n")
     return card_once(c, sid, "start-question-card", lambda: polar_question_card(where, about, body))
+
+
+def start_question_answers(c, limit=6):
+    """Press the owner's chosen answer of each open start-question card (the card has an `options` map). Only when the
+    SAME question (fingerprint) is still on the screen: move the cursor with Up/Down, capture again, check the cursor
+    row, then Enter. Never Escape, never a default. A question that is gone or different: no key, the card is
+    discarded. Returns the lines done."""
+    done_ids = set()
+    for r in c.execute("SELECT data FROM events WHERE type IN ('start-question-answer','start-question-closed')"):
+        try:
+            done_ids.add(json.loads(r["data"] or "{}").get("card"))
+        except ValueError:
+            pass
+    out = []
+    for r in c.execute("SELECT session_id, data FROM events WHERE type='start-question-card' AND at>? ORDER BY rowid DESC",
+                       (ago(14),)):
+        try:
+            d = json.loads(r["data"] or "{}")
+        except ValueError:
+            continue
+        card = d.get("card")
+        if not card or not d.get("fp") or not d.get("options") or card in done_ids:
+            continue
+        done_ids.add(card)
+        if limit <= 0:
+            break
+        limit -= 1
+        sid, host, place = r["session_id"], d.get("host") or SERVER_LABEL, d.get("place") or ""
+        status, choice = polar_card_choice(card)
+        if status is None:
+            continue  # Polar does not answer: look again later
+        screen = place_screen(host, place) if place else ""
+        same = start_fingerprint(screen) == d["fp"]
+        if status != "chosen":
+            if status in ("pending", "shown", "sending") and same:  # Polar OPEN_STATUSES + sending
+                done_ids.discard(card)
+                continue
+            with c:
+                event(c, sid, "start-question-closed", {"card": card, "status": status, "same": same})
+            if not same:
+                polar_discard(card)
+            continue
+        label = d["options"].get(choice)
+        state = "no-option" if not label else "gone" if not same else ""
+        if not state:
+            rows = question_rows(screen)
+            labels = [x[0] for x in rows]
+            cur = next((i for i, x in enumerate(rows) if x[1]), None)
+            if label not in labels or cur is None:
+                state = "no-row"
+            else:
+                to = labels.index(label)
+                keys = ["Down" if to > cur else "Up"] * abs(to - cur)
+                if not all(press_key(host, place, k) for k in keys):
+                    state = "key-failed"
+                else:
+                    after = place_screen(host, place)
+                    now_rows = question_rows(after)
+                    if start_fingerprint(after) != d["fp"] or [x[0] for x in now_rows if x[1]] != [label]:
+                        state = "cursor-not-on-row"
+                    elif not press_key(host, place, "Enter"):
+                        state = "key-failed"
+                    else:
+                        state = "pressed"
+        with c:
+            event(c, sid, "start-question-answer", {"card": card, "option": choice, "label": label, "state": state})
+        if state == "gone":
+            polar_discard(card)
+        out.append(f"{sid[:8]}: start question answer «{choice}»: {state}")
+        log_line(out[-1])
+    return out
 
 
 def tell_settings_error(c, sid, where, about, place=None, screen=""):
@@ -8501,7 +8672,7 @@ def question_on_place(c, sid, host, place, about):
     elif kind == "account":
         card = tell_account_move(c, sid, about, account_move_dialog(out), place if server else None)
     else:
-        card = tell_start_question(c, sid, where, about, place if server else None)
+        card = tell_start_question(c, sid, where, about, place if server else None, out, host, place)
     if card == "new":
         log_line(f"{QUESTION_WORDS[kind]} of {sid[:8]} in {place}: the owner has a card")
     return kind, card
@@ -11601,6 +11772,12 @@ def pull(c, max_n=5, budget=60.0):
             stuck_sweep(c)
         except Exception as e:
             log_line(f"stuck sweep: {e}")
+        try:
+            out.extend(start_question_answers(c))
+        except BusOffline:
+            raise
+        except Exception as e:
+            log_line(f"start question answers: {e}")
         try:
             out.extend(delivery_alarm_answers(c))
         except BusOffline:

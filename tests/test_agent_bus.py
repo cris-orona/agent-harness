@@ -8385,10 +8385,10 @@ def proc_info(names):
                                  for i, n in enumerate(names)]}}})
 
 
-def polar_stub(calls):
+def polar_stub(calls, stdout=''):
     from unittest import mock
     return mock.patch.object(bus.subprocess, 'run',
-                             lambda cmd, *a, **k: calls.append(cmd) or mock.Mock(returncode=0, stdout='', stderr=''))
+                             lambda cmd, *a, **k: calls.append(cmd) or mock.Mock(returncode=0, stdout=stdout, stderr=''))
 
 
 class StartQuestionTest(BusBase, QuestionHelpers):
@@ -10867,3 +10867,102 @@ class RestartStuckPlaceTest(DeliverBase):
         self.kill_rc = 1
         self.assertFalse(self.restart())
         self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='wake-place-restart'").fetchone()[0], 0)
+
+
+class StartCardAnswerTest(BusBase):
+    """The start question card names the agent, has the screen's options, and its answer is pressed."""
+    SCREEN = StartQuestionTest.IMPORTS_SCREEN
+    OTHER = SCREEN.replace('/repo-b/AGENTS.md', '/other/AGENTS.md')
+
+    def setUp(self):
+        super().setUp()
+        self.keys, self.discarded, self.screens = [], [], [self.SCREEN]
+        for name, target, fn in (
+                ('place_screen', bus, lambda h, p: self.screens.pop(0) if len(self.screens) > 1 else self.screens[0]),
+                ('press_key', bus, lambda h, p, k: self.keys.append(k) or True),
+                ('polar_discard', bus, lambda cid: self.discarded.append(cid))):
+            m = mock.patch.object(target, name, fn)
+            m.start()
+            self.addCleanup(m.stop)
+
+    def card(self, about='Claude Code'):
+        calls = []
+        with self.c:
+            self.c.execute("INSERT OR REPLACE INTO session_names VALUES(?,?,?)", (A, 'Agent One', bus.now()))
+            self.c.execute("INSERT INTO initiatives(slug,title,state,created_at) VALUES('d','Form-free availability','open',?)",
+                           (bus.now(),))
+            self.c.execute("INSERT INTO claims VALUES('initiative','d',?,'owner',?,NULL)", (A, bus.now()))
+            self.c.execute("INSERT INTO deliveries(session_id,host,text,ref,created_at) VALUES(?,?,?,?,?)",
+                           (A, bus.SERVER_LABEL, 'design comment ' + 'x' * 300, 'r1', bus.now()))
+        with polar_stub(calls, '{"id": "card1"}'):
+            got = bus.tell_start_question(self.c, A, 'a session', about, 'task-w1', self.SCREEN, bus.SERVER_LABEL, 'task-w1')
+        return got, calls[0]
+
+    def events(self, typ):
+        return self.c.execute('SELECT * FROM events WHERE type=?', (typ,)).fetchall()
+
+    def arg(self, cmd, flag):
+        return cmd[cmd.index(flag) + 1]
+
+    def answer(self, choice, status='chosen'):
+        with mock.patch.object(bus, 'polar_card_choice', lambda card: (status, choice)):
+            return bus.start_question_answers(self.c)
+
+    def test_title_uses_name_and_initiative_not_claude_code(self):
+        got, cmd = self.card()
+        self.assertEqual(got, 'new')
+        self.assertEqual(self.arg(cmd, '--title'),
+                         'Agent One (Form-free availability): ¿le permito leer AGENTS.md de repo-b?')
+
+    def test_title_falls_back_to_repo_folder(self):
+        with self.c:
+            self.c.execute("UPDATE sessions SET cwd='/w/my-repo' WHERE session_id=?", (B,))
+        self.assertEqual(bus.agent_label(self.c, B, 'Claude Code'), ('', 'my-repo'))
+
+    def test_body_has_file_waiting_text_and_options(self):
+        got, cmd = self.card()
+        opts = [cmd[i + 1] for i, x in enumerate(cmd) if x == '--option']
+        self.assertEqual(opts, ['allow:Permitir', 'deny:No permitir'])
+        title, ctx, plain, text, options, mapping = bus.start_card_texts(self.c, A, 'Claude Code', 'task-w1', self.SCREEN)
+        self.assertIn('/Users/me/work/repo-b/AGENTS.md', text)
+        self.assertIn('1 mensaje(s)', text)
+        self.assertIn('design comment', text)
+        self.assertNotIn('x' * 250, text)
+        self.assertNotRegex(ctx, r'/|\.md')
+        self.assertEqual(mapping, {'allow': 'Yes, allow external imports', 'deny': 'No, disable external imports'})
+
+    def test_allow_presses_down_then_enter_on_the_same_question(self):
+        self.card()
+        after = self.SCREEN.replace('❯ No, disable', '  No, disable').replace('  Yes, allow', '❯ Yes, allow')
+        self.screens[:] = [self.SCREEN, after]
+        self.answer('allow')
+        self.assertEqual(self.keys, ['Down', 'Enter'])
+        self.assertEqual(self.events('start-question-answer')[0]['data'].count('pressed'), 1)
+
+    def test_deny_presses_only_enter(self):
+        self.card()
+        self.answer('deny')
+        self.assertEqual(self.keys, ['Enter'])
+
+    def test_a_changed_screen_gets_no_key_and_the_card_is_discarded(self):
+        self.card()
+        self.screens[:] = [self.OTHER]
+        self.answer('allow')
+        self.assertEqual(self.keys, [])
+        self.assertEqual(self.discarded, ['card1'])
+
+    def test_a_gone_question_is_discarded_before_he_answers(self):
+        self.card()
+        self.screens[:] = ['$ ']
+        self.answer(None, status='open')
+        self.assertEqual((self.keys, self.discarded), ([], ['card1']))
+
+    def test_an_open_sending_card_is_left_alone_while_the_question_stays(self):
+        self.card()
+        self.answer(None, status='sending')
+        self.assertEqual((self.keys, self.discarded, self.events('start-question-closed')), ([], [], []))
+
+    def test_an_unknown_answer_such_as_later_presses_nothing(self):
+        self.card()
+        self.answer('later')
+        self.assertEqual(self.keys, [])
