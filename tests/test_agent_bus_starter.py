@@ -1013,5 +1013,48 @@ class LocalCliNotRouterTest(Base):
             self.assertIn('server', err)
 
 
+class OwnerWaitPushTest(Base):
+    """An owner wait that no open Polar card asks is work for the starter after OWNER_NOCARD_H."""
+
+    def owner_item(self, title='Owner decides', waits='Owner decides something', ref='', hours=3, slug='alpha'):
+        iid = self.add(slug, title)
+        since = (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        with self.c:
+            self.c.execute("UPDATE initiative_items SET wait_kind='owner', waits_on=?, ref=?, wait_since=? WHERE id=?",
+                           (waits, ref, since, iid))
+        return iid
+
+    def test_old_owner_wait_with_no_card_is_picked(self):
+        iid = self.owner_item()
+        ini, it = bus.starter_candidate(self.c, set())
+        self.assertEqual(it['id'], iid)
+        self.assertIn('no open Polar card asks him', bus.starter_prompt(ini, it))
+
+    def test_open_card_in_ref_or_wait_keeps_it_waiting(self):
+        self.owner_item(ref='polar:abcdef123456')
+        self.owner_item(title='other', waits='Owner approves card 0123456789ab')
+        self.assertIsNone(bus.starter_candidate(self.c, {'abcdef123456', '0123456789ab'}))
+
+    def test_closed_card_is_picked(self):
+        iid = self.owner_item(ref='polar:abcdef123456')
+        self.assertEqual(bus.starter_candidate(self.c, {'999999999999'})[1]['id'], iid)
+
+    def test_young_wait_and_unread_polar_are_left_alone(self):
+        self.owner_item(hours=1)
+        self.assertIsNone(bus.starter_candidate(self.c, set()))
+        self.owner_item(title='old', hours=5)
+        self.assertIsNone(bus.starter_candidate(self.c, None))
+
+    def test_off_server_reads_no_polar(self):
+        self.owner_item()
+        self.assertIsNone(bus.starter_open_card_ids())
+        self.assertIsNone(bus.starter_candidate(self.c))
+
+    def test_free_item_still_comes_first_in_order(self):
+        free = self.add('alpha', 'free one')
+        self.owner_item()
+        self.assertEqual(bus.starter_candidate(self.c, set())[1]['id'], free)
+
+
 if __name__ == '__main__':
     unittest.main()

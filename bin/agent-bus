@@ -3912,10 +3912,44 @@ def starter_close(c):
     return out
 
 
-def starter_candidate(c):
+OWNER_NOCARD_H = 2  # h: an owner wait with no open Polar card for this long becomes work for the starter
+CARD_ID_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{12}(?![0-9a-f])")
+
+
+def starter_open_card_ids():
+    """The ids of the Polar cards open for the owner (pending, shown), or None when Polar cannot be read (then the
+    starter leaves every owner wait alone). "revise" is not open: the owner answered it, the agent owes a new card.
+    Only the server reads Polar (as item_release_cards); elsewhere (tests, a laptop) None."""
+    if bus_role() != "server":
+        return None
+    try:
+        return {row["id"] for row in polar_open_cards()}
+    except Exception as e:
+        sweep_log_once("starter:polar", "starter", "skip-owner-waits", f"polar not read: {str(e)[:80]}", repeat=3600)
+        return None
+
+
+def owner_wait_unasked(it, open_ids, alive=()):
+    """True when item `it` waits on the owner but nothing asks him: no card named in its ref or wait text is open,
+    the wait is older than OWNER_NOCARD_H and its holder is not live or parked (a live holder pushes it itself)."""
+    if open_ids is None or it.get("wait_kind") != "owner" or it.get("state") not in ("open", "doing"):
+        return False
+    if it.get("holder") and it["holder"] in alive:
+        return False
+    if (it.get("wait_since") or "") > ago_s(OWNER_NOCARD_H * 3600):
+        return False
+    named = set(CARD_ID_RE.findall(((it.get("ref") or "") + " " + (it.get("waits_on") or "")).lower()))
+    return not (named & set(open_ids))
+
+
+def starter_candidate(c, open_ids=False):
     """(initiative dict, item dict) that the next start takes, or None. Initiatives in initiative_list order, not
     paused or done; skip one with a live session (initiative_list `live`: not ended, not parked, seen in LIVE_DAYS)
-    or with an open started session that still works; take its first free item with no start today."""
+    or with an open started session that still works; take its first free item with no start today, or its first
+    owner wait that no open card asks (owner_wait_unasked). `open_ids`: the open card ids; False = read Polar."""
+    if open_ids is False:
+        open_ids = starter_open_card_ids()
+    alive = item_alive_set(c)
     today = {st.get("item") for st in starter_starts(c, starter_day_start())}
     recent = [st for st in starter_starts(c, ago(LIVE_DAYS)) if not starter_closed(c, st["session_id"])]
     for d in initiative_list(c):
@@ -3925,7 +3959,9 @@ def starter_candidate(c):
                for st in recent):
             continue
         for it in item_rows(c, d["slug"], all_=False):
-            if it["who"] == "free" and it["source"] != "github" and it["id"] not in today:
+            if it["source"] == "github" or it["id"] in today:
+                continue
+            if it["who"] == "free" or owner_wait_unasked(it, open_ids, alive):
                 return d, it
     return None
 
@@ -3950,6 +3986,14 @@ def starter_prompt(ini, it):
              f"You hold item {iid}. When it is done, run `agent-bus initiative item done {iid}`.",
              f"If it needs a person or the owner, write the wait on the item with `agent-bus initiative item wait {iid} "
              f"--on \"<who>\" --kind person|owner` and take the next free item (`agent-bus initiative item take <id>`)."]
+    if it.get("wait_kind") == "owner":
+        lines.append(f"This item waits on the owner («{it.get('waits_on') or ''}») but no open Polar card asks him. "
+                     "Push it, do not leave it waiting: read its history (cards in its ref or wait, bus notes, PRs). "
+                     f"If he already answered, act on the answer and run `agent-bus initiative item unblock {iid}`. "
+                     f"If it waits on someone else, a date or a release, move the wait with `item wait {iid} --kind "
+                     "person|date|release|deferred`. If he must still decide, send one decision card with your "
+                     f"recommendation and the proposal in the card, then `agent-bus initiative item wait {iid} --on "
+                     "\"polar:<card id> <what he decides>\" --kind owner`.")
     if it.get("lane") == "large":
         lines.append("This is large work: put the design page on one decision card first, build as a draft PR, "
                      "and never merge before the owner approves the card.")
