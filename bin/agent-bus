@@ -114,8 +114,9 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus pull [--max 5] [--budget 60]   (retry the queued deliveries of this machine's sessions)
   agent-bus deliveries [--open] [--max 30] [--session ID] [--json]
   agent-bus machines [--json]   (each machine: harness commit, installed agent-bus, same or different from the server)
-  agent-bus limit-log [--since 24h|7d|ISO] [--session ID|NAME] [--json] [-n 200]   (what the limit sweeps did and why
-      they did not act: lines of limit-sweeps.jsonl in the state folder of this machine; `.1` is read first)
+  agent-bus limit-log [--since 24h|7d|ISO] [--session ID|NAME] [--json] [--all] [-n 200]   (what the limit sweeps did
+      and why they did not act: lines of limit-sweeps.jsonl in the state folder of this machine; `.1` is read first;
+      wait lines (action skip) are hidden unless --all; -n counts after that)
   agent-bus trust <dir> [--imports]   (pre-accept Claude folder trust, only inside ~/work or AGENT_BUS_TRUST_ROOTS; --imports: also
                           its «Allow external CLAUDE.md file imports?»)
   agent-bus router-host   (where the Slack router runs: local = laptop, or server; file ~/.config/agent-bus/router-host)
@@ -6026,7 +6027,7 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
     deadline = time.time() + ready_timeout
     while time.time() < deadline:
         out = place_screen(SERVER_LABEL, name)
-        key = answer_limit_screen(SERVER_LABEL, name, out)
+        key = answer_limit_screen(SERVER_LABEL, name, out, ctx={"sweep": "wake-start", "sid": sid, "name": name})
         if key == "model":  # «You've reached your … limit»: the model is the owner's choice; no key, one card
             about = (wait_rows[0]["about"] if wait_rows else "") or s["title"] or sid[:8]
             card = tell_model_limit(c, sid, about, name)
@@ -6069,7 +6070,7 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
         time.sleep(30 if poll else 0)
         rc = deliver_tmux(name, text)
     if rc not in (0, 4, 7):
-        key = answer_limit_screen(SERVER_LABEL, name)
+        key = answer_limit_screen(SERVER_LABEL, name, ctx={"sweep": "wake-deliver", "sid": sid, "name": name})
         if key == "model":
             about = (rows[0]["about"] if rows else "") or s["title"] or sid[:8]
             card = tell_model_limit(c, sid, about, name)
@@ -11311,7 +11312,8 @@ def _delivery_try(c, d, again=False):
         return False, f"queued {did}: herdr-deliver did not run"
     # 5 (or any other code): no Claude Code input box on screen. A menu or a question goes away; a gone place does not.
     alive = place_alive(host, place)
-    key = answer_limit_screen(host, place) if alive else ""
+    key = (answer_limit_screen(host, place, ctx={"sweep": "delivery", "sid": sid, "name": s["tmux"] or s["title"] or place})
+           if alive else "")
     if alive and not key:
         cancel_exit_menu(c, sid, host, place, did)  # Escape once; the code below runs as before
     if key == "model":
@@ -11321,6 +11323,8 @@ def _delivery_try(c, d, again=False):
     if key:
         with c:
             event(c, sid, "limit-menu-closed", {"delivery": did, "place": place, "key": key})
+            if key == "opus":  # the same event as model_limit_sweep writes for the same key
+                event(c, sid, "model-switched", {"place": place, "to": "opus", "delivery": did})
         what = ("Enter chose «Switch to Opus»" if key == "opus" else
                 "Enter chose «No, keep browser tools off»" if key == "chrome" else "Escape closed it (no option chosen)")
         return False, f"queued {did}: a menu held {place}; {what}; next try soon"
@@ -12905,7 +12909,9 @@ def parse_since(v):
 
 
 def limit_log(args):
-    """agent-bus limit-log: print the lines of limit-sweeps.jsonl.1 and limit-sweeps.jsonl that match the filters."""
+    """agent-bus limit-log: print the lines of limit-sweeps.jsonl.1 and limit-sweeps.jsonl that match the filters.
+    Lines with action «skip» (a sweep that did nothing) are hidden; --all shows them. -n counts after that filter.
+    When lines were hidden, the last line on stderr says how many, so --json output stays valid."""
     since = parse_since(flag(args, "--since") or "24h")
     if since is None:
         sys.exit("agent-bus limit-log: --since takes <N>h, <N>d or an ISO time")
@@ -12932,9 +12938,15 @@ def limit_log(args):
             if who and not ((sid and (sid.startswith(who) or who.startswith(sid))) or (name and who in name)):
                 continue
             rows.append((ln, e))
+    hidden = 0
+    if "--all" not in args:
+        hidden = sum(1 for _, e in rows if e.get("action") == "skip")
+        rows = [(ln, e) for ln, e in rows if e.get("action") != "skip"]
     rows = rows[-limit:] if limit > 0 else rows
     if not rows:
         print("no limit-sweep lines")
+        if hidden:
+            print(f"{hidden} skip lines hidden (--all shows them)", file=sys.stderr)
         return
     for ln, e in rows:
         if "--json" in args:
@@ -12949,6 +12961,8 @@ def limit_log(args):
         tail = "  ".join(x for x in (e.get("why"), extra) if x)
         print("  ".join(str(x) for x in (t, e.get("sweep"), e.get("action"), e.get("name") or e.get("session") or "-",
                                           e.get("place") or "-", tail) if x != ""))
+    if hidden:
+        print(f"{hidden} skip lines hidden (--all shows them)", file=sys.stderr)
 
 
 def cli(argv):

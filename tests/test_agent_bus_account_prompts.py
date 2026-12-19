@@ -847,19 +847,84 @@ class SweepLogTest(T.DeliverBase):
                'name': 'Ana', 'place': 'task-wa', 'why': None, 'key': 'escape'}
         with open(bus.sweep_log_path() + '.1', 'w') as fh:
             fh.write(json.dumps(old) + '\nnot json\n')
-        out = self.run_cli('limit-log').strip().splitlines()
+        out = self.run_cli('limit-log', '--all').strip().splitlines()
         self.assertEqual(len(out), 2)
         self.assertIn('old-limit  refused-event  Ana  task-wa  view=idle', out[0])
         self.assertIn('focused pane: the owner may choose', out[1])
-        self.assertEqual(len(self.run_cli('limit-log', '--since', '7d').strip().splitlines()), 3)
-        self.assertEqual(len(self.run_cli('limit-log', '--since', bus.ago_s(3600)).strip().splitlines()), 2)
-        by_id = self.run_cli('limit-log', '--since', '7d', '--session', A[:6]).strip().splitlines()
+        self.assertEqual(len(self.run_cli('limit-log', '--all', '--since', '7d').strip().splitlines()), 3)
+        self.assertEqual(len(self.run_cli('limit-log', '--all', '--since', bus.ago_s(3600)).strip().splitlines()), 2)
+        by_id = self.run_cli('limit-log', '--all', '--since', '7d', '--session', A[:6]).strip().splitlines()
         self.assertEqual(len(by_id), 2)
-        by_name = self.run_cli('limit-log', '--session', 'beto').strip().splitlines()
+        by_name = self.run_cli('limit-log', '--all', '--session', 'beto').strip().splitlines()
         self.assertEqual(len(by_name), 1)
-        rows = [json.loads(l) for l in self.run_cli('limit-log', '--json', '-n', '1').strip().splitlines()]
+        rows = [json.loads(l) for l in self.run_cli('limit-log', '--all', '--json', '-n', '1').strip().splitlines()]
         self.assertEqual([r['action'] for r in rows], ['skip'])
         self.assertEqual(self.run_cli('limit-log', '--session', 'nobody').strip(), 'no limit-sweep lines')
+
+    def test_the_delivery_path_writes_a_sweep_line_with_its_session(self):
+        self.rc_tmux = 5
+        self.screens['task-wa'] = T.LIMIT_MENU
+        self.assertIn('Escape closed it', self.saved['deliver'](self.c, A, 'continue'))
+        got = [e for e in self.lines() if e['action'] == 'key']
+        self.assertEqual([(e['sweep'], e['session'], e['name'], e['key']) for e in got],
+                         [('delivery', A[:8], 'task-wa', 'escape')])
+
+    def test_the_delivery_path_logs_the_model_switch_to_opus(self):
+        self.rc_tmux = 5
+        self.screens['task-wa'] = T.MODEL_LIMIT_MENU
+        self.assertIn('Enter chose', self.saved['deliver'](self.c, A, 'continue'))
+        ev = {r['type']: json.loads(r['data']) for r in self.c.execute(
+            "SELECT type, data FROM events WHERE session_id=? AND type IN ('limit-menu-closed','model-switched')", (A,))}
+        self.assertEqual(sorted(ev), ['limit-menu-closed', 'model-switched'])
+        self.assertEqual(ev['model-switched']['to'], 'opus')
+        self.assertEqual(ev['model-switched']['place'], 'task-wa')
+        self.assertEqual(ev['model-switched']['delivery'], ev['limit-menu-closed']['delivery'])
+
+    def test_an_escape_on_the_delivery_path_logs_no_model_switch(self):
+        self.rc_tmux = 5
+        self.screens['task-wa'] = T.LIMIT_MENU
+        self.saved['deliver'](self.c, A, 'continue')
+        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='model-switched'").fetchone()[0], 0)
+
+    def run_cli_err(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            bus.cli(list(argv))
+        return out.getvalue(), err.getvalue()
+
+    def test_limit_log_hides_skip_lines_unless_all(self):
+        bus.sweep_log('old-limit', 'key', sid=A, name='Ana', key='escape')
+        bus.sweep_log('old-limit', 'skip', sid=A, name='Ana', why='wait one')
+        bus.sweep_log('old-limit', 'skip', sid=A, name='Ana', why='wait two')
+        bus.sweep_log('old-limit', 'refused-event', sid=A, name='Ana')
+        out, err = self.run_cli_err('limit-log')
+        self.assertEqual(len(out.strip().splitlines()), 2)
+        self.assertNotIn('skip', out)
+        self.assertEqual(err.strip(), '2 skip lines hidden (--all shows them)')
+        out, err = self.run_cli_err('limit-log', '--all')
+        self.assertEqual(len(out.strip().splitlines()), 4)
+        self.assertEqual(err, '')
+        # -n counts after the filter: the last 2 lines are skips, but -n 2 still gives the 2 other lines
+        out, err = self.run_cli_err('limit-log', '-n', '1')
+        self.assertIn('refused-event', out)
+        self.assertEqual(len(out.strip().splitlines()), 1)
+        self.assertEqual(err.strip(), '2 skip lines hidden (--all shows them)')
+
+    def test_limit_log_json_stdout_holds_only_json_lines(self):
+        bus.sweep_log('old-limit', 'key', sid=A, name='Ana', key='escape')
+        bus.sweep_log('old-limit', 'skip', sid=A, name='Ana', why='wait')
+        out, err = self.run_cli_err('limit-log', '--json')
+        rows = [json.loads(l) for l in out.strip().splitlines()]
+        self.assertEqual([r['action'] for r in rows], ['key'])
+        self.assertIn('1 skip lines hidden', err)
+        out, _ = self.run_cli_err('limit-log', '--json', '--all')
+        self.assertEqual([json.loads(l)['action'] for l in out.strip().splitlines()], ['key', 'skip'])
+
+    def test_limit_log_with_only_skip_lines_says_none_and_counts_them(self):
+        bus.sweep_log('old-limit', 'skip', sid=A, name='Ana', why='wait')
+        out, err = self.run_cli_err('limit-log')
+        self.assertEqual(out.strip(), 'no limit-sweep lines')
+        self.assertEqual(err.strip(), '1 skip lines hidden (--all shows them)')
 
     def test_the_help_names_limit_log(self):
         self.assertIn('agent-bus limit-log', bus.__doc__)
