@@ -309,6 +309,17 @@ class OldLimitSweepTest(T.DeliverBase):
                          [{'place': 'task-wa', 'key': 'escape', 'sweep': 'refused-restart'}])
         self.assertEqual(self.events('model-switched'), [])
 
+    def test_the_enter_on_switch_to_opus_on_the_exit_path_writes_model_switched(self):
+        self.add_event('refused', {'error': 'old_account_limit', 'tmux': ''}, at=bus.ago_s(100))
+        self.screens['task-wa'] = T.MODEL_LIMIT_MENU  # a real menu screen, the cursor on «Switch to Opus»
+        self.rc_tmux = 5
+        bus.refused_restart_sweep(self.c)
+        self.assertEqual(self.keys, ['Enter'])
+        self.assertEqual(self.events('limit-menu-closed'),
+                         [{'place': 'task-wa', 'key': 'opus', 'sweep': 'refused-restart'}])
+        self.assertEqual(self.events('model-switched'),
+                         [{'place': 'task-wa', 'to': 'opus', 'sweep': 'refused-restart'}])
+
     def test_no_key_on_the_exit_path_writes_no_limit_menu_closed(self):
         self.add_event('refused', {'error': 'old_account_limit', 'tmux': ''}, at=bus.ago_s(100))
         self.screens['task-wa'] = ''
