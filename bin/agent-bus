@@ -6038,6 +6038,8 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
         if key:  # «Stop and wait for limit to reset»: Escape closed it; look again
             with c:
                 event(c, sid, "limit-menu-closed", {"place": name, "key": key, "wake": True})
+                if key == "opus":  # the same event as model_limit_sweep writes for the same key
+                    event(c, sid, "model-switched", {"place": name, "to": "opus", "wake": True})
             time.sleep(poll)
             continue
         if question_kind(out):
@@ -6080,6 +6082,8 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
         if key:  # the «Stop and wait» menu came up after the ready look: Escape closed it; type once more
             with c:
                 event(c, sid, "limit-menu-closed", {"place": name, "key": key, "wake": True})
+                if key == "opus":  # the same event as model_limit_sweep writes for the same key
+                    event(c, sid, "model-switched", {"place": name, "to": "opus", "wake": True})
             time.sleep(poll)
             rc = deliver_tmux(name, (note + text) if note else text)
     if rc not in (0, 4, 7) and ssh(f"{SERVER_TMUX} has-session -t '={name}' 2>/dev/null")[0] != 0:

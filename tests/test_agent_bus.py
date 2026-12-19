@@ -2039,6 +2039,47 @@ class WakeRemoteLimitTest(DeliverBase):
         self.assertEqual(len(sent), 1)
         self.assertTrue(sent[0].endswith(' Escape'))
 
+    def wake_events(self):
+        return {r['type']: json.loads(r['data']) for r in self.c.execute(
+            "SELECT type, data FROM events WHERE session_id=? AND type IN ('limit-menu-closed','model-switched')", (A,))}
+
+    def test_start_loop_logs_model_switched_for_opus_with_wake_true(self):
+        screens = [MODEL_LIMIT_MENU, MODEL_LIMIT_MENU, LIMIT_MENU_GONE]
+        bus.place_screen = lambda host, place: screens.pop(0) if len(screens) > 1 else screens[0]
+        bus.wake_remote(self.c, A, self.s, self.w, poll=0)
+        ev = self.wake_events()
+        self.assertEqual(sorted(ev), ['limit-menu-closed', 'model-switched'])
+        self.assertEqual(ev['model-switched']['to'], 'opus')
+        self.assertIs(ev['model-switched']['wake'], True)
+        self.assertEqual(ev['model-switched']['place'], ev['limit-menu-closed']['place'])
+
+    def test_start_loop_escape_logs_no_model_switched(self):
+        screens = [LIMIT_MENU, LIMIT_MENU, LIMIT_MENU_GONE]
+        bus.place_screen = lambda host, place: screens.pop(0) if len(screens) > 1 else screens[0]
+        bus.wake_remote(self.c, A, self.s, self.w, poll=0)
+        self.assertEqual(sorted(self.wake_events()), ['limit-menu-closed'])
+
+    def after_deliver_menu(self, menu):
+        """The ready look sees nothing; the menu comes up after the first typing try (the second wake_remote block)."""
+        typed = []
+        orig = bus.deliver_tmux
+        bus.deliver_tmux = lambda name, text, stash=False: typed.append(1) or (5 if len(typed) < 4 else 0)
+        bus.place_screen = lambda host, place: menu if typed else ''
+        self.rc_tmux = 5
+        bus.wake_remote(self.c, A, self.s, self.w, poll=0)
+        bus.deliver_tmux = orig
+
+    def test_deliver_block_logs_model_switched_for_opus_with_wake_true(self):
+        self.after_deliver_menu(MODEL_LIMIT_MENU)
+        ev = self.wake_events()
+        self.assertEqual(sorted(ev), ['limit-menu-closed', 'model-switched'])
+        self.assertEqual(ev['model-switched']['to'], 'opus')
+        self.assertIs(ev['model-switched']['wake'], True)
+
+    def test_deliver_block_escape_logs_no_model_switched(self):
+        self.after_deliver_menu(LIMIT_MENU)
+        self.assertEqual(sorted(self.wake_events()), ['limit-menu-closed'])
+
     def test_new_server_session_starts_with_chrome_off(self):
         # 2026-12-03: «Claude in Chrome extension detected» stopped two wakes; --no-chrome is the native switch.
         bus.place_screen = lambda host, place: LIMIT_MENU_GONE
