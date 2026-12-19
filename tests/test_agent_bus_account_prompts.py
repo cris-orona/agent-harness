@@ -248,11 +248,20 @@ class OldLimitSweepTest(T.DeliverBase):
         bus.old_limit_sweep(self.c)
         self.assertEqual(self.refused(), [])
 
-    def test_menu_gets_escape_and_no_event(self):
+    def test_menu_gets_escape_and_no_refused_event(self):
         self.screens['task-wa'] = MENU
         bus.old_limit_sweep(self.c)
         self.assertEqual(self.keys, ['Escape'])
         self.assertEqual(self.refused(), [])
+
+    def test_menu_escape_writes_one_limit_menu_closed_event(self):
+        self.screens['task-wa'] = MENU
+        bus.old_limit_sweep(self.c)
+        self.assertEqual(self.events('limit-menu-closed'), [{'place': 'task-wa', 'key': 'escape', 'sweep': 'old-limit'}])
+
+    def test_a_screen_with_no_key_writes_no_limit_menu_closed_event(self):
+        bus.old_limit_sweep(self.c)  # idle screen: the refused event, no key
+        self.assertEqual(self.events('limit-menu-closed'), [])
 
     def test_a_screen_in_motion_gets_no_event(self):
         seq = [IDLE, IDLE.replace('❯ \n', '❯ hi\n')]
@@ -290,6 +299,22 @@ class OldLimitSweepTest(T.DeliverBase):
         self.screens['task-wa'], self.rc_tmux = IDLE, 0
         bus.refused_restart_sweep(self.c)
         self.assertEqual(len(self.events('refused-exit')), 1)
+
+    def test_the_escape_at_the_menu_on_the_exit_path_writes_limit_menu_closed(self):
+        self.add_event('refused', {'error': 'old_account_limit', 'tmux': ''}, at=bus.ago_s(100))
+        self.screens['task-wa'] = MENU
+        self.rc_tmux = 5
+        bus.refused_restart_sweep(self.c)
+        self.assertEqual(self.events('limit-menu-closed'),
+                         [{'place': 'task-wa', 'key': 'escape', 'sweep': 'refused-restart'}])
+        self.assertEqual(self.events('model-switched'), [])
+
+    def test_no_key_on_the_exit_path_writes_no_limit_menu_closed(self):
+        self.add_event('refused', {'error': 'old_account_limit', 'tmux': ''}, at=bus.ago_s(100))
+        self.screens['task-wa'] = ''
+        self.rc_tmux = 5
+        bus.refused_restart_sweep(self.c)
+        self.assertEqual(self.events('limit-menu-closed'), [])
 
     def test_the_server_sweep_leaves_a_laptop_row(self):
         self.set_session(host='local', tmux=None, pane='w4:p1')
@@ -377,11 +402,22 @@ class LaptopOldLimitTest(T.DeliverBase):
             bus.laptop_old_limit_sweep(self.c)
         self.assertEqual((self.reads, self.events('refused')), ([], []))
 
-    def test_scan_menu_gets_escape_and_no_event(self):
+    def test_scan_menu_gets_escape_and_no_refused_event(self):
         self.screens[PANE] = MENU
         bus.laptop_old_limit_sweep(self.c)
         self.assertEqual(self.keys, [('local', PANE, 'Escape')])
         self.assertEqual(self.events('refused'), [])
+
+    def test_scan_menu_escape_writes_one_limit_menu_closed_event(self):
+        self.screens[PANE] = MENU
+        bus.laptop_old_limit_sweep(self.c)
+        self.assertEqual(self.events('limit-menu-closed'), [{'place': PANE, 'key': 'escape', 'sweep': 'laptop-old-limit'}])
+
+    def test_scan_with_no_key_writes_no_limit_menu_closed_event(self):
+        self.screens[PANE] = MENU
+        self.live = {A: (PANE, 'idle', True)}  # the focused pane: no key yet
+        bus.laptop_old_limit_sweep(self.c)
+        self.assertEqual((self.keys, self.events('limit-menu-closed')), ([], []))
 
     def test_scan_leaves_the_menu_of_the_focused_pane_for_a_time(self):
         self.screens[PANE] = MENU
@@ -475,6 +511,18 @@ class LaptopOldLimitTest(T.DeliverBase):
         bus.refused_restart_sweep(self.c, 'local')
         self.assertEqual(self.pane_calls, [(PANE, '/exit')])
 
+    def test_the_pane_check_escape_writes_one_limit_menu_closed_event(self):
+        self.refuse()
+        self.screens[PANE] = MENU
+        bus.refused_restart_sweep(self.c, 'local')
+        self.assertEqual(self.events('limit-menu-closed'), [{'place': PANE, 'key': 'escape', 'sweep': 'refused-restart'}])
+
+    def test_the_pane_check_with_no_key_writes_no_limit_menu_closed_event(self):
+        self.refuse()
+        self.screens[PANE] = DIALOG  # the account dialog: no key
+        bus.refused_restart_sweep(self.c, 'local')
+        self.assertEqual(self.events('limit-menu-closed'), [])
+
     def test_a_refused_login_needs_only_an_idle_empty_box(self):
         self.refuse(error='oauth_org_not_allowed')
         self.screens[PANE] = f"  ⎿  API Error: 403 OAuth\n\n{RULE}\n❯ \n{RULE}\n{STATUS}"
@@ -519,6 +567,7 @@ class LaptopOldLimitTest(T.DeliverBase):
         bus.refused_restart_sweep(self.c, 'local')
         self.assertEqual(self.keys, [('local', PANE, 'Escape')])
         self.assertEqual(self.events('refused-exit'), [])
+        self.assertEqual(self.events('limit-menu-closed'), [{'place': PANE, 'key': 'escape', 'sweep': 'refused-restart'}])
 
     def test_no_exit_for_a_session_that_worked_after_the_refusal_or_a_new_process(self):
         self.refuse(age=4000)  # older than last_seen

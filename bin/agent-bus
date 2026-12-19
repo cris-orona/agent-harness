@@ -7579,9 +7579,13 @@ def old_limit_sweep(c):
         screen = place_screen(SERVER_LABEL, name)
         view = old_limit_view(screen)
         if view == "menu":
-            if answer_limit_screen(SERVER_LABEL, name, screen, ctx={"sweep": "old-limit", "sid": sid, "name": name}) == "escape":
+            key = answer_limit_screen(SERVER_LABEL, name, screen, ctx={"sweep": "old-limit", "sid": sid, "name": name})
+            if key == "escape":
                 acted += 1
                 log_line(f"{name}: usage limit menu; Escape (no option chosen)")
+            if key not in ("", "model"):  # after the counter and the log line: a raise here leaves them right
+                with c:
+                    event(c, sid, "limit-menu-closed", {"place": name, "key": key, "sweep": "old-limit"})
             continue
         if view != "idle":
             continue
@@ -7741,9 +7745,13 @@ def laptop_old_limit_sweep(c):
                 sweep_log_once(f"laptop-old-limit:{sid}", "laptop-old-limit", "skip", "focused pane: the owner may choose",
                                sid=sid, place=pane, view=view)
                 continue
-            if answer_limit_screen("local", pane, screen, ctx={"sweep": "laptop-old-limit", "sid": sid}) == "escape":
+            key = answer_limit_screen("local", pane, screen, ctx={"sweep": "laptop-old-limit", "sid": sid})
+            if key == "escape":
                 acted += 1
                 log_line(f"{sid[:8]} ({pane}): usage limit menu; Escape (no option chosen)")
+            if key not in ("", "model"):  # after the counter and the log line: a raise here leaves them right
+                with c:
+                    event(c, sid, "limit-menu-closed", {"place": pane, "key": key, "sweep": "laptop-old-limit"})
             continue
         label = old_limit_status_account(screen)
         if label and label == current:
@@ -7967,9 +7975,14 @@ def laptop_exit_pane(c, sid, s, waited, live):
         return None
     old = refused_error(s) == "old_account_limit"
     if old and old_limit_view(screen) == "menu":
-        if answer_limit_screen("local", pane, screen, ctx={"sweep": "refused-restart", "sid": sid}) == "escape":
-            log_line(f"{sid[:8]} refused ({pane}): usage limit menu; Escape (no option chosen)")
-            return False
+        key = answer_limit_screen("local", pane, screen, ctx={"sweep": "refused-restart", "sid": sid})
+        if key not in ("", "model"):
+            if key == "escape":
+                log_line(f"{sid[:8]} refused ({pane}): usage limit menu; Escape (no option chosen)")
+            with c:
+                event(c, sid, "limit-menu-closed", {"place": pane, "key": key, "sweep": "refused-restart"})
+            if key == "escape":
+                return False
         return None
     reader = (lambda out: old_limit_view(out) == "idle") if old else empty_box_idle
     if not reader(screen) or not same_screen_menu("local", pane, reader, True):
@@ -8181,6 +8194,10 @@ def refused_restart_sweep(c, host=SERVER_LABEL):
             # its key; the next pull types /exit. ("model": no key went; the model is the owner's choice.)
             log_line(f"{sid[:8]} refused ({place}): a menu held the place ({key}); /exit at the next pull")
             slog("menu-held", sid, "a limit menu held the place after /exit", place=place, menu=key)
+            with c:  # the exit-menu event (refused-exit-menu) is for another menu: this key had no event
+                event(c, sid, "limit-menu-closed", {"place": place, "key": key, "sweep": "refused-restart"})
+                if key == "opus":  # the same event as model_limit_sweep writes for the same key
+                    event(c, sid, "model-switched", {"place": place, "to": "opus", "sweep": "refused-restart"})
         else:
             log_change(f"refused-exit:{sid}", f"{sid[:8]} refused ({place}): /exit not typed (herdr-deliver {rc})")
             slog("skip", sid, f"/exit not typed (herdr-deliver {rc})", once=True, place=place, rc=rc)
