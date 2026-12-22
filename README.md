@@ -1,5 +1,7 @@
 # agent-harness
 
+[![tests](https://github.com/cris-orona/agent-harness/actions/workflows/tests.yml/badge.svg)](https://github.com/cris-orona/agent-harness/actions/workflows/tests.yml)
+
 Small tools that let one person direct many coding-agent sessions (Claude Code) with human gates.
 
 I run dozens of sessions a day: terminal tabs on a laptop (Herdr, a terminal multiplexer for agents) and tmux
@@ -11,6 +13,19 @@ Status: extracted from a personal setup. It works for me. Expect to adapt it: pa
 are mine. Some card texts are still partly in Spanish (see "Known rough edges").
 
 The story behind it: [How I run a software factory of coding agents](https://crisorona.me/blog/software-factory.html).
+
+Related: [polar](https://github.com/cris-orona/polar), the approval inbox these tools talk to.
+
+## Quickstart
+
+You need Python 3.9 or newer and `git`, on macOS or Linux. There is nothing to install from a package index.
+
+```
+git clone https://github.com/cris-orona/agent-harness.git
+cd agent-harness
+python3 -m venv .venv && .venv/bin/python -m unittest discover -s tests   # takes a few minutes
+AGENT_BUS_DB=/tmp/agent-bus-demo.db python3 bin/agent-bus sessions      # lists sessions; a new bus prints only the column names
+```
 
 ## The loop
 
@@ -138,6 +153,8 @@ checks that polar-notify types the answer into the session. A failed step calls 
 `canary:<step>`. Optional steps (the web app can read the card, push works) are skipped when their command is not
 set. The result of the last run is in `<state>/last.json`. `harness-canary --reader` is the fake session it starts.
 
+`MANDO` in some variable names is the name of my own web app for the approval cards.
+
 | Variable | Meaning | Default |
 |---|---|---|
 | `HARNESS_ALARM` | `0` turns harness-alarm off | on |
@@ -229,7 +246,8 @@ an approval app with a `polar`-like CLI.
 ```
 python3 -m venv .venv && .venv/bin/python -m unittest discover -s tests
 ```
-552 tests pass on my machine. They use a temp database and fakes. They never reach a server. `tests/_isolate.py`
+CI runs them on every push and pull request to `main`: [tests workflow](https://github.com/cris-orona/agent-harness/actions/workflows/tests.yml).
+They use a temp database and fakes. They never reach a server. `tests/_isolate.py`
 puts a fake `polar` first on PATH and blocks the real one, so a test that calls Polar without its own stub fails
 instead of sending a real card. Alarm settings point at nothing, so no test sends a push or a Slack message.
 
