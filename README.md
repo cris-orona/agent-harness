@@ -141,7 +141,9 @@ the same command on the server over ssh, then a local notification. A key that w
 `--repeat-min` minutes (default 60); a failed send is tried again on the next call. Every call writes one line to a
 log. `agent-bus` and `polar-notify` call it after repeated failures (for example `polar list` fails 3 runs in a
 row). They also call it when something that the owner must act on stops: a stuck session, a dialog, a stopped
-session starter. `--clear` sends one recovery notice, only for a key that rang. `HARNESS_ALARM=0` turns it off.
+session starter. `harness-alarm` is the only limiter: a caller calls it at every look while the stop lasts.
+`--clear` sends one recovery notice, only for a key that rang; `--end` ends a key with no notice. A push command
+that exits 3 held the alarm back, and the next call tries again. `HARNESS_ALARM=0` turns it off.
 
 ```
 harness-alarm --key polar-down --title "Polar is down" --text "polar list failed 3 times" --repeat-min 60

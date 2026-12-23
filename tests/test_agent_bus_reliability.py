@@ -2,6 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _isolate  # noqa: F401,E402
+from _phone import Phone  # noqa: E402
 import importlib.machinery, importlib.util, json, subprocess, tempfile, unittest
 from pathlib import Path
 from unittest import mock
@@ -188,58 +189,145 @@ class StuckBoxTest(Base):
         self.assertEqual(bus.stuck_sweep(self.c), [])  # same episode: no second card
         self.assertEqual(len(self.cards), 1)
 
-    def rings(self):
-        rang = []
-        p = mock.patch.object(bus, 'harness_alarm',
-                              lambda k, t, x='', wait=True, repeat_min=None: rang.append((k, t, x, wait, repeat_min)) or True)
+    KEY = 'agent-bus:stuck:' + A[:8]
+
+    def phone(self):
+        phone = Phone()
+        p = mock.patch.object(bus, 'harness_alarm', lambda k, t='', x='', wait=True, repeat_min=None, end=False:
+                              self.assertIs(wait, False) or phone.call(k, t, repeat_min, end=end, now=self.t))
         p.start()
         self.addCleanup(p.stop)
-        return rang
+        self.t = 1e9
+        return phone
 
     def test_a_stuck_box_rings_the_phone_beside_the_card(self):
-        rang = self.rings()
+        phone = self.phone()
         bus.stuck_sweep(self.c)
         bus.stuck_sweep(self.c)
-        self.assertEqual(len(rang), 1)
-        key, title, text, wait, repeat = rang[0]
-        self.assertEqual((key, wait, repeat), ('agent-bus:stuck:' + A[:8], False, 1))
-        self.assertEqual(title, 'Se atoró «Case Alpha»: hay un borrador sin enviar en su caja')
-        self.assertIn('2 mensaje(s) en espera', text)
+        self.assertEqual([r[:2] for r in phone.rang], [
+            (self.KEY, 'Se atoró «Case Alpha» en el servidor: hay un borrador sin enviar en su caja')])
 
-    def test_messages_that_do_not_get_in_ring_with_the_same_key(self):
-        rang = self.rings()
+    def late(self, screen):
+        """One look of delivery_alarm at a message that waits for 45 min. Returns the sessions with a card."""
+        self.screen = screen
         with self.c:
             self.c.execute("UPDATE deliveries SET created_at=? WHERE text='hola'", (bus.ago_s(45 * 60),))
-        saved = bus.polar_wake_card
-        self.addCleanup(setattr, bus, 'polar_wake_card', saved)
-        bus.polar_wake_card = lambda *a, **k: True
-        self.assertEqual(bus.delivery_alarm(self.c), [A])
-        self.assertEqual(bus.delivery_alarm(self.c), [])
-        self.assertEqual([(r[0], r[4]) for r in rang], [('agent-bus:stuck:' + A[:8], bus.STUCK_PUSH_MIN)])
-        self.assertIn('no le llegan mensajes desde hace más de 30 min', rang[0][1])
-        self.assertIn('Entregar ahora', rang[0][2])
+        with mock.patch.object(bus, 'polar_wake_card', lambda *a, **k: True):
+            return bus.delivery_alarm(self.c)
 
-    def test_a_dialog_card_rings_and_its_retry_uses_the_quiet_time(self):
-        rang = self.rings()
-        for sent in (False, True):                                   # Polar did not take the first card
-            bus.card_once(self.c, A, 'trust-question-card', lambda: sent)
-            with self.c:
-                self.c.execute("UPDATE events SET at=? WHERE type='trust-question-card' AND data LIKE '%false%'", (bus.ago_s(bus.CARD_RETRY_S + 5),))
-        bus.card_once(self.c, A, 'trust-question-card', lambda: True)
-        self.assertEqual([r[4] for r in rang], [1, bus.STUCK_PUSH_MIN])
-        self.assertEqual(rang[0][1], 'Se atoró «Case Alpha»: pregunta si confías en su carpeta')
-        bus.card_sent(self.c, A, 'start-question-card', True)
-        self.assertEqual(len(rang), 3)
+    def test_a_late_message_rings_only_when_the_screen_waits_for_him(self):
+        for screen, rings in ((WORKING, 0), ('', 0), ('nothing known\n', 0), (f'x\n{BOX}\n❯ \n{BOX}\n', 0),
+                              (PERMISSION + WORKING, 0), (PERMISSION, 1), (DRAFT, 1)):
+            with self.subTest(screen=screen), self.c:
+                self.c.execute('DELETE FROM waits')
+                self.c.execute('DELETE FROM events')
+            phone = self.phone()
+            self.assertEqual(self.late(screen), [A], screen)       # the card goes out in each case
+            self.assertEqual(len(phone.rang), rings, screen)
+
+    def test_a_dialog_rings_at_each_look_and_a_failed_push_goes_again(self):
+        phone = self.phone()
+        phone.ok = False
+        for _ in range(2):
+            bus.card_once(self.c, A, 'trust-question-card', lambda: True)
+        self.assertEqual(len(phone.rang), 2)
+        phone.ok = True
+        for _ in range(3):
+            bus.card_once(self.c, A, 'trust-question-card', lambda: True)
+        self.assertEqual(len(phone.rang), 3)
+        self.assertEqual(phone.rang[0][1], 'Se atoró «Case Alpha» en el servidor: pregunta si confías en su carpeta')
         bus.card_sent(self.c, A, 'other-card', True)
-        self.assertEqual(len(rang), 3)
+        self.assertEqual(len(phone.calls), 5)
 
-    def test_the_phone_never_shows_an_id_as_the_name(self):
-        rang = self.rings()
-        for title in ('', 'Claude Code', A[:8], 'task-wabcdef12'):
+    def test_the_phone_says_which_session_and_which_machine(self):
+        name = bus.ensure_name(self.c, A)
+        self.assertTrue(name)
+        for title, host, want in (
+                ('', bus.SERVER_LABEL, f'la sesión {name} en el servidor'), ('Claude Code', 'local', f'la sesión {name} en tu laptop'),
+                (A[:8], bus.SERVER_LABEL, f'la sesión {name} en el servidor'), ('task-wabcdef12', bus.SERVER_LABEL, f'la sesión {name} en el servidor'),
+                ('Pago de «Acme» fix_retro', 'local', '«Pago de "Acme" fix_retro» en tu laptop'),
+                ('task-wabcdef12 Tarifas de Acme', bus.SERVER_LABEL, '«Tarifas de Acme» en el servidor')):
             with self.c:
-                self.c.execute('UPDATE sessions SET title=? WHERE session_id=?', (title, A))
-            bus.stuck_push(self.c, A, 'x', 'y')
-        self.assertEqual({r[1] for r in rang}, {'Se atoró una sesión: x'})
+                self.c.execute('UPDATE sessions SET title=?, host=? WHERE session_id=?', (title, host, A))
+            self.assertEqual(bus.push_name(self.c, A), want)
+
+    def watch(self, minutes, screen):
+        self.t = 1e9 + minutes * 60
+        with mock.patch.object(bus, 'server_screens', lambda: {'task-wa': screen}):
+            return bus.stuck_watch(self.c, self.t)
+
+    def close_rows(self):
+        with self.c:
+            self.c.execute('UPDATE deliveries SET done_at=?', (bus.now(),))
+
+    def test_a_dialog_with_an_empty_queue_rings_after_10_minutes(self):
+        phone = self.phone()
+        self.close_rows()
+        self.assertEqual([self.watch(m, PERMISSION) for m in (0, 5, 9)], [[], [], []])
+        self.assertEqual(phone.rang, [])
+        self.assertEqual([self.watch(m, PERMISSION) for m in (11, 12, 200)], [[A]] * 3)
+        self.assertEqual([r[:2] for r in phone.rang],
+                         [(self.KEY, 'Se atoró «Case Alpha» en el servidor: espera una respuesta tuya')])
+
+    def test_the_next_stop_rings_again_after_the_screen_moved(self):
+        phone = self.phone()
+        self.close_rows()
+        for m in (0, 11):
+            self.watch(m, PERMISSION)
+        self.watch(20, WORKING)
+        self.assertEqual(phone.st[self.KEY][1], True)               # over
+        for m in (25, 36, 40):
+            self.watch(m, PERMISSION)
+        self.assertEqual(len(phone.rang), 1)                        # one in 30 minutes
+        self.watch(42, PERMISSION)
+        self.assertEqual(len(phone.rang), 2)
+
+    def test_another_dialog_is_a_new_stop_and_a_clock_on_the_screen_is_not(self):
+        phone = self.phone()
+        self.close_rows()
+        for m in (0, 11):
+            self.watch(m, PERMISSION)
+        other = PERMISSION.replace('build', 'dist')
+        for m in (50, 51, 55):
+            self.watch(m, other)
+        self.assertEqual(len(phone.rang), 1)                        # the new one waits its own 10 minutes
+        self.watch(61, other)
+        self.assertEqual(len(phone.rang), 2)
+        phone = self.phone()
+        os.remove(os.path.join(self.tmp.name, 'stuck-watch.json'))
+        for m in range(0, 14):
+            self.watch(m, PERMISSION + f'\n{m} min\n')
+        self.assertEqual(len(phone.rang), 1)
+
+    def test_no_ring_when_parked_busy_waiting_on_polar_or_only_a_draft(self):
+        phone = self.phone()
+        self.close_rows()
+        for m in (0, 11):
+            self.watch(m, PERMISSION + WORKING)
+            self.watch(m, DRAFT)                                    # with an empty queue a person types there
+            self.watch(m, '')
+        for sql in ("UPDATE sessions SET parked_at='2026-12-01T00:00:00Z'",
+                    "INSERT INTO waits(session_id, kind, key, created_at) VALUES('%s','polar','k','2026-12-01T00:00:00Z')" % A):
+            with self.c:
+                self.c.execute(sql)
+            for m in (100, 111):
+                self.watch(m, PERMISSION)
+            with self.c:
+                self.c.execute('UPDATE sessions SET parked_at=NULL')
+        with self.c:
+            self.c.execute("UPDATE waits SET met_at='2026-12-02T00:00:00Z'")
+        self.assertEqual(phone.rang, [])
+        for m in (200, 211):
+            self.watch(m, PERMISSION)
+        self.assertEqual(len(phone.rang), 1)
+
+    def test_server_screens_reads_every_session_in_one_call(self):
+        out = f'{bus.SCREEN_MARK}task-wa\nline 1\nline 2\n{bus.SCREEN_MARK}task-wb\n'
+        with mock.patch.object(bus, 'ssh', lambda cmd, timeout=40: (0, out)):
+            self.assertEqual(bus.server_screens(), {'task-wa': 'line 1\nline 2', 'task-wb': ''})
+        self.assertIsNone(bus.server_screens())
+        with mock.patch.object(bus, 'server_screens', lambda: None):
+            self.assertEqual(bus.stuck_watch(self.c), [])
 
     def test_reasons(self):
         for screen, word in ((DRAFT, 'borrador'), ('Do you want to proceed?\nEsc to cancel\n', 'pregunta o un permiso')):

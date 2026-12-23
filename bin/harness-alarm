@@ -3,14 +3,22 @@
 
   harness-alarm --key K --title T [--text X] [--repeat-min 60]
   harness-alarm --clear --key K --title "Ya volvió: ..." [--text X]
+  harness-alarm --end --key K
   harness-alarm --log-only --key K --title T [--text X]
 
---clear is the recovery notice. It sends one notice, through the same channels, only when the key has alarmed and was
-not cleared since; else it prints "none" and exits 0, so a detector may call it at every tick. After it, the next
-alarm of the key is a new episode and rings at once.
+This command is the only limiter of the phone. A detector calls it at every look while its condition holds, and keeps
+no «sent» mark of its own: the time of a ring is written here, and only after a send that worked.
 
-Each push carries the key as its notification tag: two alarms never replace each other on the phone, and a recovery
-replaces the alarm it ends.
+--clear is the recovery notice. It sends one notice for each ring, through the same channels; with no ring to end it
+prints "none" and exits 0, so a detector may call it at every good look. --end ends the episode with no notice.
+After either, the next alarm of the key is a new episode: it does not wait for --repeat-min, but a key that comes and
+goes rings at most once in NEW_EPISODE_MIN minutes.
+
+Each push carries the key as its tag. On the phone each ring is a notification of its own: «ya volvió» does not
+replace its «se paró».
+
+"held" (exit 3): the push command got too many alarms at once and held this one back. The key did not ring, so nothing
+is recorded and no other channel is used: the next call tries again.
 
 --log-only is the quiet level for a notice that asks nothing of the owner (a switch that went well, a quota that
 came back): it writes the history line (how = "logged") and uses no channel: no push, no DM, no Polar card, no
@@ -22,14 +30,16 @@ Order of channels:
                                   3. osascript (logged, NOT counted as sent: nobody looks at the server screen,
                                   so the caller tries again)
   laptop (any other role):        1. the same command on the server over ssh   2. osascript here
-A key that was SENT OK is silent for --repeat-min minutes. A failed send is tried again on the next call.
-Every call appends one JSON line to <state>/log. Exit 0 when a channel worked (or the key is in its quiet time),
-1 when none did. It never raises. HARNESS_ALARM=0 turns it off (tests).
+A key that was SENT OK is silent for --repeat-min minutes ("suppressed"). A failed send is tried again on the next
+call. The key stays locked from the check to the record of the ring, so a second call for it at the same time exits
+without sending ("suppressed"). Each send appends one JSON line to <state>/log. The whole
+call takes less than 60 s, the time its callers give it. Exit 0 when a channel worked (or the key is in its quiet time),
+3 when held, 1 when no channel did. It never raises. HARNESS_ALARM=0 turns it off (tests).
 
 Env (all optional):
   HARNESS_ALARM_STATE_DIR    default ~/.local/state/harness-alarm
-  HARNESS_ALARM_PUSH_CMD     push command prefix; `send --title T --body B --url / --tag K` is added (tried again
-                             without --tag when the command answers 2, «unknown option»). Unset: no push channel.
+  HARNESS_ALARM_PUSH_CMD     push command prefix; `send --title T --body B --url / --tag K` is added.
+                             Unset: no push channel.
   HARNESS_ALARM_PUSH_CWD     where that command runs (default: the current folder)
   HARNESS_ALARM_SSH_CMD      ssh prefix for the laptop (default: ssh -o BatchMode=yes -o ConnectTimeout=8
                              $AGENT_BUS_SERVER_HOST, where that host defaults to `server`)
@@ -41,6 +51,7 @@ Env (all optional):
   HARNESS_ALARM_SLACK_URL         default https://slack.com/api/chat.postMessage (tests)
 Python 3 standard library only.
 """
+import fcntl
 import json
 import os
 import shlex
@@ -48,6 +59,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+import zlib
 
 
 def _load_settings_file():
@@ -82,6 +94,11 @@ def _load_settings_file():
 _load_settings_file()
 
 HOME = os.path.expanduser("~")
+NEW_EPISODE_MIN = 30            # after a --clear or --end, the key rings again only when its last ring is this old
+KEEP_S = 30 * 86400             # a key that did not ring for this long leaves the state file
+# Seconds for each step. Server: push + Slack + screen. Laptop: ssh (which holds the server's push and Slack) + screen.
+PUSH_S, SLACK_S, SCREEN_S, SSH_S = 25, 10, 5, 45
+HELD = 3                        # exit code of the push command, and of this command, for an alarm that was held back
 
 
 def state_dir():
@@ -108,7 +125,7 @@ def load_state(path):
 
 
 def save_state(path, st):
-    tmp = path + ".tmp"
+    tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w") as f:
         json.dump(st, f)
     os.replace(tmp, path)
@@ -122,25 +139,24 @@ def log_line(d, entry):
         pass
 
 
-def run(cmd, cwd=None, timeout=45):
+def run(cmd, cwd=None, timeout=PUSH_S):
     try:
-        return subprocess.run(cmd, capture_output=True, timeout=timeout, cwd=cwd).returncode
+        # the marker: the push command must raise no alarm for a push that this command started (it would never end)
+        env = dict(os.environ, HARNESS_ALARM_CHILD="1")
+        return subprocess.run(cmd, capture_output=True, timeout=timeout, cwd=cwd, env=env).returncode
     except Exception:
         return 255
 
 
 def push(title, text, tag=""):
+    """The exit code of the push: 0 sent, HELD held back, 255 when no push command is set."""
     raw = os.environ.get("HARNESS_ALARM_PUSH_CMD")
     if not raw:
-        return False  # no push command set: skip this channel
+        return 255  # no push command set: skip this channel
     cwd = os.environ.get("HARNESS_ALARM_PUSH_CWD") or ""
     cmd = shlex.split(raw) + ["send", "--title", title, "--body", text, "--url", "/"]
     cwd = cwd if os.path.isdir(cwd) else None
-    if tag:
-        rc = run(cmd + ["--tag", tag], cwd=cwd)
-        if rc != 2:  # 2 = usage: the command does not know --tag. Any other failure would fail again without it
-            return rc == 0
-    return run(cmd, cwd=cwd) == 0
+    return run(cmd + (["--tag", tag] if tag else []), cwd=cwd)
 
 
 def ssh_prefix():
@@ -153,33 +169,50 @@ def ssh_cmd(remote):
     return ssh_prefix() + ["PATH=$HOME/.local/bin:$PATH " + remote]
 
 
-def over_ssh(key, title, text, repeat_min):
-    return run(ssh_cmd("harness-alarm --key %s --title %s --text %s --repeat-min %d" % (
-        shlex.quote(key), shlex.quote(title), shlex.quote(text), repeat_min)), timeout=60) == 0
-
-
-def clear_over_ssh(key, title, text):
-    """The recovery on the server: "ssh" when it went out there, "" when it did not (server away, or the server
-    never alarmed this key because the alarm was shown on the laptop screen only)."""
+def over_ssh(args):
+    """Run harness-alarm on the server: the word it prints, "" when it did not go out there."""
     try:
-        p = subprocess.run(ssh_cmd("harness-alarm --clear --key %s --title %s --text %s" % (
-            shlex.quote(key), shlex.quote(title), shlex.quote(text))), capture_output=True, text=True, timeout=60)
-        return "ssh" if p.returncode == 0 and p.stdout.strip() != "none" else ""
+        p = subprocess.run(ssh_cmd("harness-alarm " + " ".join(shlex.quote(a) for a in args)), capture_output=True,
+                           text=True, timeout=SSH_S)
+        got = p.stdout.strip()
+        return (got or "ssh") if p.returncode == 0 or (p.returncode == HELD and got == "held") else ""
     except Exception:
         return ""
 
 
-def set_key(path, key, value):
-    """Write one key on a fresh read: a push takes seconds, and another alarm may have written the file since."""
-    st = load_state(path)
-    if value is None:
-        st.pop(key, None)
-    else:
-        st[key] = value
+def last_ring(st, key):
+    """(time of the last ring or None, its episode is over). A plain number is the format before 2026-12-22."""
+    v = st.get(key)
+    v = v if isinstance(v, dict) else {"at": v}
+    at = v.get("at")
+    return (at, bool(v.get("over"))) if isinstance(at, (int, float)) and not isinstance(at, bool) else (None, False)
+
+
+def set_key(path, key, at, over=False):
+    """Write one key on a fresh read, under a lock: another alarm may write the file at the same time."""
     try:
-        save_state(path, st)
+        with open(path + ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            st = {k: v for k, v in load_state(path).items() if time.time() - (last_ring({k: v}, k)[0] or 0) < KEEP_S}
+            st[key] = {"at": at, "over": over}
+            save_state(path, st)
     except OSError:
         pass
+
+
+def hold(d, key):
+    """The lock of one key, held until this process ends: a push takes seconds, and a second call for the same key
+    must not send it again. One byte of one file for each key. None when another call holds it."""
+    try:
+        f = open(os.path.join(d, "keys.lock"), "a")
+    except OSError:
+        return True  # no state folder: an alarm sent twice is better than none
+    try:
+        fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, zlib.crc32(key.encode()))
+        return f
+    except OSError:
+        f.close()
+        return None
 
 
 def slack_dm(title, text):
@@ -198,43 +231,56 @@ def slack_dm(title, text):
         url = os.environ.get("HARNESS_ALARM_SLACK_URL") or "https://slack.com/api/chat.postMessage"
         req = urllib.request.Request(url, data=body, headers={
             "Authorization": "Bearer " + token, "Content-Type": "application/json; charset=utf-8"})
-        with urllib.request.urlopen(req, timeout=15) as r:
+        with urllib.request.urlopen(req, timeout=SLACK_S) as r:
             return bool(json.load(r).get("ok"))
     except Exception:
         return False
 
 
+def server_send(title, text, key):
+    """The server's channels: "push", "slack", "held" or None."""
+    rc = push(title, text, key)
+    return "push" if rc == 0 else "held" if rc == HELD else "slack" if slack_dm(title, text) else None
+
+
 def notify(title, text):
     msg = (title + ". " + text).replace('"', "'").replace("\\", "")[:230]
     osa = os.environ.get("HARNESS_ALARM_OSASCRIPT") or "/usr/bin/osascript"
-    return run([osa, "-e", 'display notification "%s" with title "harness alarm"' % msg], timeout=15) == 0
+    return run([osa, "-e", 'display notification "%s" with title "harness alarm"' % msg], timeout=SCREEN_S) == 0
+
+
+def open_state(key):
+    """(state folder, state file, key lock)."""
+    d = state_dir()
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        pass
+    return d, os.path.join(d, "state.json"), hold(d, key)
 
 
 def alarm(key, title, text="", repeat_min=60):
     """Return (ok, how). Never raises."""
     if os.environ.get("HARNESS_ALARM") == "0":
         return True, "off"
-    d = state_dir()
-    try:
-        os.makedirs(d, exist_ok=True)
-    except OSError:
-        pass
-    sp = os.path.join(d, "state.json")
-    st = load_state(sp)
+    d, sp, lock = open_state(key)
+    if not lock:
+        return True, "suppressed"  # another call sends this key now
     now = time.time()
-    last = st.get(key)
-    if isinstance(last, (int, float)) and now - last < repeat_min * 60:
-        log_line(d, {"t": int(now), "key": key, "how": "suppressed"})
-        return True, "suppressed"
+    last, over = last_ring(load_state(sp), key)
+    if last is not None and now - last < (min(repeat_min, NEW_EPISODE_MIN) if over else repeat_min) * 60:
+        return True, "suppressed"  # no log line: a detector calls at every look
     how = None
     server = role() == "server"
     if server:
-        if push(title, text, key):
-            how = "push"
-        elif slack_dm(title, text):
-            how = "slack"
-    elif over_ssh(key, title, text, repeat_min):
-        how = "ssh"
+        how = server_send(title, text, key)
+    else:
+        got = over_ssh(["--key", key, "--title", title, "--text", text, "--repeat-min", str(repeat_min)])
+        if got == "suppressed":  # the server's quiet time holds it: nothing rang, so nothing is recorded here
+            return True, "suppressed"
+        how = "held" if got == "held" else "ssh" if got else None
+    if how == "held":
+        return False, how  # no log line: the next look tries again
     if how is None:
         shown = notify(title, text)
         if shown and not server:
@@ -245,24 +291,34 @@ def alarm(key, title, text="", repeat_min=60):
     return how is not None, how or "failed"
 
 
-def clear(key, title, text=""):
-    """The recovery notice: at most one for each alarm. Returns (ok, how); "none" = nothing to clear. When no channel
-    takes it, the key stays, so the next call tries again. Never raises."""
+def clear(key, title="", text="", quiet=False):
+    """The end of an episode: at most one recovery notice for each ring, none when `quiet`. Returns (ok, how); "none"
+    = nothing to end. When no channel takes the notice, the episode stays open, so the next call tries again. The time
+    of the ring stays, so a key that comes and goes keeps its limit. Never raises."""
     if os.environ.get("HARNESS_ALARM") == "0":
         return True, "off"
-    d = state_dir()
-    sp = os.path.join(d, "state.json")
-    if key not in load_state(sp):
+    d, sp, lock = open_state(key)
+    if not lock:
+        return False, "busy"  # its alarm goes out now: the next call ends it
+    last, over = last_ring(load_state(sp), key)
+    if last is None or over:
         return True, "none"
     server = role() == "server"
-    if server:
-        how = "push" if push(title, text, key) else "slack" if slack_dm(title, text) else None
+    if quiet:
+        # The server away is no failure: the row there ends by its own repeat time.
+        how = "end" if server or not over_ssh(["--end", "--key", key]) else "ssh"
+    elif server:
+        how = server_send(title, text, key)
     else:
-        how = clear_over_ssh(key, title, text) or ("osascript" if notify(title, text) else None)
+        got = over_ssh(["--clear", "--key", key, "--title", title, "--text", text])
+        how = "held" if got == "held" else "ssh" if got not in ("", "none") else "osascript" if notify(title, text) else None
+    if how == "held":
+        return False, how
     if how:
-        set_key(sp, key, None)
-    log_line(d, {"t": int(time.time()), "key": key, "title": title, "text": text[:300], "how": how or "FAILED",
-                 "clear": True})
+        set_key(sp, key, last, over=True)
+    if not quiet:
+        log_line(d, {"t": int(time.time()), "key": key, "title": title, "text": text[:300], "how": how or "FAILED",
+                     "clear": True})
     return how is not None, how or "failed"
 
 
@@ -295,7 +351,7 @@ def main(argv):
         a = {"repeat-min": 60, "text": ""}
         i = 0
         while i < len(argv):
-            if argv[i] in ("--log-only", "--clear"):
+            if argv[i] in ("--log-only", "--clear", "--end"):
                 a[argv[i][2:]] = True
                 i += 1
             elif argv[i].startswith("--") and i + 1 < len(argv):
@@ -303,17 +359,19 @@ def main(argv):
                 i += 2
             else:
                 i += 1
-        if not a.get("key") or not a.get("title"):
-            print("usage: harness-alarm --key K --title T [--text X] [--repeat-min 60] [--clear | --log-only]", file=sys.stderr)
+        if not a.get("key") or not (a.get("title") or a.get("end")):
+            print("usage: harness-alarm --key K --title T [--text X] [--repeat-min 60] [--clear | --end | --log-only]", file=sys.stderr)
             return 2
         if a.get("log-only"):
             ok, how = record(a["key"], a["title"], a["text"])
+        elif a.get("end"):
+            ok, how = clear(a["key"], quiet=True)
         elif a.get("clear"):
             ok, how = clear(a["key"], a["title"], a["text"])
         else:
             ok, how = alarm(a["key"], a["title"], a["text"], int(a["repeat-min"]))
         print(how)
-        return 0 if ok else 1
+        return 0 if ok else HELD if how == "held" else 1
     except Exception:
         return 1
 

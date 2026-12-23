@@ -216,11 +216,6 @@ class AlarmTest(unittest.TestCase):
         self.assertEqual(len(calls()), 1)
         self.assertIn('--tag watchdog:desk', calls()[0])
 
-    def test_a_push_command_without_tag_gets_the_push_with_no_tag(self):
-        calls = self.push_log(body='case "$*" in *--tag*) exit 2;; esac')
-        self.assertEqual(self.alarm(), (0, 'push'))
-        self.assertEqual(['--tag' in c for c in calls()], [True, False])
-
     def test_a_push_that_failed_is_not_sent_twice(self):
         calls = self.push_log(rc=1)
         self.assertEqual(self.alarm(), (0, 'slack'))
@@ -232,10 +227,65 @@ class AlarmTest(unittest.TestCase):
         self.assertEqual(calls(), [])
         self.alarm()
         self.assertEqual(self.clear(), (0, 'push'))
-        self.assertIn('--tag k1', calls()[1])                        # it replaces its own alarm on the phone
+        self.assertIn('--tag k1', calls()[1])                      
         self.assertEqual(self.clear(), (0, 'none'))
         self.assertEqual(len(calls()), 2)
-        self.assertEqual(self.alarm(), (0, 'push'))                  # a new episode rings at once
+        self.assertEqual(self.alarm(), (0, 'suppressed'))            # it flaps: the limit holds across the clear
+        self.assertEqual(self.clear(), (0, 'none'))                  # and nothing rang, so nothing is «back»
+        self.age(31)
+        self.assertEqual(self.alarm(), (0, 'push'))                  # a new episode does not wait for --repeat-min
+        self.assertEqual(self.clear(), (0, 'push'))
+
+    def age(self, minutes, key='k1'):
+        """Move the last ring of a key into the past."""
+        p = os.path.join(self.d, 'state', 'state.json')
+        st = json.load(open(p))
+        st[key]['at'] -= minutes * 60
+        json.dump(st, open(p, 'w'))
+
+    def test_end_is_silent_and_the_next_stop_rings_after_30_min(self):
+        calls = self.push_log()
+        self.assertEqual(self.run_bin('--end', '--key', 'k1'), (0, 'none'))
+        self.alarm()
+        self.assertEqual(self.run_bin('--end', '--key', 'k1'), (0, 'end'))
+        self.assertEqual(len(calls()), 1)
+        self.assertEqual(self.alarm(), (0, 'suppressed'))
+        self.age(31)
+        self.assertEqual(self.alarm(), (0, 'push'))
+        self.age(31)
+        self.assertEqual(self.alarm(), (0, 'suppressed'))            # the same episode: the whole --repeat-min
+
+    def test_a_state_file_of_the_old_format(self):
+        os.makedirs(os.path.join(self.d, 'state'))
+        json.dump({'k1': time.time() - 600, 'k2': time.time() - 7200}, open(os.path.join(self.d, 'state', 'state.json'), 'w'))
+        self.assertEqual(self.alarm('k1'), (0, 'suppressed'))
+        self.assertEqual(self.alarm('k2'), (0, 'push'))
+        self.assertEqual(self.clear('k1'), (0, 'push'))
+
+    def test_two_alarms_at_once_send_one_push_and_lose_no_key(self):
+        calls = self.push_log(body='sleep 1')
+        ps = [subprocess.Popen([sys.executable, str(BIN), '--key', k, '--title', 'T'], env=self.env,
+                               stdout=subprocess.DEVNULL) for k in ['same'] * 3 + ['a', 'b', 'c', 'd']]
+        self.assertEqual({p.wait(timeout=30) for p in ps}, {0})
+        self.assertEqual(sorted(l.split('--tag ')[1] for l in calls()), ['a', 'b', 'c', 'd', 'same'])
+        self.assertEqual(set(json.load(open(os.path.join(self.d, 'state', 'state.json')))), {'same', 'a', 'b', 'c', 'd'})
+
+    def test_the_steps_fit_in_the_60_s_of_the_callers(self):
+        import importlib.machinery, importlib.util
+        l = importlib.machinery.SourceFileLoader('harness_alarm_bin', str(BIN))
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader(l.name, l))
+        l.exec_module(m)
+        self.assertLess(m.PUSH_S + m.SLACK_S + m.SCREEN_S, 60)
+        self.assertLess(m.SSH_S + m.SCREEN_S, 60)
+        self.assertGreaterEqual(m.SSH_S, m.PUSH_S + m.SLACK_S + m.SCREEN_S)
+
+    def test_the_laptop_records_no_ring_that_the_server_held_back(self):
+        self.env['AGENT_BUS_ROLE'] = 'client'
+        self.env['HARNESS_ALARM_SSH_CMD'] = script(os.path.join(self.d, 'ssh'), 'echo suppressed')
+        self.assertEqual(self.alarm(), (0, 'suppressed'))
+        self.env['HARNESS_ALARM_SSH_CMD'] = script(os.path.join(self.d, 'ssh'), 'echo push')
+        self.assertEqual(self.alarm(), (0, 'ssh'))                   # so the next look rings
+        self.assertEqual(self.osa_calls(), 0)
 
     def test_a_clear_that_failed_is_tried_again(self):
         self.alarm()
@@ -259,6 +309,41 @@ class AlarmTest(unittest.TestCase):
         self.assertEqual(self.alarm(), (0, 'osascript'))
         self.assertEqual(self.clear()[0], 0)
         self.assertEqual(self.osa_calls(), 2)
+
+    def test_a_held_push_records_nothing_and_uses_no_other_channel(self):
+        calls = self.push_log(rc=3)
+        for _ in range(2):                                           # the next look tries again
+            self.assertEqual(self.alarm(), (3, 'held'))
+        self.assertEqual((len(calls()), self.posts, self.osa_calls()), (2, [], 0))
+        self.push_log()
+        self.assertEqual(self.alarm(), (0, 'push'))
+        self.push_log(rc=3)
+        self.assertEqual(self.clear(), (3, 'held'))
+        self.push_log()
+        self.assertEqual(self.clear(), (0, 'push'))
+
+    def test_the_laptop_treats_held_the_same_way(self):
+        self.env['AGENT_BUS_ROLE'] = 'client'
+        self.env['HARNESS_ALARM_SSH_CMD'] = script(os.path.join(self.d, 'ssh'), 'echo held; exit 3')
+        self.assertEqual(self.alarm(), (3, 'held'))
+        self.assertEqual(self.osa_calls(), 0)
+        self.env['HARNESS_ALARM_SSH_CMD'] = script(os.path.join(self.d, 'ssh'), 'echo push')
+        self.assertEqual(self.alarm(), (0, 'ssh'))
+
+    def test_a_push_knows_that_this_command_started_it(self):
+        self.env['HARNESS_ALARM_PUSH_CMD'] = script(os.path.join(self.d, 'push'), '[ "$HARNESS_ALARM_CHILD" = 1 ]')
+        self.assertEqual(self.alarm(), (0, 'push'))
+
+    def test_a_second_call_during_a_slow_push_that_fails_leaves_the_key_free(self):
+        calls = self.push_log(rc=1, body='sleep 1')
+        self.slack_ok = False
+        p = subprocess.Popen([sys.executable, str(BIN), '--key', 'k1', '--title', 'T'], env=self.env, stdout=subprocess.DEVNULL)
+        self.wait_for(os.path.join(self.d, 'push.log'))
+        self.assertEqual(self.alarm(), (0, 'suppressed'))
+        self.assertEqual(p.wait(timeout=30), 1)
+        self.assertEqual(len(calls()), 1)
+        self.push_log()
+        self.assertEqual(self.alarm(), (0, 'push'))
 
     def test_off(self):
         self.env['HARNESS_ALARM'] = '0'

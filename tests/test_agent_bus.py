@@ -5244,8 +5244,9 @@ class ClientHookStageTest(BusBase):
         self.assertEqual(self.run_hook(p), [])
 
     def test_taken_over_copy_stops_its_turn(self):
-        os.environ['AGENT_BUS_CLIENT_DIR'] = os.path.join(self.tmp.name, 'client')
-        self.addCleanup(os.environ.pop, 'AGENT_BUS_CLIENT_DIR', None)
+        p = mock.patch.dict(os.environ, {'AGENT_BUS_CLIENT_DIR': os.path.join(self.tmp.name, 'client')})
+        p.start()
+        self.addCleanup(p.stop)
         bus.mark_taken_over(A, 'w1:p1')
         out = io.StringIO()
         with mock.patch.object(bus, 'laptop_fields', lambda p: {'pane': 'w1:p1'}), \
@@ -5260,8 +5261,9 @@ class ClientHookStageTest(BusBase):
         self.assertEqual(out.getvalue(), '')
 
     def test_marker_cleared_on_a_laptop_resume(self):
-        os.environ['AGENT_BUS_CLIENT_DIR'] = os.path.join(self.tmp.name, 'client')
-        self.addCleanup(os.environ.pop, 'AGENT_BUS_CLIENT_DIR', None)
+        p = mock.patch.dict(os.environ, {'AGENT_BUS_CLIENT_DIR': os.path.join(self.tmp.name, 'client')})
+        p.start()
+        self.addCleanup(p.stop)
         bus.mark_taken_over(A, 'w1:p1')
         for source, stops in (('compact', True), ('resume', False)):
             out = io.StringIO()
@@ -8691,6 +8693,22 @@ class StartQuestionTest(BusBase, QuestionHelpers):
             got = bus.question_on_place(self.c, A, 'local', 'w4:p1', 'tariff reply')
         self.assertEqual(got, ('trust', 'had'))
         self.assertEqual(len(polar), 1)
+
+    def test_the_account_card_of_a_wake_comes_after_the_wake_event(self):
+        from unittest import mock
+        dialog = ("  This session belongs to another account\n  Started as    a@x.mx\n  Logged in as  b@x.mx\n"
+                  "  ❯ 1. Continue as b@x.mx\n    2. Exit Claude Code\n\n  Enter to confirm · Esc to exit\n")
+        with mock.patch.object(bus, 'start_in_pane', lambda *a, **k: 'account'):
+            calls, polar, res = self.wake_at(StillScreen(dialog))
+        self.assertEqual([r['type'] for r in self.c.execute(
+            "SELECT type FROM events WHERE type IN ('wake', 'account-move-card') ORDER BY rowid")], ['wake', 'account-move-card'])
+        self.assertIsNotNone(bus.told_at(self.c, A, 'account-move-card'))  # the next look: the same stop, no new card
+
+    def test_the_settings_card_of_a_wake_comes_after_the_wake_event(self):
+        from unittest import mock
+        with mock.patch.object(bus, 'start_in_pane', lambda *a, **k: 'settings'):
+            self.wake_at(StillScreen('Settings Error'))
+        self.assertIsNotNone(bus.told_at(self.c, A, 'settings-error-card'))
 
     def test_a_refused_card_does_not_stop_the_wake(self):
         from unittest import mock

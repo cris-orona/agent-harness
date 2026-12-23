@@ -228,7 +228,9 @@ class BackoffTest(unittest.TestCase):
         self.assertTrue(bus.delivery_backoff_skip(self.c, d, t + 10 ** 6))  # pane unchanged: stays stopped
         self.screen = BOX  # pane changed: new tries
         self.assertFalse(bus.delivery_backoff_skip(self.c, d, t + 10 ** 6))
-        self.assertEqual(len(self.alarms), 1)
+        self.assertEqual(len(self.alarms), 2)  # each look at the stopped row calls harness-alarm: it holds the limit
+        self.assertEqual({a[0] for a in self.alarms}, {'agent-bus:stuck:' + A[:8]})
+        self.assertIn('ya no recibe mensajes', self.alarms[0][1])
 
     def test_settings_error_stops_at_once(self):
         self.screen = SETTINGS

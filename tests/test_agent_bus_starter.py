@@ -5,6 +5,7 @@ calls subprocess with `tmux` or `claude`."""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _isolate  # noqa: F401,E402
+from _phone import Phone  # noqa: E402
 import contextlib, importlib.machinery, importlib.util, io, json, shlex, subprocess, tempfile, time, unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
@@ -123,39 +124,48 @@ class Base(unittest.TestCase):
 class PhoneTest(Base):
     def setUp(self):
         super().setUp()
-        self.rang = []
-        p = mock.patch.object(bus, 'harness_alarm', lambda k, t, x='', wait=True, repeat_min=None: self.rang.append((k, t, wait)) or True)
+        self.phone, self.t = Phone(), 1e9
+        p = mock.patch.object(bus, 'harness_alarm', lambda k, t='', x='', wait=True, repeat_min=None, end=False:
+                              self.assertIs(wait, False) or self.phone.call(k, t, repeat_min, end=end, now=self.t))
         p.start()
         self.addCleanup(p.stop)
+
+    def push(self, why, at):
+        self.t = 1e9 + at
+        bus.starter_push(why, self.t)
+        return [r[0] for r in self.phone.rang]
 
     def test_weekly_limit_rings_once_and_again_after_a_new_stop(self):
         self.usage(99)
         self.assertEqual(self.tick()['blocked_by'], 'weekly')
         self.tick()
-        self.assertEqual([r[0] for r in self.rang], ['agent-bus:starter:weekly'])
-        self.assertIs(self.rang[0][2], False)                        # the tick never waits for the phone
+        self.assertEqual([r[0] for r in self.phone.rang], ['agent-bus:starter:weekly'])
         self.usage(10)
         self.tick()
+        self.t += 3600
         self.usage(99)
         self.tick()
-        self.assertEqual(len(self.rang), 2)
+        self.assertEqual(len(self.phone.rang), 2)
+
+    def test_a_push_that_failed_goes_again_at_the_next_tick(self):
+        self.phone.ok = False
+        self.push('weekly', 0)
+        self.phone.ok = True
+        self.assertEqual(len(self.push('weekly', 60)), 2)
+        self.assertEqual(len(self.push('weekly', 120)), 2)
 
     def test_off_and_daily_do_not_ring(self):
         for why in ('off', 'daily', 'host', None):
             bus.starter_push(why)
-        self.assertEqual(self.rang, [])
+        self.assertEqual(self.phone.calls, [])
 
     def test_unknown_usage_rings_only_after_30_min(self):
         for at in (0, 600, 1799):
-            bus.starter_push('weekly-unknown', 1e9 + at)
-        self.assertEqual(self.rang, [])
+            self.assertEqual(self.push('weekly-unknown', at), [])
         for at in (1800, 1900, 80000):
-            bus.starter_push('weekly-unknown', 1e9 + at)
-        self.assertEqual(len(self.rang), 1)
-        bus.starter_push('weekly-unknown', 1e9 + 1800 + 86400)
-        self.assertEqual(len(self.rang), 2)
-        bus.starter_push('unregistered', 1e9 + 90000)
-        self.assertEqual(self.rang[-1][0], 'agent-bus:starter:unregistered')
+            self.assertEqual(len(self.push('weekly-unknown', at)), 1)
+        self.assertEqual(len(self.push('weekly-unknown', 1800 + 86400)), 2)
+        self.assertEqual(self.push('unregistered', 90000)[-1], 'agent-bus:starter:unregistered')
 
 
 class GuardTest(Base):

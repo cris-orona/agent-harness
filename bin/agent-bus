@@ -2485,19 +2485,21 @@ def sweep_error(sweep, e):
         pass
 
 
-def harness_alarm(key, title, text="", wait=True, log_only=False, repeat_min=None):
+def harness_alarm(key, title="", text="", wait=True, log_only=False, repeat_min=None, end=False):
     """Loud failure channel that does not depend on Polar (the harness-alarm tool). Never raises.
     True when a channel took it. HARNESS_ALARM=0 turns it off; HARNESS_ALARM_BIN sets the tool path.
     wait=False starts it and returns True at once: for a caller that must not hold a delivery for the alarm's
     60 s (its result is then only in the alarm's own log).
     log_only=True: a notice that asks nothing of the owner; it goes to the alarm log, with no push.
-    repeat_min: minutes in which the same key does not ring again (None: 60, the default of harness-alarm)."""
+    repeat_min: minutes in which the same key does not ring again (None: 60, the default of harness-alarm).
+    end=True: the stop of this key is over; no notice, and the next stop is a new one."""
     if os.environ.get("HARNESS_ALARM") == "0":
         return False
     bin_ = (os.environ.get("HARNESS_ALARM_BIN") or shutil.which("harness-alarm")
             or os.path.expanduser("~/.local/bin/harness-alarm"))
     try:
-        cmd = [bin_] + (["--log-only"] if log_only else []) + ["--key", key, "--title", title] + (["--text", text[:300]] if text else [])
+        cmd = [bin_] + (["--log-only"] if log_only else ["--end"] if end else []) + ["--key", key]
+        cmd += (["--title", title] if title else []) + (["--text", text[:300]] if text else [])
         cmd += ["--repeat-min", str(repeat_min)] if repeat_min else []
         if not wait:
             subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -2509,20 +2511,32 @@ def harness_alarm(key, title, text="", wait=True, log_only=False, repeat_min=Non
 
 
 STUCK_PUSH_MIN = 360  # minutes: a session that stays stuck rings again after this long
+NEW_STOP_MIN = 30     # minutes: a stop that is known to be a new one waits only this long after the last ring
+
+
+def push_name(c, sid):
+    """How the phone names a session, in words the owner knows, with its machine: «its task line», else its bus name.
+    Never an id."""
+    s = c.execute("SELECT title, host FROM sessions WHERE session_id=?", (sid,)).fetchone()
+    raw = re.sub(r"\btask-\S+|\b[0-9a-f]{8}(?:-[0-9a-f-]+)?\b", " ", flat((s["title"] if s else "") or "", 200))
+    raw = " ".join(re.sub(r"[«»]", '"', strip_secrets(raw)).split()).strip(" -:·")
+    if raw.lower() in GENERIC_TITLES or not re.search(r"[^\W\d_]{3}", raw):
+        with c:
+            name = "la sesión " + (ensure_name(c, sid) or "sin nombre")
+    else:
+        name = f"«{clip_text(raw, 40)}»"
+    host = (s["host"] if s else "") or "local"
+    return name + (" en el servidor" if host == SERVER_LABEL else " en tu laptop" if host == "local" else f" en {host}")
 
 
 def stuck_push(c, sid, what, todo, new=False):
-    """Ring the owner's phone at once for a session that waits for him: a dialog, a full box, a message that does not get in. One
-    key for each session, so the watchers that see the same stop ring once in STUCK_PUSH_MIN. new=True: a stop that is
-    known to be a new one rings at once. The title names the session, never an id. Never waits, never raises."""
+    """Ring the owner's phone for a session that waits for him: a dialog, a full box, a row that stopped. One key for
+    each session, so the watchers that see the same stop ring once. Call it at every look while the stop lasts:
+    harness-alarm holds the limit (STUCK_PUSH_MIN), and tries again a push that failed. new=True: this look found a
+    new stop (NEW_STOP_MIN). Never waits, never raises."""
     try:
-        s = c.execute("SELECT title FROM sessions WHERE session_id=?", (sid,)).fetchone()
-        raw = flat((s["title"] if s else "") or "", 200)
-        name = clip_text(strip_secrets(raw), 40)
-        if name.lower() in GENERIC_TITLES or re.search(r"[0-9a-f]{8}|_|«|\btask-", raw):
-            name = ""
-        return harness_alarm("agent-bus:stuck:" + sid[:8], (f"Se atoró «{name}»: " if name else "Se atoró una sesión: ") + what,
-                             todo, wait=False, repeat_min=1 if new else STUCK_PUSH_MIN)
+        return harness_alarm("agent-bus:stuck:" + sid[:8], f"Se atoró {push_name(c, sid)}: {what}", todo, wait=False,
+                             repeat_min=NEW_STOP_MIN if new else STUCK_PUSH_MIN)
     except Exception as e:
         log_line(f"stuck push for {sid[:8]} failed: {type(e).__name__}")
         return False
@@ -4140,7 +4154,7 @@ def starter_lock_path():
     return os.path.join(state_dir(), "starter.lock")
 
 
-STARTER_PUSH_S = 24 * 3600    # a starter that stays stopped rings again after this long
+STARTER_PUSH_MIN = 1440       # a starter that stays stopped rings again after this long
 STARTER_UNKNOWN_S = 1800      # no usage reading for this long: one missed reading comes back by itself
 STARTER_PUSH = {  # reason -> (title, what to do). off, host and daily are not a stop: the owner or the plan chose them
     "weekly": ("Ya no arranco tareas solo: la cuota de la semana llegó a tu tope",
@@ -4153,9 +4167,9 @@ STARTER_PUSH = {  # reason -> (title, what to do). off, host and daily are not a
 
 
 def starter_push(why, now_s=None):
-    """Ring the phone when the session starter stopped for a reason of STARTER_PUSH: once for each stop, again after
-    STARTER_PUSH_S. starter-push.json = {why, since, at}; it goes when the starter may work again, or when another
-    reason holds. Never raises."""
+    """Ring the phone while the session starter is stopped for a reason of STARTER_PUSH: at each tick, harness-alarm
+    holds the limit (STARTER_PUSH_MIN). starter-push.json = {why, since}; when the reason goes, its key ends. Never
+    raises."""
     now_s = time.time() if now_s is None else now_s
     path = os.path.join(state_dir(), "starter-push.json")
     try:
@@ -4164,20 +4178,18 @@ def starter_push(why, now_s=None):
                 st = json.load(fh)
         except (OSError, ValueError):
             st = {}
-        if why not in STARTER_PUSH:
-            if st:
-                os.remove(path)
-            return
         if st.get("why") != why:
+            if st.get("why"):
+                harness_alarm("agent-bus:starter:" + st["why"], wait=False, end=True)
+                os.remove(path)
+            if why not in STARTER_PUSH:
+                return
             st = {"why": why, "since": now_s}
-        elif now_s - st.get("at", 0) < STARTER_PUSH_S:
-            return
-        if why != "weekly-unknown" or now_s - st["since"] >= STARTER_UNKNOWN_S:
-            harness_alarm("agent-bus:starter:" + why, *STARTER_PUSH[why], wait=False, repeat_min=STUCK_PUSH_MIN)
-            st["at"] = now_s
-        with open(path + ".tmp", "w") as fh:
-            json.dump(st, fh)
-        os.replace(path + ".tmp", path)
+            with open(path + ".tmp", "w") as fh:
+                json.dump(st, fh)
+            os.replace(path + ".tmp", path)
+        if why in STARTER_PUSH and (why != "weekly-unknown" or now_s - st["since"] >= STARTER_UNKNOWN_S):
+            harness_alarm("agent-bus:starter:" + why, *STARTER_PUSH[why], wait=False, repeat_min=STARTER_PUSH_MIN)
     except Exception as e:
         log_line(f"starter push failed: {type(e).__name__}")
 
@@ -8424,9 +8436,12 @@ CARD_PUSH = {  # a card for a session that waits at a dialog -> what the phone s
 def card_once(c, sid, typ, send, extra=None):
     """One owner card of type `typ` for a session and the question on its screen (told_at). A card that Polar did not
     take is tried again after CARD_RETRY_S, so a Polar that is down does not leave the owner without it.
+    The phone rings beside the card, at every look while the question stays (stuck_push).
     `send()` returns True when the card went out. Returns "new" (a card went out now), "had" (the owner has the
     card of this question) or "" (no card went out: the caller must not say that the owner has one)."""
     r = told_at(c, sid, typ)
+    if typ in CARD_PUSH:  # also when Polar does not take the card: the push does not need Polar
+        stuck_push(c, sid, *CARD_PUSH[typ], new=not r)
     if r:
         try:
             sent = json.loads(r["data"] or "{}").get("sent", True)
@@ -8436,8 +8451,6 @@ def card_once(c, sid, typ, send, extra=None):
             return "had"
         if not older_than(r["at"], CARD_RETRY_S):
             return ""
-    if typ in CARD_PUSH:  # also when Polar does not take the card: the push does not need Polar
-        stuck_push(c, sid, *CARD_PUSH[typ], new=not r)
     got = send()
     sent = bool(got)
     data = {"sent": sent}
@@ -9465,11 +9478,6 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
         told = ("trust-question-card", polar_trust_card(tab_position(tab) or label, w["about"]))
     elif got == "question":  # the session runs and keeps the wake text; it starts when the owner answers
         told = ("start-question-card", polar_question_card(f"la pestaña {tab_position(tab) or label}", w["about"]))
-    elif got == "account":
-        tell_account_move(c, sid, w["about"], account_move_dialog(herdr("pane", "read", pane) or ""))
-    elif got == "settings":
-        tell_settings_error(c, sid, f"la pestaña {tab_position(tab) or label}", w["about"],
-                            screen=herdr("pane", "read", pane) or "")
     elif got == "none":
         runs = session_runs(sid, pause=poll)
         if runs is False:
@@ -9482,8 +9490,14 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
             return False, f"{sid}: not known if claude started in tab {tab} (herdr did not answer)"
     pin_mark_tab(c, sid, tab)  # the session may hold a pin from an earlier run (same id): the new tab shows it
     mark_woken(c, sid, rows, {"pane": pane}, {"tab": tab, "pane": pane, "wait": w["id"], "summary": summ}, t0)
-    if told:  # after the wake event (passed_since): a delivery that finds the same question sends no second card
+    # After the wake event (passed_since): a later look at the same question sends no second card and is no new stop.
+    if told:
         card_sent(c, sid, *told)
+    elif got == "account":
+        tell_account_move(c, sid, w["about"], account_move_dialog(herdr("pane", "read", pane) or ""))
+    elif got == "settings":
+        tell_settings_error(c, sid, f"la pestaña {tab_position(tab) or label}", w["about"],
+                            screen=herdr("pane", "read", pane) or "")
     log_line(f"resumed {label}: {w['about']} ({w['kind']} {w['key']})")
     return True, f"{sid} -> tab {tab}"
 
@@ -11722,6 +11736,7 @@ def delivery_backoff_skip(c, d, t=None):
     if not now_out.strip():  # an empty pane (no tmux, no Herdr pane) is «no place»: the last wait again, not a stop
         return t - e.get("at", 0) < DELIVERY_BACKOFF[-1]
     if _screen_sig(now_out) == e.get("sig"):
+        stopped_push(c, d, e.get("why"), now_out)  # still stopped: harness-alarm holds the limit
         return True
 
     def drop(st):
@@ -11731,6 +11746,14 @@ def delivery_backoff_skip(c, d, t=None):
         return False, None
     _backoff_update(drop)
     return False
+
+
+def stopped_push(c, d, why, out, new=False):
+    """The phone, for a row that the bus stopped trying. Not for a screen that works: its text changes, so the row gets
+    new tries by itself."""
+    if "esc to interrupt" not in out.lower():
+        tail = " / ".join(l.strip() for l in strip_secrets(out).splitlines() if l.strip())[-160:]
+        stuck_push(c, d["session_id"], "ya no recibe mensajes", f"{why or 'No sé la causa'}. Pantalla: {tail}", new=new)
 
 
 LEASE_BUSY = "another try runs now"  # delivery_try's line when the lease of the row is held: not a failure
@@ -11762,7 +11785,7 @@ def delivery_backoff_note(c, d, done, t=None, line=""):
             n = e.get("n", 0) + 1
             stop = seen and (n > len(DELIVERY_BACKOFF) or code == "settings")
             if stop:
-                st[key] = {"n": len(DELIVERY_BACKOFF) + 1, "at": t, "sig": _screen_sig(out)}
+                st[key] = {"n": len(DELIVERY_BACKOFF) + 1, "at": t, "sig": _screen_sig(out), "why": why}
             else:
                 st[key] = {"n": min(n, len(DELIVERY_BACKOFF)), "at": t}
             return True, (stop, e.get("n", 0) <= len(DELIVERY_BACKOFF))
@@ -11773,8 +11796,7 @@ def delivery_backoff_note(c, d, done, t=None, line=""):
                 event(c, d["session_id"], "delivery-stopped",
                       {"delivery": d["id"], "code": code, "reason": why or "no se sabe", "screen": tail})
             log_line(f"delivery {d['id']} for {d['session_id'][:8]} stopped: {why or 'unknown'}")
-            harness_alarm("agent-bus:delivery-stopped:" + str(d["id"]), "Un mensaje dejó de reintentarse",
-                          f"{why or 'sin causa conocida'}. Pantalla: {tail[-160:]}")
+            stopped_push(c, d, why, out, new=True)
     except BusOffline:
         raise
     except Exception as e:
@@ -11957,6 +11979,13 @@ def pull(c, max_n=5, budget=60.0):
             stuck_sweep(c)
         except Exception as e:
             log_line(f"stuck sweep: {e}")
+        try:
+            if scan_due("stuck-watch", STUCK_WATCH_EVERY):
+                stuck_watch(c)
+        except BusOffline:
+            raise
+        except Exception as e:
+            log_line(f"stuck watch: {e}")
         try:
             out.extend(start_question_answers(c))
         except BusOffline:
@@ -12153,10 +12182,12 @@ def delivery_alarm(c, now_s=None):
         d0 = ds[0]
         host = shost
         place = d0["place"] or ("task-w" + sid[:8] if host == SERVER_LABEL else "")
-        screen = ""
+        screen, stop_seen = "", None
         if place:
             try:
-                screen = "\n".join([l for l in (place_screen(host, place) or "").splitlines() if l.strip()][-12:])
+                out = place_screen(host, place) or ""
+                stop_seen = screen_stop(out)
+                screen = "\n".join([l for l in out.splitlines() if l.strip()][-12:])
             except Exception:
                 screen = ""
         msgs = "\n".join(f"- «{flat(d['text'] or '', 160)}» ({d['tries'] or 0} intentos)" for d in ds[:5])
@@ -12195,9 +12226,10 @@ def delivery_alarm(c, now_s=None):
         with c:
             event(c, sid, "delivery-alarm", data)
         log_line(f"delivery alarm {sid[:8]}: {len(ds)} open, card {'sent' if sent else 'NOT sent'}")
-        stuck_push(c, sid, f"no le llegan mensajes desde hace más de {mins} min",
-                   f"Hay {len(ds)} en espera. " + ("Toca «Entregar ahora» en la tarjeta de Polar." if sent else
-                                                  "Polar no recibió la tarjeta: abre la sesión."))
+        # The phone only when the screen waits for the owner: the other late messages got in by themselves.
+        # A row that stopped rings from stopped_push, on the machine that reads its pane.
+        if stop_seen:
+            stuck_push(c, sid, stop_seen[1], f"Hay {len(ds)} mensaje(s) en espera desde hace más de {mins} min.")
         told.append(sid)
     return told
 
@@ -12641,6 +12673,101 @@ def stuck_reason(out):
     return None
 
 
+def screen_stop(out):
+    """(kind, words for the phone) when this screen waits for the owner: a start dialog (with its own card), a question
+    or a permission prompt, or a text left in the box. None for a screen that works, is free, or is not known."""
+    if not (out or "").strip() or "esc to interrupt" in out.lower():
+        return None
+    kind = start_screen_kind(out)
+    if kind:
+        typ = {"trust": "trust-question-card", "question": "start-question-card", "account": "account-move-card",
+               "settings": "settings-error-card"}[kind]
+        return kind, CARD_PUSH[typ][0]
+    why = stuck_reason(out)
+    return (why[0], STUCK_WORDS[why[0]]) if why else None
+
+
+STUCK_WORDS = {"question": "espera una respuesta tuya", "draft": "hay un borrador sin enviar en su caja"}
+STUCK_WATCH_EVERY = 60  # s between two looks at every server screen
+SCREEN_MARK = "@@agent-bus-screen "
+
+
+def server_screens():
+    """{tmux name: the text on its screen} of every server session, in one call. None when it failed."""
+    rc, out = ssh(f"for s in $({SERVER_TMUX} list-sessions -F '#S' 2>/dev/null); do echo '{SCREEN_MARK}'\"$s\"; "
+                  f"{SERVER_TMUX} capture-pane -p -t \"=$s:\" 2>/dev/null; done; true")
+    if rc != 0:
+        return None
+    parts = [p.split("\n", 1) for p in ("\n" + (out or "")).split("\n" + SCREEN_MARK)[1:]]
+    return {p[0].strip(): (p[1] if len(p) > 1 else "") for p in parts}
+
+
+def stuck_watch(c, now_s=None):
+    """Ring the phone while a server session waits for the owner at a dialog for STUCK_MIN min, also with no message
+    in its queue, and end its key when the screen moves on. A draft counts only with a message that waits: with none, a
+    person types there. Not for a parked session or one that waits on a Polar card, unless a message waits too
+    (a resume that opened a menu). Presses no key and sends no card. stuck-watch.json = {session id: {since, sig, n,
+    moved}}: `since` moves when another screen stays for two looks (he answered, and the next dialog opened), so a
+    screen with a clock keeps its time. Returns the session ids that rang."""
+    now_s = time.time() if now_s is None else now_s
+    screens = server_screens()
+    if screens is None:
+        return []
+    path = os.path.join(state_dir(), "stuck-watch.json")
+    try:
+        with open(path) as fh:
+            st = json.load(fh)
+    except (OSError, ValueError):
+        st = {}
+    end = lambda sid: harness_alarm("agent-bus:stuck:" + sid[:8], wait=False, end=True)
+    new, rang = {}, []
+    for s in c.execute("SELECT * FROM sessions WHERE host=? AND ended_at IS NULL", (SERVER_LABEL,)).fetchall():
+        sid = s["session_id"]
+        out = screens.get(s["tmux"] or "task-w" + sid[:8])
+        hit = screen_stop(out) if out else None
+        if not hit:
+            continue
+        queue = c.execute("SELECT count(*) n, min(created_at) at FROM deliveries WHERE session_id=? AND done_at IS NULL",
+                          (sid,)).fetchone()
+        late = lambda m: bool(queue["n"]) and older_than(queue["at"], m * 60)
+        if hit[0] == "draft" and not late(STUCK_MIN):
+            continue
+        waits = s["parked_at"] or c.execute("SELECT 1 FROM waits WHERE session_id=? AND kind='polar' AND met_at IS NULL "
+                                            "AND cancelled_at IS NULL", (sid,)).fetchone()
+        if waits and not late(DELIVERY_ALARM_MIN):
+            continue
+        sig = _screen_sig(out)
+        e = st.get(sid) or {}
+        if "since" not in e:
+            e = {"since": now_s, "sig": sig, "n": 0, "moved": None}
+        if e["sig"] != sig:
+            e = dict(e, sig=sig, n=0, moved=now_s)
+        e["n"] += 1
+        new[sid] = e
+        if e["n"] == 2 and e["moved"]:  # another dialog, and it stays: a new stop
+            e.update(since=e["moved"], moved=None)
+            end(sid)
+            continue
+        if now_s - e["since"] < STUCK_MIN * 60:
+            continue
+        said = c.execute("SELECT at, data FROM events WHERE session_id=? AND type='stuck-answer' ORDER BY rowid DESC LIMIT 1",
+                         (sid,)).fetchone()
+        if said and '"esperar"' in (said["data"] or "") and not older_than(said["at"], STUCK_WAIT_H * 3600):
+            continue  # he chose «Esperar»: 6 h of quiet
+        stuck_push(c, sid, hit[1], f"Hay {queue['n']} mensaje(s) en espera. Ábrela y contesta." if queue["n"] else
+                   "Está parada hasta que contestes. Ábrela y contesta.")
+        rang.append(sid)
+    for sid, e in st.items():
+        if sid not in new:
+            end(sid)
+            if not e.get("over"):  # once more at the next look: the first call may meet a push that still runs
+                new[sid] = {"over": True}
+    with open(path + ".tmp", "w") as fh:
+        json.dump(new, fh)
+    os.replace(path + ".tmp", path)
+    return rang
+
+
 def stuck_card_for(c, sid, first):
     """The latest stuck-card event of `sid` for the episode `first` (a delivery id), as a dict with `at`, or None."""
     for r in c.execute("SELECT at, data FROM events WHERE session_id=? AND type='stuck-card' ORDER BY rowid DESC", (sid,)):
@@ -12755,7 +12882,7 @@ def stuck_sweep(c, limit=2):
             event(c, sid, "stuck-card", {"delivery": first["id"], "card": card, "kind": kind,
                                          "ids": [d["id"] for d in ds]})
         log_line(f"stuck box {sid[:8]} ({kind}): card {card or 'NOT sent'}")
-        stuck_push(c, sid, "espera una respuesta tuya" if kind == "question" else "hay un borrador sin enviar en su caja",
+        stuck_push(c, sid, STUCK_WORDS[kind],
                    f"Hay {len(ds)} mensaje(s) en espera. Decide en la tarjeta de Polar.", new=not prev)
         if card:
             told.append(sid)
