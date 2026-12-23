@@ -5839,7 +5839,7 @@ def fitted_wake_text(c, rows, cap, fresh=False, whole=False):
     """wake_text of the most met waits (oldest first) that fit in `cap` chars, so no summary is cut. Returns
     (text, summary, rows used): the waits left out stay met for a later delivery or wake.
     One wait that does not fit alone: its summary is cut with a mark and the command that prints all of it; with
-    `whole` (the text is typed, in parts when it is long) it is not cut."""
+    `whole` (herdr-deliver takes any length) it is not cut."""
     cap = wake_room(row_text(rows[0], "session_id"), cap)
     for n in range(len(rows), 0, -1):
         text, summ = wake_text(c, rows[:n], fresh)
@@ -6163,7 +6163,7 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
     text = with_date_tail(c, sid, (note + text) if note else text)  # no cap on this path, as before
     rc = deliver_tmux(name, text)
     for _ in range(0 if existed else 2):  # a slow start: Claude shows no input box yet
-        if rc not in (5, 6, 8):
+        if rc not in (5, 6):
             break
         time.sleep(30 if poll else 0)
         rc = deliver_tmux(name, text)
@@ -6181,7 +6181,7 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
                 if key == "opus":  # the same event as model_limit_sweep writes for the same key
                     event(c, sid, "model-switched", {"place": name, "to": "opus", "wake": True})
             time.sleep(poll)
-            rc = deliver_tmux(name, text)  # the note is in it already; the same text, so a half-typed one goes on
+            rc = deliver_tmux(name, text)  # the note is in it already
     if rc not in (0, 4, 7) and ssh(f"{SERVER_TMUX} has-session -t '={name}' 2>/dev/null")[0] != 0:
         # the resume closed at once: no tmux, so no box will ever come. Say why (2026-11-24: 9c10d6af had no
         # transcript on server and the bus said «box is not free» for hours)
@@ -9376,7 +9376,7 @@ def resume_stop(c, sid, s, etype, why, skip=None):
     for w in met:
         if w["id"] != skip:
             router_note(c, f"- {now()} agent-bus wake: session {sid} {why} (cwd {cwd}), so its met wait "
-                           f"{w['kind']}:{w['key']} is cancelled. Text: {wait_summary(w, 400)}")
+                           f"{w['kind']}:{w['key']} is cancelled. Text: {' '.join(wait_summary(w, 400).split())}")
     if not quiet:
         log_line(f"resume {sid[:8]} skipped: {why} (cwd {cwd}); {n} waits cancelled")
     return f"{sid}: {why} (cwd {cwd}); {n} waits cancelled, no tab"
@@ -9413,7 +9413,7 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
         long = len(line) > wake_room(sid, WAKE_PROMPT_CAP)
         rc = deliver_pane(live, with_date_tail(c, sid, line, None) if long else
                           with_date_tail(c, sid, text, WAKE_PROMPT_CAP))
-        if rc in (3, 5, 6, 8):
+        if rc in (3, 5, 6):
             holds = ""
             if rc == 5:  # no input box: when a question of Claude Code holds it, the owner gets its one card
                 kind, card = question_here(c, sid, "local", live, rows[0]["about"] or sid[:8])
@@ -11026,9 +11026,8 @@ def tell_laptop_lost(c, lost, tied=()):
 
 
 DELIVER_RC_MEANING = {2: "usage error", 3: "the owner is typing (draft in the box)",
-                      4: "text typed, Enter did not submit it", 5: "no Claude Code input box on screen",
-                      6: "herdr-deliver did not run", 7: "timed out (the text may be typed)",
-                      8: "the text is not typed, or only in part; the next try goes on from there"}
+                      4: "text typed, Enter did not submit it", 5: "no Claude Code input box on screen, or typing failed",
+                      6: "herdr-deliver did not run", 7: "timed out (the text may be typed)"}
 
 
 def run_deliver(argv, text):
@@ -11447,8 +11446,6 @@ def _delivery_try(c, d, again=False):
         return False, f"queued {did}: the owner is typing in {place}; next try soon"
     if rc == 6:
         return False, f"queued {did}: herdr-deliver did not run"
-    if rc == 8:
-        return False, f"queued {did}: the text is not all typed in {place}; the next try goes on from there"
     # 5 (or any other code): no Claude Code input box on screen. A menu or a question goes away; a gone place does not.
     alive = place_alive(host, place)
     key = (answer_limit_screen(host, place, ctx={"sweep": "delivery", "sid": sid, "name": s["tmux"] or s["title"] or place})

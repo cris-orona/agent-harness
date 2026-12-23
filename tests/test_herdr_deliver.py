@@ -4,7 +4,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _isolate  # noqa: F401,E402  (role local, temp bus.db)
 import importlib.machinery
 import importlib.util
+import shlex
+import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -43,6 +46,14 @@ class Fake:
 
 
 class DeliverTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        p = mock.patch.object(hd, 'HOME', tmp.name)  # never the real folder of long texts
+        p.start()
+        self.addCleanup(p.stop)
+
     def run_it(self, fake, argv):
         with mock.patch.object(hd, 'sh', fake), mock.patch.object(hd.time, 'sleep', lambda s: None), \
              mock.patch.object(hd.time, 'monotonic', iter(range(0, 10000)).__next__):
@@ -165,116 +176,100 @@ class StashTest(DeliverTest):
         self.assertEqual(b.sent, [])
 
 
-class PartBox(Box):
-    """`fail`: numbers of the send-text calls (from 1) that fail; `late`: the ones that type and then fail."""
-
-    def __init__(self, text='', fail=(), late=()):
-        super().__init__(text)
-        self.fail, self.late, self.typed, self.tries, self.enters, self.enter_fails = fail, late, [], 0, 0, 0
-
-    def __call__(self, cmd, timeout=40):
-        if cmd[1:3] == ['pane', 'send-text']:
-            self.tries += 1
-            if self.tries in self.fail:
-                return 1, ''
-            self.typed.append(cmd[4])
-            super().__call__(cmd)
-            return (1 if self.tries in self.late else 0), ''
-        if cmd[1:3] == ['pane', 'send-keys'] and cmd[4] == 'Enter':
-            self.enters += 1
-            if self.enter_fails:
-                self.enter_fails -= 1
-                return 1, ''
-        return super().__call__(cmd)
-
-
 class LongTextTest(DeliverTest):
+    """Real /bin/sh for the file, in a temp home. A simulated box for the rest."""
+
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        p = mock.patch.object(hd, 'STATE_DIR', tmp.name)
-        p.start()
-        self.addCleanup(p.stop)
-        self.state = Path(tmp.name)
+        super().setUp()
+        self.rcs = {}  # 'file', 'text' or 'enter': the exit code of that call
 
     def text(self, n):
-        return ''.join(f'w{i:05d}.' for i in range(n // 7 + 1))[:n]
+        return ('ñandú 🚚 «ok»\n' * (n // 12 + 1))[:n - 1] + '.'
 
-    def send(self, box, text):
-        return self.run_it(box, ['w1:p1', text])
+    def send(self, text, tmux=False, box=''):
+        self.box, self.files, self.typed, self.enters, self.cmds = box, [], [], 0, []
 
-    def test_sizes(self):
-        for n, sizes in ((3500, [3500]), (4000, [4000]), (4001, [3000, 1001]), (10000, [3000, 3000, 3000, 1000])):
-            b, t = PartBox(), self.text(n)
-            self.assertEqual(self.send(b, t), 0)
-            self.assertEqual([len(x) for x in b.typed], sizes)
-            self.assertEqual((''.join(b.typed), b.sent, b.enters), (t, [t], 1))
-            self.assertEqual(list(self.state.iterdir()), [])
+        def sh(cmd, timeout=40, stdin=None):
+            line = cmd[-1] if tmux else ' '.join(cmd)
+            self.cmds.append(line)
+            if stdin is not None:
+                self.files.append(cmd[0])
+                if self.rcs.get('file'):
+                    return self.rcs['file'], ''
+                return subprocess.run(['/bin/sh', '-c', cmd[-1]], input=stdin, timeout=10,
+                                      env={'HOME': str(self.home), 'PATH': '/usr/bin:/bin'}).returncode, ''
+            if 'capture-pane' in line or 'read' in cmd:
+                return 0, screen(self.box)
+            if line.endswith('Enter'):
+                self.enters += 1
+                if not self.rcs.get('enter'):
+                    self.box = ''
+                return self.rcs.get('enter', 0), ''
+            if self.rcs.get('text'):
+                return self.rcs['text'], ''
+            self.typed.append(shlex.split(line)[-1] if tmux else cmd[-1])
+            self.box = self.typed[-1].replace('\n', ' ')
+            return 0, ''
+        return self.run_it(sh, ['--tmux', 't1', text] if tmux else ['w1:p1', text])
 
-    def test_no_part_starts_with_a_dash(self):
-        t = 'a' * 2998 + '-----' + 'b' * 3000
-        parts = hd.parts_of(t)
-        self.assertEqual(''.join(parts), t)
-        self.assertFalse(any(p.startswith('-') for p in parts))
+    def long_files(self):
+        return sorted((self.home / hd.LONG_DIR).glob('*'))
 
-    def test_failure_on_part_2_then_retry_types_only_the_rest(self):
-        b, t = PartBox(fail=(2,)), self.text(10000)
-        self.assertEqual(self.send(b, t), 8)
-        self.assertEqual((b.enters, b.text), (0, t[:3000]))
-        self.assertEqual(self.send(b, t), 0)
-        self.assertEqual((b.enters, b.sent, ''.join(b.typed)), (1, [t], t))
-        self.assertEqual(list(self.state.iterdir()), [])
+    def test_up_to_4000_characters_is_one_call_with_the_text(self):
+        for tmux in (False, True):
+            for n in (3999, 4000):
+                t = self.text(n)
+                self.assertEqual(self.send(t, tmux), 0)
+                self.assertEqual((self.typed, self.enters, self.files), ([t], 1, []))
 
-    def test_a_part_that_arrived_and_then_failed_is_not_typed_again(self):
-        for late in (1, 2, 4):
-            b, t = PartBox(late=(late,)), self.text(10000)
-            self.assertEqual(self.send(b, t), 8)
-            self.assertEqual(self.send(b, t), 0)
-            self.assertEqual((b.enters, b.sent, ''.join(b.typed)), (1, [t], t), late)
+    def test_a_longer_text_goes_to_a_file_and_one_line_is_typed(self):
+        for tmux, where in ((False, '/bin/sh'), (True, 'ssh')):
+            for n in (4001, 10000):
+                t = self.text(n)
+                self.assertEqual(self.send(t, tmux), 0)
+                self.assertEqual((len(self.typed), self.enters, self.files), (1, 1, [where]))
+                f = self.long_files()[-1]
+                self.assertEqual(self.typed[0], f'[Message of {n:,} characters, too long to type here. Read the whole '
+                                 f'file before you act: cat ~/{hd.LONG_DIR}/{f.name}]')
+                self.assertEqual(f.read_bytes(), t.encode())
+                self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+                self.assertFalse(any('ñandú' in c for c in self.cmds))  # never in a command line
+                f.unlink()
 
-    def test_an_emptied_box_starts_again(self):
-        b, t = PartBox(fail=(2,)), self.text(5000)
-        self.assertEqual(self.send(b, t), 8)
-        b.text = ''
-        self.assertEqual(self.send(b, t), 0)
-        self.assertEqual(b.sent, [t])
+    def test_the_file_cannot_be_written(self):
+        self.rcs = {'file': 1}
+        self.assertEqual(self.send(self.text(5000)), 5)
+        self.assertEqual((self.typed, self.enters), ([], 0))
 
-    def test_the_owner_typed_after_the_parts(self):
-        b, t = PartBox(fail=(2,)), self.text(5000)
-        self.assertEqual(self.send(b, t), 8)
-        b.text += ' and my words'
-        self.assertEqual(self.send(b, t), 3)
-        self.assertEqual((b.enters, len(b.typed)), (0, 1))
+    def test_an_occupied_box_writes_no_file(self):
+        self.assertEqual(self.send(self.text(5000), box='half a sentence'), 3)
+        self.assertEqual((self.typed, self.files), ([], []))
 
-    def test_another_text_finishes_the_old_one_first(self):
-        b, t = PartBox(fail=(2,)), self.text(5000)
-        self.assertEqual(self.send(b, t), 8)
-        self.assertEqual(self.send(b, 'new message'), 0)
-        self.assertEqual(b.sent, [t, 'new message'])
-        self.assertEqual(self.send(b, t), 0)  # the retry of the old one: it is in already
-        self.assertEqual(b.sent, [t, 'new message'])
+    def test_typing_fails_no_enter(self):
+        self.rcs = {'text': 1}
+        for n in (10, 5000):
+            self.assertEqual(self.send(self.text(n)), 5)
+            self.assertEqual(self.enters, 0)
 
-    def test_a_refused_enter_is_not_a_delivery(self):
-        b, t = PartBox(), self.text(5000)
-        b.enter_fails = 3
-        self.assertEqual(self.send(b, t), 8)
-        self.assertEqual(self.send(b, t), 0)
-        self.assertEqual((b.sent, len(b.typed)), ([t], 2))
-
-    def test_a_short_text_that_fails_is_not_submitted(self):
-        b = PartBox(fail=(1,))
-        self.assertEqual(self.send(b, 'hello'), 8)
-        self.assertEqual(b.enters, 0)
-        self.assertEqual(self.send(b, 'hello'), 0)
-        self.assertEqual(b.sent, ['hello'])
+    def test_every_enter_call_fails(self):
+        self.rcs = {'enter': 1}
+        self.assertEqual(self.send('hello'), 5)
+        self.assertEqual((self.typed, self.enters), (['hello'], 3))
 
     def test_a_last_semicolon_is_escaped_for_tmux_only(self):
-        calls = []
-        with mock.patch.object(hd, 'sh', lambda cmd, timeout=40: calls.append(cmd) or (0, '')):
-            hd.Target(tmux='t').type_text('a; b;')
-            hd.Target(pane='p').type_text('a; b;')
-        self.assertTrue(calls[0][-1].endswith("-- 'a; b\\;'"), calls[0])
-        self.assertEqual(calls[1][-1], 'a; b;')
+        self.send('a; b;', tmux=True)
+        self.assertEqual(self.typed, ['a; b\\;'])
+        self.send('a; b;')
+        self.assertEqual(self.typed, ['a; b;'])
+
+    def test_old_files_are_deleted(self):
+        d = self.home / hd.LONG_DIR
+        d.mkdir(parents=True)
+        for name, days in (('old.txt', 15), ('new.txt', 13)):
+            (d / name).write_text('x')
+            os.utime(d / name, (time.time() - days * 86400,) * 2)
+        self.assertEqual(self.send('hello'), 0)
+        self.assertEqual([f.name for f in self.long_files()], ['new.txt'])
 
 
 if __name__ == '__main__':

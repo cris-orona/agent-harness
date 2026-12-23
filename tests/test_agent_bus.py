@@ -3950,7 +3950,7 @@ class DeliverRound3Test(DeliverBase):
         bus.time.sleep = lambda n: None
         bus.mark_woken = lambda *a, **k: None
         bus.ssh = lambda cmd, timeout=40: (0, '')
-        rcs = [8, 0]
+        rcs = [3, 0]
         bus.deliver_tmux = lambda name, text, stash=False: self.tmux_calls.append(text) or rcs.pop(0)
         try:
             s = self.c.execute('SELECT * FROM sessions WHERE session_id=?', (A,)).fetchone()
@@ -3958,7 +3958,7 @@ class DeliverRound3Test(DeliverBase):
             second = bus.wake_remote(self.c, A, s, [w], ready_timeout=0, poll=0)
         finally:
             bus.open_cloud_tab, bus.time.sleep, bus.ssh, bus.mark_woken = saved
-        self.assertFalse(first[0], first)  # half typed: not delivered, the next wake goes on
+        self.assertFalse(first[0], first)  # not delivered: the next wake types the same text
         self.assertTrue(second[0], second)
         self.assertIn(self.ANSWER, self.tmux_calls[0])
         self.assertEqual(self.tmux_calls[0], self.tmux_calls[1])
@@ -3992,13 +3992,16 @@ class DeliverRound3Test(DeliverBase):
         w = self.c.execute("SELECT * FROM waits WHERE key LIKE 'resume-%'").fetchone()
         self.assertEqual(bus.wait_summary(w), self.ANSWER)
 
-    def test_a_half_typed_delivery_stays_queued(self):
-        self.set_session(parked_at=None, pane='w4:p1', last_seen=bus.now())
-        self.rc = 8
-        out = bus.deliver(self.c, A, 'x' * 9000)
-        self.assertTrue(out.startswith('queued'), out)
-        self.assertIn('the next try goes on from there', out)
-        self.assertIsNone(self.rows()[0]['done_at'])
+    def test_the_router_note_of_a_cancelled_wait_is_one_line(self):
+        self.add_wait(A, 'task', 'one')
+        bus.meet(self.c, 'task', 'one', 'first\nsecond\n' + 'x' * 900)
+        s = self.c.execute('SELECT * FROM sessions WHERE session_id=?', (A,)).fetchone()
+        with mock.patch.object(bus, 'router_note', lambda c, line: self.inbox.append(line)):
+            bus.resume_stop(self.c, A, s, 'resume-skipped', 'test')
+        self.assertEqual(len(self.inbox), 1)
+        self.assertNotIn('\n', self.inbox[0])
+        self.assertIn('first second x', self.inbox[0])
+        self.assertIn('Full text: agent-bus full-text wait', self.inbox[0])
 
     def wake_remote_run(self, rcs, existed=False, cwd=None, folder=''):
         """`folder`: the answer of the start-folder step on the server («here», «made» or '')."""

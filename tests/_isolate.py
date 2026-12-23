@@ -11,7 +11,6 @@ os.environ.setdefault('AGENT_BUS_CLIENT_DIR', os.path.join(os.path.dirname(DEFAU
 os.environ['AGENT_BUS_HARNESS_LISTEN'] = '0'  # a pull in a test never opens the real link to the server
 os.environ.setdefault('AGENT_BUS_PARKED_DIR', os.path.join(os.path.dirname(DEFAULT_DB), 'parked'))
 os.environ.setdefault('AGENT_BUS_INBOX', os.path.join(os.path.dirname(DEFAULT_DB), 'inbox.md'))  # never the router's
-os.environ.setdefault('HERDR_DELIVER_STATE', os.path.join(os.path.dirname(DEFAULT_DB), 'herdr-deliver'))
 os.environ.setdefault('HERDR_DELIVER_BIN', '/usr/bin/false')  # a test that types must use its own fake
 os.environ.setdefault('AGENT_BUS_WAKE_SETTLE', '0')  # tests park and wake at once
 os.environ.setdefault('AGENT_BUS_ROUTER_HOST', 'local')  # never the real router-host switch file
