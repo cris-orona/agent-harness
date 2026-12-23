@@ -303,7 +303,7 @@ def handle(r):
     text = card_text(r)
     if not parts or not SID.fullmatch(parts[0]):
         # No session on the card (an old prod-op card, an empty requester): a session parked on polar:<id> takes it.
-        rc, out = bus("meet", "polar", r["id"], "--summary", text[:280])
+        rc, out = bus("meet", "polar", r["id"], "--summary", text)
         if rc != 0:
             return False, f"bus away, pending {r['id']}: {out[:160]}"
         if out.startswith("met ") and out != "met 0":

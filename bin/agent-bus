@@ -114,6 +114,7 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus pull [--max 5] [--budget 60]   (retry the queued deliveries of this machine's sessions)
   agent-bus deliveries [--open] [--max 30] [--session ID] [--json]
   agent-bus machines [--json]   (each machine: harness commit, installed agent-bus, same or different from the server)
+  agent-bus full-text wait|delivery <id>   (the whole text of a met wait or a delivery; a cut text names this command)
   agent-bus limit-log [--since 24h|7d|ISO] [--session ID|NAME] [--json] [--all] [-n 200]   (what the limit sweeps did
       and why they did not act: lines of limit-sweeps.jsonl in the state folder of this machine; `.1` is read first;
       wait lines (action skip) are hidden unless --all; -n counts after that)
@@ -5693,25 +5694,43 @@ def ssh(cmd, timeout=40, full=False):
         return (None, "", str(e)) if full else (1, "")
 
 
-def wait_summary(w):
+WAIT_TEXT_MAX = 20000  # chars of one message in a wake text (an answer in Polar has at most 10,000)
+CUT_MARK = 110         # room for the mark of cut_text
+
+
+def cut_text(text, keep, cmd):
+    """One line. A text over `keep` chars is cut there, with a mark that says so and names the command that prints it."""
+    text = " ".join((text or "").split())
+    if len(text) <= keep:
+        return text
+    return f"{text[:keep]} [cut at {keep:,} of {len(text):,} characters. Full text: {cmd}]"
+
+
+def wait_summary(w, keep=None):
+    """The text that met wait `w`. A message for the session (kind task or polar, or a delivery) is whole up to
+    WAIT_TEXT_MAX; `keep`: a smaller limit. A cut text ends with the mark of cut_text."""
     try:
         by = json.loads(w["met_by"] or "{}")
     except Exception:
         by = {}
-    return (by.get("summary") or "trigger met")[:1500 if w["kind"] in ("task", "polar") else 300]
+    text = by.get("summary") or "trigger met"
+    cap = WAIT_TEXT_MAX if w["kind"] in ("task", "polar") or row_text(w, "delivery_id") else 300
+    cap = cap if keep is None else min(cap, keep)
+    return text if len(text) <= cap else cut_text(text, cap, f"agent-bus full-text wait {row_text(w, 'id')}")
 
 
-def wake_text(c, wait_rows, fresh=False):
+def wake_text(c, wait_rows, fresh=False, keep=None):
     """The resume prompt with the summary of every met wait in `wait_rows` (one wait: the classic text).
     `fresh`: only the reason (a new session from the note gets it after the handoff prompt).
+    `keep`: the length limit of each summary (wait_summary).
     The follow-up commands for time waits are not in it: the caller adds them last with with_date_tail."""
     w = wait_rows[0]
-    summ = wait_summary(w)
+    summ = wait_summary(w, keep)
     if len(wait_rows) == 1:
         head = f"your wait «{w['about']}» was met — {w['kind']} {w['key']}: {summ}"
     else:
         head = (f"{len(wait_rows)} of your waits were met — " +
-                " | ".join(f"«{x['about']}» {x['kind']} {x['key']}: {wait_summary(x)}" for x in wait_rows))
+                " | ".join(f"«{x['about']}» {x['kind']} {x['key']}: {wait_summary(x, keep)}" for x in wait_rows))
     wsid = w["session_id"] if "session_id" in w.keys() else None
     if fresh:
         return f"Woken by agent-bus: {head}.", summ
@@ -5810,13 +5829,25 @@ def with_date_tail(c, wsid, text, cap=None):
         return text
 
 
-def fitted_wake_text(c, rows, cap, fresh=False):
+def wake_room(sid, cap):
+    """The part of `cap` that with_date_tail leaves for the text (its give-back line comes after it)."""
+    back = clip_text(ITEM_BACK_LINES.get(sid, ""), 600)
+    return cap - (len(back) + 1 if back else 0)
+
+
+def fitted_wake_text(c, rows, cap, fresh=False, whole=False):
     """wake_text of the most met waits (oldest first) that fit in `cap` chars, so no summary is cut. Returns
-    (text, summary, rows used): the waits left out stay met for a later delivery or wake."""
+    (text, summary, rows used): the waits left out stay met for a later delivery or wake.
+    One wait that does not fit alone: its summary is cut with a mark and the command that prints all of it; with
+    `whole` (the text is typed, in parts when it is long) it is not cut."""
+    cap = wake_room(row_text(rows[0], "session_id"), cap)
     for n in range(len(rows), 0, -1):
         text, summ = wake_text(c, rows[:n], fresh)
-        if n == 1 or len(" ".join(text.split())) <= cap:
+        over = len(" ".join(text.split())) - cap
+        if over <= 0 or (n == 1 and whole):
             return text, summ, rows[:n]
+    text, summ = wake_text(c, rows[:1], fresh, max(200, len(" ".join(summ.split())) - over - CUT_MARK))
+    return text, summ, rows[:1]
 
 
 def met_waits(c, sid):
@@ -6132,7 +6163,7 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
     text = with_date_tail(c, sid, (note + text) if note else text)  # no cap on this path, as before
     rc = deliver_tmux(name, text)
     for _ in range(0 if existed else 2):  # a slow start: Claude shows no input box yet
-        if rc not in (5, 6):
+        if rc not in (5, 6, 8):
             break
         time.sleep(30 if poll else 0)
         rc = deliver_tmux(name, text)
@@ -6150,7 +6181,7 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
                 if key == "opus":  # the same event as model_limit_sweep writes for the same key
                     event(c, sid, "model-switched", {"place": name, "to": "opus", "wake": True})
             time.sleep(poll)
-            rc = deliver_tmux(name, (note + text) if note else text)
+            rc = deliver_tmux(name, text)  # the note is in it already; the same text, so a half-typed one goes on
     if rc not in (0, 4, 7) and ssh(f"{SERVER_TMUX} has-session -t '={name}' 2>/dev/null")[0] != 0:
         # the resume closed at once: no tmux, so no box will ever come. Say why (2026-11-24: 9c10d6af had no
         # transcript on server and the bus said «box is not free» for hours)
@@ -6946,10 +6977,10 @@ def live_agent_sessions():
 
 
 def wake_prompt(text, cap=1500):
-    """One line, at most `cap` chars; point to the note when cut."""
+    """One line, at most `cap` chars; say so and point to the note when cut."""
     text = " ".join(text.split())
     if len(text) > cap:
-        tail = " Run agent-bus note for the full handoff."
+        tail = f" [cut: this text had {len(text):,} characters.] Run agent-bus note for the full handoff."
         text = text[:cap - len(tail)].rstrip() + tail
     return text
 
@@ -9345,7 +9376,7 @@ def resume_stop(c, sid, s, etype, why, skip=None):
     for w in met:
         if w["id"] != skip:
             router_note(c, f"- {now()} agent-bus wake: session {sid} {why} (cwd {cwd}), so its met wait "
-                           f"{w['kind']}:{w['key']} is cancelled. Text: {flat(wait_summary(w), 400)}")
+                           f"{w['kind']}:{w['key']} is cancelled. Text: {wait_summary(w, 400)}")
     if not quiet:
         log_line(f"resume {sid[:8]} skipped: {why} (cwd {cwd}); {n} waits cancelled")
     return f"{sid}: {why} (cwd {cwd}); {n} waits cancelled, no tab"
@@ -9377,9 +9408,12 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
     t0 = now()
     live = live_agent_panes().get(sid)
     if live:  # it runs already (a resume whose bus write was lost, or a tab never closed): no second claude
-        text, summ, rows = fitted_wake_text(c, met_waits(c, sid) or wait_rows, WAKE_PROMPT_CAP)
-        rc = deliver_pane(live, with_date_tail(c, sid, text, WAKE_PROMPT_CAP))
-        if rc in (3, 5, 6):
+        text, summ, rows = fitted_wake_text(c, met_waits(c, sid) or wait_rows, WAKE_PROMPT_CAP, whole=True)
+        line = " ".join(text.split())
+        long = len(line) > wake_room(sid, WAKE_PROMPT_CAP)
+        rc = deliver_pane(live, with_date_tail(c, sid, line, None) if long else
+                          with_date_tail(c, sid, text, WAKE_PROMPT_CAP))
+        if rc in (3, 5, 6, 8):
             holds = ""
             if rc == 5:  # no input box: when a question of Claude Code holds it, the owner gets its one card
                 kind, card = question_here(c, sid, "local", live, rows[0]["about"] or sid[:8])
@@ -9419,7 +9453,7 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
         herdr("tab", "close", tab)  # a certain failure: do not leave the empty tab (as handoff_spawn)
         return False, "no pane in new tab"
     # Read again: a wait met since wake() listed them goes in too. Waits that do not fit stay met (not cut).
-    text, summ, rows = fitted_wake_text(c, met_waits(c, sid) or wait_rows, WAKE_PROMPT_CAP)
+    text, summ, rows = fitted_wake_text(c, met_waits(c, sid) or wait_rows, WAKE_PROMPT_CAP - len(folder_gone))
     w = rows[0]
     text = with_date_tail(c, sid, folder_gone + text, WAKE_PROMPT_CAP)
     # The wake text is the initial prompt argument. Do not type it later: a trust question
@@ -10993,7 +11027,8 @@ def tell_laptop_lost(c, lost, tied=()):
 
 DELIVER_RC_MEANING = {2: "usage error", 3: "the owner is typing (draft in the box)",
                       4: "text typed, Enter did not submit it", 5: "no Claude Code input box on screen",
-                      6: "herdr-deliver did not run", 7: "timed out (the text may be typed)"}
+                      6: "herdr-deliver did not run", 7: "timed out (the text may be typed)",
+                      8: "the text is not typed, or only in part; the next try goes on from there"}
 
 
 def run_deliver(argv, text):
@@ -11098,10 +11133,13 @@ def owner_answer_lost(d, why):
         log_line(f"owner_answer_lost failed: {type(e).__name__}: {e}")
 
 
+FULL_DELIVERY = "agent-bus full-text delivery {}"
+
+
 def delivery_to_router(c, d, why):
     owner_answer_lost(d, why)
     return router_note(c, f"- {now()} agent-bus deliver {d['id']} ({d['source'] or 'cli'}) for session "
-                          f"{d['session_id']}: {why}. Text: {flat(d['text'], 400)}") + f": {why}"
+                          f"{d['session_id']}: {why}. Text: {cut_text(d['text'], 400, FULL_DELIVERY.format(d['id']))}") + f": {why}"
 
 
 DELIVERY_KINDS = ("slack", "polar", "router", "task", "other")
@@ -11352,7 +11390,7 @@ def _delivery_try(c, d, again=False):
             with c:
                 c.execute("UPDATE sessions SET parked_at=? WHERE session_id=? AND parked_at IS NULL", (now(), sid))
         else:
-            meet(c, kind, key, flat(d["text"], 1500), sid, add=True, resume=True, delivery=did)
+            meet(c, kind, key, " ".join((d["text"] or "").split()), sid, add=True, resume=True, delivery=did)
         if not can_wake(host, s):
             return False, f"queued {did}: met {kind}:{key} of {sid[:8]}; the laptop resumes it"
         res = wake(c, 1, sid)
@@ -11409,6 +11447,8 @@ def _delivery_try(c, d, again=False):
         return False, f"queued {did}: the owner is typing in {place}; next try soon"
     if rc == 6:
         return False, f"queued {did}: herdr-deliver did not run"
+    if rc == 8:
+        return False, f"queued {did}: the text is not all typed in {place}; the next try goes on from there"
     # 5 (or any other code): no Claude Code input box on screen. A menu or a question goes away; a gone place does not.
     alive = place_alive(host, place)
     key = (answer_limit_screen(host, place, ctx={"sweep": "delivery", "sid": sid, "name": s["tmux"] or s["title"] or place})
@@ -11455,7 +11495,8 @@ def _delivery_try(c, d, again=False):
             router_note(c, f"- {now()} agent-bus deliver {did} ({d['source'] or 'cli'}) for session {sid}: no free "
                            f"input box in {place} for {DELIVERY_NO_BOX_MIN} min ({holds or 'a menu or a question holds it'}"
                            f"). It stays queued: the bus types it when the box is free, for {DELIVERY_EXPIRE_DAYS} "
-                           f"days. Do not send it again. If it cannot wait, tell the owner. Text: {flat(d['text'], 400)}")
+                           f"days. Do not send it again. If it cannot wait, tell the owner. Text: "
+                           + cut_text(d["text"], 400, FULL_DELIVERY.format(did)))
             with c:
                 event(c, sid, "delivery-no-box", {"delivery": did})
         return False, f"queued {did}: no free input box in {place} for {DELIVERY_NO_BOX_MIN} min; the router knows"
@@ -13454,7 +13495,7 @@ def cli(argv):
         if not row["ended_at"] and not row["parked_at"]:
             print("runs now: deliver the message to its pane (herdr-deliver)")
             sys.exit(3)
-        meet(c, "task", "resume-" + uuid.uuid4().hex[:8], " ".join(text.split())[:1500], rsid, add=True, resume=True)
+        meet(c, "task", "resume-" + uuid.uuid4().hex[:8], " ".join(text.split()), rsid, add=True, resume=True)
         print("\n".join(wake(c, 1, rsid)) or "nothing to wake")
     elif cmd == "deliver":
         # Hand a session (or the router) one message; see «deliveries» above. Exit 0 when the bus took it.
@@ -13488,6 +13529,14 @@ def cli(argv):
     elif cmd == "pull":
         res = pull(c, int(flag(args, "--max") or 5), float(flag(args, "--budget") or 60))
         print("\n".join(res) or "nothing to deliver")
+    elif cmd == "full-text":
+        if len(pos) != 2 or pos[0] not in ("wait", "delivery") or not pos[1].isdigit():
+            sys.exit("agent-bus: full-text needs wait|delivery <id>")
+        r = c.execute("SELECT met_by AS t FROM waits WHERE id=?" if pos[0] == "wait" else
+                      "SELECT text AS t FROM deliveries WHERE id=?", (int(pos[1]),)).fetchone()
+        if not r or not r["t"]:
+            sys.exit(f"agent-bus: no text for {pos[0]} {pos[1]}")
+        print(json.loads(r["t"]).get("summary") or "" if pos[0] == "wait" else r["t"])
     elif cmd == "deliveries":
         only = flag(args, "--session")
         only = resolve_session(c, only) if only else only

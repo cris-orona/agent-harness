@@ -3924,10 +3924,81 @@ class DeliverRound3Test(DeliverBase):
             else:
                 os.environ['AGENT_BUS_WAKE_SETTLE'] = old
 
-    def test_wait_summary_keeps_1500_chars_for_polar_and_task(self):
-        for kind, n in (('polar', 1500), ('task', 1500), ('thread', 300), ('person', 300)):
-            w = {'kind': kind, 'met_by': json.dumps({'summary': 'x' * 2000})}
-            self.assertEqual(len(bus.wait_summary(w)), n, kind)
+    def test_wait_summary_is_whole_for_a_message_and_marked_when_cut(self):
+        for kind, did, whole in (('polar', None, True), ('task', None, True), ('thread', 7, True),
+                                 ('thread', None, False), ('person', None, False)):
+            w = {'id': 5, 'kind': kind, 'delivery_id': did, 'met_by': json.dumps({'summary': 'x' * 2000})}
+            self.assertEqual(bus.wait_summary(w), 'x' * 2000 if whole else 'x' * 300 +
+                             ' [cut at 300 of 2,000 characters. Full text: agent-bus full-text wait 5]', kind)
+        w = {'id': 5, 'kind': 'polar', 'met_by': json.dumps({'summary': 'x' * (bus.WAIT_TEXT_MAX + 1)})}
+        self.assertTrue(bus.wait_summary(w).endswith('Full text: agent-bus full-text wait 5]'))
+
+    ANSWER = ('palabra ' * 800)[:5996] + ' FIN'  # 6,000 characters
+
+    def answer_wait(self, sid=A):
+        """A parked session, and its 6,000-character Polar answer through the real deliver path."""
+        self.set_session(sid, parked_at=minutes_ago(5), host=bus.SERVER_LABEL, tmux='task-wa', cwd=self.tmp.name)
+        self.add_wait(sid, 'polar', '0123456789ab')
+        bus.deliver(self.c, sid, self.ANSWER, wait='polar:0123456789ab')
+        return self.c.execute('SELECT * FROM waits WHERE key=?', ('0123456789ab',)).fetchone()
+
+    def test_a_long_answer_to_a_parked_session_is_typed_whole(self):
+        w = self.answer_wait()
+        self.assertEqual(json.loads(w['met_by'])['summary'], self.ANSWER)
+        saved = (bus.open_cloud_tab, bus.time.sleep, bus.ssh, bus.mark_woken)
+        bus.open_cloud_tab = lambda *a, **k: ('w4:t9', 'w4:p9')
+        bus.time.sleep = lambda n: None
+        bus.mark_woken = lambda *a, **k: None
+        bus.ssh = lambda cmd, timeout=40: (0, '')
+        rcs = [8, 0]
+        bus.deliver_tmux = lambda name, text, stash=False: self.tmux_calls.append(text) or rcs.pop(0)
+        try:
+            s = self.c.execute('SELECT * FROM sessions WHERE session_id=?', (A,)).fetchone()
+            first = bus.wake_remote(self.c, A, s, [w], ready_timeout=0, poll=0)
+            second = bus.wake_remote(self.c, A, s, [w], ready_timeout=0, poll=0)
+        finally:
+            bus.open_cloud_tab, bus.time.sleep, bus.ssh, bus.mark_woken = saved
+        self.assertFalse(first[0], first)  # half typed: not delivered, the next wake goes on
+        self.assertTrue(second[0], second)
+        self.assertIn(self.ANSWER, self.tmux_calls[0])
+        self.assertEqual(self.tmux_calls[0], self.tmux_calls[1])
+
+    def test_a_long_answer_with_a_cap_is_cut_with_the_command_that_prints_it(self):
+        w = self.answer_wait()
+        for cap in (3000, 2500):
+            bus.ITEM_BACK_LINES[A] = 'back ' * 100
+            text, _, rows = bus.fitted_wake_text(self.c, [w], cap)
+            out = bus.with_date_tail(self.c, A, text, cap)
+            self.assertLessEqual(len(out), cap)
+            self.assertRegex(out, r'\[cut at [\d,]+ of 6,000 characters\. Full text: agent-bus full-text wait %d\]' % w['id'])
+            self.assertNotIn('for the full handoff', out)  # wake_prompt did not cut again
+        self.assertIn(self.ANSWER, bus.fitted_wake_text(self.c, [w], 3000, whole=True)[0])
+        self.assertEqual(self.full_text('wait', w['id']), self.ANSWER)
+        self.assertEqual(self.full_text('delivery', w['delivery_id']), self.ANSWER)
+
+    def cli_out(self, *argv):
+        out = io.StringIO()
+        with mock.patch('sys.stdout', out):
+            bus.cli(list(argv))
+        return out.getvalue().rstrip('\n')
+
+    def full_text(self, what, n):
+        return self.cli_out('full-text', what, str(n))
+
+    def test_resume_keeps_the_whole_text(self):
+        self.set_session(parked_at=minutes_ago(5))
+        self.cli_out('resume', A, '--text', self.ANSWER)
+        self.assertEqual([x[1] for x in self.wake_calls], [A])
+        w = self.c.execute("SELECT * FROM waits WHERE key LIKE 'resume-%'").fetchone()
+        self.assertEqual(bus.wait_summary(w), self.ANSWER)
+
+    def test_a_half_typed_delivery_stays_queued(self):
+        self.set_session(parked_at=None, pane='w4:p1', last_seen=bus.now())
+        self.rc = 8
+        out = bus.deliver(self.c, A, 'x' * 9000)
+        self.assertTrue(out.startswith('queued'), out)
+        self.assertIn('the next try goes on from there', out)
+        self.assertIsNone(self.rows()[0]['done_at'])
 
     def wake_remote_run(self, rcs, existed=False, cwd=None, folder=''):
         """`folder`: the answer of the start-folder step on the server («here», «made» or '')."""

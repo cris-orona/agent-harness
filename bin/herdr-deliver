@@ -13,12 +13,21 @@ Exit 3: the owner is typing in the box (or, with --stash, the draft changed, is 
         Nothing was typed and the draft is as it was. Retry later.
 Exit 4: the text is still in the box after 3 Enter tries. It is left there (not cleared).
 Exit 5: no Claude Code input box on screen (a plain shell, a dead pane, or a menu). Nothing was typed.
+Exit 8: the text is not in the box, or only its first parts are, or Enter was refused (the ssh, tmux or herdr call
+        failed). It is not submitted. Run it again with the same text: it goes on from the part that failed.
 Exit 2: usage error.
+
+A text over TYPE_WHOLE characters is typed in parts of TYPE_PART (tmux refuses a command over about 16 KB). After a
+failure, a file for the target in STATE_DIR keeps the text and how many parts are in the box. The next call checks
+the box: when it still ends with those parts, it types only the rest. A call with another text first finishes the
+one in the box, and the retry of that one then types nothing. An empty box means the parts are gone: start again.
 
 Steps: check the owner is not typing; send the text; wait until the box shows it (or «[Pasted text»);
 send Enter; poll until the box is empty; send Enter again if the text stays (max 3 tries).
 Claude Code takes a message typed while it works into a queue and empties the box, so «box empty» is success.
 """
+import hashlib
+import json
 import os
 import re
 import shlex
@@ -69,6 +78,11 @@ STILL_WAIT = 4.0     # --stash: the draft must stay the same this long (the owne
 STASH_MAX = 300      # --stash: longer drafts (or multi-line ones) are never moved
 TRIES = 3
 POLL = 0.5
+TYPE_WHOLE = 4000    # a text up to this length goes in one call
+TYPE_PART = 3000     # a longer one goes in parts of this length
+TYPE_BUDGET = 30.0   # start no new part after this many seconds: the callers stop this process at 60 to 90 s
+STATE_DIR = os.environ.get("HERDR_DELIVER_STATE") or os.path.join(HOME, ".local/state/herdr-deliver")
+DONE_AGE = 86400     # seconds to remember a text that another call finished
 
 
 def sh(cmd, timeout=40):
@@ -112,6 +126,8 @@ class Target:
 
     def type_text(self, text):
         if self.tmux:
+            if text.endswith(";"):  # tmux reads a last «;» as the end of the command and drops it
+                text = text[:-1] + "\\;"
             return self._ssh(self._tmux_cmd("send-keys", "-t", self._tgt(), "-l", "--", shlex.quote(text)))[0]
         return sh([HERDR, "pane", "send-text", self.pane, text])[0]
 
@@ -204,6 +220,71 @@ def stash_draft(target, box, sleep=time.sleep):
     return False
 
 
+def parts_of(text):
+    if len(text) <= TYPE_WHOLE:
+        return [text]
+    out = []
+    while text:
+        n = TYPE_PART
+        while n > 1 and text[n:n + 1] == "-":  # herdr could read a part that starts with «-» as an option
+            n -= 1
+        out.append(text[:n])
+        text = text[n:]
+    return out
+
+
+def state_file(target):
+    name = f"tmux:{target.tmux}" if target.tmux else f"pane:{target.pane}"
+    return os.path.join(STATE_DIR, re.sub(r"[^\w.-]", "_", name) + ".json")
+
+
+def load_state(target):
+    """{"text", "parts", "draft"} of an unfinished text ("text" None: none), and "done": [[hash, time]]."""
+    try:
+        with open(state_file(target)) as fh:
+            st = json.load(fh)
+        return {"text": st["text"], "parts": int(st["parts"]), "draft": st["draft"],
+                "done": [d for d in st["done"] if time.time() - d[1] < DONE_AGE]}
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        return {"text": None, "parts": 0, "draft": "", "done": []}
+
+
+def save_state(target, st):
+    """Without this file a retry finds text in the box and types nothing (exit 3), so an error here is safe."""
+    path = state_file(target)
+    try:
+        if st["text"] is None and not st["done"]:
+            if os.path.exists(path):
+                os.unlink(path)
+            return
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as fh:
+            json.dump(st, fh)
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"herdr-deliver: state not saved: {e}", file=sys.stderr)
+
+
+def text_hash(text):
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+
+
+def parts_in_box(box, st):
+    """How many parts of the unfinished text are in the box; 0 when the box does not end with them (it is empty, or
+    a person typed there). The part that failed may be there too (a call that timed out after it typed)."""
+    parts, n, shown = parts_of(st["text"]), st["parts"], _squash(box)
+    tails = [_squash(p)[-40:] for p in parts]
+    marks = len(re.findall(r"\[Pasted text[^\]]*\]", box))  # Claude Code can show each typed part as one mark
+    if n < len(parts) and marks == n + 1:
+        return n + 1
+    if n < len(parts) and tails[n] and shown.endswith(tails[n]) and (n == 0 or tails[n] != tails[n - 1]):
+        return n + 1
+    if n and ((tails[n - 1] and shown.endswith(tails[n - 1])) or re.search(r"\[Pasted text[^\]]*\]$", box)):
+        return n
+    return 0
+
+
 def deliver(target, text, stash=False, sleep=time.sleep):
     """Return the exit code described in the module docstring."""
     text = text.rstrip("\n")
@@ -211,24 +292,71 @@ def deliver(target, text, stash=False, sleep=time.sleep):
     if box is None:
         return 5  # a shell would run the text as a command: never type without a Claude Code box
     draft = ""
+    st = load_state(target)
+    if st["text"] is not None:
+        n = parts_in_box(box, st)
+        if n:
+            old = st["text"]
+            rc = _finish(target, old, st["draft"], n)
+            if old == text:
+                return rc
+            if rc != 0:
+                return 3  # another text is in the box: nothing of this one was typed
+            st = load_state(target)
+            st["done"].append([text_hash(old), time.time()])
+            save_state(target, st)
+            box = box_text(target.read())
+            if box is None:
+                return 5
+        elif not box:  # its parts are gone (a new Claude, or a person sent or cleared them)
+            draft, st["text"], st["draft"] = st["draft"], None, ""
+            save_state(target, st)  # the draft that was set aside for them goes back after this text
+    if any(d[0] == text_hash(text) for d in st["done"]):  # a later call finished this text
+        st["done"] = [d for d in st["done"] if d[0] != text_hash(text)]
+        save_state(target, st)
+        return 0
     if box:
         if not stash or not stash_draft(target, box, sleep=sleep):
             return 3
         draft = box
-    rc = _send(target, text)
+    return _finish(target, text, draft)
+
+
+def _finish(target, text, draft="", start=0):
+    """Type the parts of `text` from number `start`, submit it, and type the draft back. Return the exit code."""
+    rc = _send(target, text, draft, start)
     if draft and rc == 0 and wait_for(target, lambda b: b == "", SHOW_WAIT):
         target.type_text(draft)  # back as it was, not submitted
     return rc
 
 
-def _send(target, text):
-    target.type_text(text)
+def _send(target, text, draft="", start=0):
+    st, parts = load_state(target), parts_of(text)
+
+    def keep(n):
+        save_state(target, dict(st, text=text, parts=n, draft=draft))
+    t0 = time.monotonic()
+    for n in range(start, len(parts)):
+        if len(parts) > 1:
+            keep(n)  # before the call: this process can be killed during it
+        if (n > start and time.monotonic() - t0 > TYPE_BUDGET) or target.type_text(parts[n]) != 0:
+            keep(n)
+            return 8  # no Enter: a part of the text is not there
+    if len(parts) > 1:
+        keep(len(parts))
     wait_for(target, lambda b: shows_text(b, text), SHOW_WAIT)  # go on even if unseen: Enter is the safe next step
+    pressed = False
     for attempt in range(TRIES):
-        target.enter()
-        # An unreadable box (None) cannot be checked: treat it as delivered.
-        if wait_for(target, lambda b: not b, CLEAR_WAIT if attempt == 0 else RETRY_WAIT):
+        ok = target.enter() == 0
+        pressed = pressed or ok
+        # An unreadable box (None) cannot be checked: treat it as delivered, but not when the Enter call failed.
+        if wait_for(target, (lambda b: not b) if ok else (lambda b: b == ""), CLEAR_WAIT if attempt == 0 else RETRY_WAIT):
+            save_state(target, dict(st, text=None, parts=0, draft=""))
             return 0
+    if not pressed:
+        keep(len(parts))
+        return 8
+    save_state(target, dict(st, text=None, parts=0, draft=""))
     return 4
 
 
