@@ -387,6 +387,7 @@ class RefusedRestartTest(BusBase):
         self.assertIn('No reinicié', out[0])
         self.sweep()
         self.assertEqual(len(self.restarts()), 1)
+        self.assertEqual([a[0] for a in self.alarms], ['agent-bus:refused-restart:pear'])  # the account, no time in it
 
     def test_the_alarm_does_not_blame_anthropic_for_an_old_login(self):
         self.account(switch_ago=300)

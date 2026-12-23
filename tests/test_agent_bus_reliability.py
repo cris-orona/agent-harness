@@ -143,7 +143,9 @@ class InitiativeDeliverTest(Base):
 
 BOX = '─' * 30
 DRAFT = f"some output\n{BOX}\n❯ half a sentence typed\n{BOX}\n  ? for shortcuts\n"
-PERMISSION = "Bash command\n  rm -rf build\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"
+GHOST = f"some output\n{BOX}\n\x1b[39m❯\xa0\x1b[2mDecide the extra hour\x1b[0m\n{BOX}\n  auto mode on\n"  # a real capture, -e
+GHOST_PLAIN = GHOST.replace('\x1b[39m', '').replace('\x1b[2m', '').replace('\x1b[0m', '')
+PERMISSION = f"{BOX}\nBash command\n  rm -rf build\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"
 WORKING = "Thinking…\n✻ Working (12s · esc to interrupt)\n"
 
 
@@ -154,7 +156,7 @@ class StuckBoxTest(Base):
                                                     'handoff_spawn_remote', 'ssh')}
         bus.ssh = lambda cmd, timeout=40: (1, '')  # the alarm checks «session gone» over ssh: no network in a test
         self.screen, self.cards, self.status, self.spawned = DRAFT, [], ('shown', None), []
-        bus.place_screen = lambda host, place: self.screen
+        bus.place_screen = lambda host, place, color=False: self.screen
         bus.stuck_send_card = lambda title, ctx, body: self.cards.append((title, ctx, body)) or 'card%d' % len(self.cards)
         bus.polar_card_choice = lambda card: self.status
         bus.handoff_spawn_remote = lambda c, old, new, s, text, *a, **k: self.spawned.append((old, new, text)) or (True, 'ok')
@@ -293,11 +295,65 @@ class StuckBoxTest(Base):
         self.assertEqual(len(phone.rang), 1)                        # the new one waits its own 10 minutes
         self.watch(61, other)
         self.assertEqual(len(phone.rang), 2)
+
+    def test_a_dialog_with_changing_lines_around_it_rings_once_at_10_minutes(self):
+        self.close_rows()
+        for name, dialog in (('ruled', PERMISSION), ('no rule', PERMISSION.split('\n', 1)[1])):
+            with self.subTest(name):
+                phone = self.phone()
+                p = os.path.join(self.tmp.name, 'stuck-watch.json')
+                if os.path.exists(p):
+                    os.remove(p)
+                looks = [0, 2, 4, 9] + list(range(10, 360, 3))
+                for m in looks:  # a spinner and a counter above, a clock below, and the cursor on another row
+                    moved = dialog if m % 2 else dialog.replace('❯ 1.', '  1.').replace('  2.', '❯ 2.')
+                    self.watch(m, f'✻ Crunched {m}s · {m * 7} tokens\n{moved}\n{m} min\n')
+                    self.assertEqual(len(phone.rang), 0 if m < 10 else 1, m)
+                self.assertFalse([c for c in phone.calls if c[3]])      # the episode did not end
+                self.watch(372, dialog)
+                self.assertEqual(len(phone.rang), 2)                # still there after 6 h: again
+
+    def test_an_old_question_above_a_shell_prompt_is_not_a_stop(self):
+        for end in ('me@server repo % \n', 'me@server repo % ls\nREADME.md\n', '$ \n', '❯ \n', '❯ ls\n',
+                    'Resume this session with:\nclaude --resume 1234\n'):
+            with self.subTest(end=end):
+                self.assertIsNone(bus.screen_stop(PERMISSION + end))
+        for text in ('Do you want to proceed?\nEsc to cancel\n', 'I asked: do you want this? (y/n)\n❯ \n',
+                     '1. Yes\n2. No\n', PERMISSION + 'line\n' * 20):
+            self.assertIsNone(bus.screen_stop(text), text)
+
+    def test_the_dialogs_of_the_cli_are_a_stop(self):
+        ask = (f'{BOX}\n ☐ Color\n\nWhich color?\n\n❯ 1. Red\n     The warm one\n  2. Blue\n     The cold one\n  3. Type something.\n'
+               f'{BOX}\n  4. Chat about this\n\nEnter to select · ↑/↓ to navigate · Esc to cancel\n')
+        plan = ' Would you like to proceed?\n\n   1. Yes, and auto-accept edits\n ❯ 2. No, keep planning\n\n ctrl-g to edit\n'
+        bare = ' A server asks\n\n ❯ No\n   Yes\n\n Enter to confirm · Esc to cancel\n'
+        for screen in (PERMISSION, ask, plan, bare):
+            self.assertEqual(bus.screen_stop(screen), ('question', 'espera una respuesta tuya'), screen)
+        self.assertIn('Which color?', bus.open_dialog(ask))
+        self.assertIn('Chat about this', bus.open_dialog(ask))
+
+    def test_a_dim_suggestion_is_not_a_draft(self):
+        typed = GHOST.replace('\x1b[2m', '')
+        coloured = GHOST.replace('\x1b[2m', '\x1b[38;5;2m')               # colour number 2 is not «dim»
+        for raw, stop in ((GHOST, None), (typed, 'draft'), (coloured, 'draft'), (GHOST_PLAIN, 'draft')):
+            got = bus.screen_stop(bus.plain_screen(raw))
+            self.assertEqual(got and got[0], stop, repr(raw))
+        self.assertEqual(bus.plain_screen('\x1b[2mEsc to cancel\x1b[0m'), 'Esc to cancel')  # dim text elsewhere stays
+        self.assertEqual(bus.plain_screen(DRAFT), DRAFT)
+
+    def test_the_sweeps_read_the_box_with_its_colours(self):
+        bus.place_screen = lambda host, place, color=False: GHOST if color else GHOST_PLAIN
         phone = self.phone()
-        os.remove(os.path.join(self.tmp.name, 'stuck-watch.json'))
-        for m in range(0, 14):
-            self.watch(m, PERMISSION + f'\n{m} min\n')
-        self.assertEqual(len(phone.rang), 1)
+        self.assertEqual(bus.stuck_sweep(self.c), [])
+        with self.c:
+            self.c.execute("UPDATE deliveries SET created_at=? WHERE text='hola'", (bus.ago_s(45 * 60),))
+        with mock.patch.object(bus, 'polar_wake_card', lambda *a, **k: True):
+            self.assertEqual(bus.delivery_alarm(self.c), [A])              # the card goes out, the phone stays quiet
+        self.assertEqual((phone.rang, self.cards), ([], []))
+        cmds = []
+        with mock.patch.object(bus, 'ssh', lambda cmd, timeout=40: cmds.append(cmd) or (0, f'{bus.SCREEN_MARK}task-wa\n{GHOST}')):
+            self.assertIsNone(bus.screen_stop(bus.server_screens()['task-wa']))
+        self.assertIn('capture-pane -p -e ', cmds[0])
 
     def test_no_ring_when_parked_busy_waiting_on_polar_or_only_a_draft(self):
         phone = self.phone()
@@ -330,7 +386,7 @@ class StuckBoxTest(Base):
             self.assertEqual(bus.stuck_watch(self.c), [])
 
     def test_reasons(self):
-        for screen, word in ((DRAFT, 'borrador'), ('Do you want to proceed?\nEsc to cancel\n', 'pregunta o un permiso')):
+        for screen, word in ((DRAFT, 'borrador'), (PERMISSION, 'pregunta o un permiso')):
             self.screen = screen
             with self.c:
                 self.c.execute("DELETE FROM events WHERE type='stuck-card'")

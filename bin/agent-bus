@@ -8323,10 +8323,12 @@ def refused_restart_sweep(c, host=SERVER_LABEL):
         sweep_log("refused-restart", "alarm", why=title, done=len(done), notdone=len(notdone))
         # log only when every session restarted: nothing asks the owner to act (43 of 75 pushes in 14 days).
         # A restart that was NOT done keeps the push.
+        # One key per account (the live one), so the limit of harness-alarm holds from one sweep to the next.
+        key = f"agent-bus:refused-restart:{account_state().get('current') or 'unknown'}"
         if notdone:
-            harness_alarm(f"agent-bus:refused-restart:{now()}", title, line)
+            harness_alarm(key, title, line)
         else:
-            harness_alarm(f"agent-bus:refused-restart:{now()}", title, line, log_only=True)
+            harness_alarm(key, title, line, log_only=True)
     return lines
 
 
@@ -8833,11 +8835,12 @@ def tmux_pane(name):
     return "'" + f"={name}:".replace("'", "'\\''") + "'"
 
 
-def place_screen(host, place):
-    """The text on the screen of a session's place: its tmux (server) or Herdr pane (laptop). '' on error."""
+def place_screen(host, place, color=False):
+    """The text on the screen of a session's place: its tmux (server) or Herdr pane (laptop). '' on error.
+    color=True keeps the escape codes (plain_screen reads them)."""
     if (host or "local") == SERVER_LABEL:
-        return ssh(f"{SERVER_TMUX} capture-pane -p -t {tmux_pane(place)}")[1] or ""
-    return herdr("pane", "read", place) or ""
+        return ssh(f"{SERVER_TMUX} capture-pane -p {'-e ' if color else ''}-t {tmux_pane(place)}")[1] or ""
+    return herdr("pane", "read", place, *(["--ansi"] if color else [])) or ""
 
 
 def question_on_place(c, sid, host, place, about):
@@ -12185,7 +12188,7 @@ def delivery_alarm(c, now_s=None):
         screen, stop_seen = "", None
         if place:
             try:
-                out = place_screen(host, place) or ""
+                out = stop_screen(host, place)
                 stop_seen = screen_stop(out)
                 screen = "\n".join([l for l in out.splitlines() if l.strip()][-12:])
             except Exception:
@@ -12646,15 +12649,105 @@ def strip_secrets(text):
     return SECRET_RX.sub("[oculto]", text or "")
 
 
-def box_text(out):
-    """What is typed after «❯» in the input box on this screen ('' when the box is empty or absent)."""
-    lines = (out or "").splitlines()
+SGR = re.compile(r"\x1b\[([0-9;:]*)m|\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def plain_screen(raw):
+    """A coloured screen (`capture-pane -e`, `pane read --ansi`) as plain text. In the input box the dim text is left
+    out: Claude Code draws its suggested next prompt dim there, and that is not a draft (the rule of herdr-deliver).
+    Dim text stays everywhere else (the hint lines of a dialog). A plain screen comes back as it is."""
+    full, solid, dim, at = [], [], False, 0
+    raw = raw or ""
+    for m in list(SGR.finditer(raw)) + [None]:
+        text = raw[at:m.start() if m else len(raw)]
+        full.append(text)
+        solid.append(re.sub(r"[^\n]", "", text) if dim else text)
+        if not m:
+            break
+        at = m.end()
+        codes = (m.group(1) or "0").replace(":", ";").split(";") if m.group(0).endswith("m") else []
+        while codes:
+            n = codes.pop(0)
+            if n in ("38", "48", "58"):  # a colour: its numbers are not styles
+                del codes[:{"5": 2, "2": 4}.get(codes[0] if codes else "", 1)]
+            elif n == "2":
+                dim = True
+            elif n in ("", "0", "22"):
+                dim = False
+    lines, bare = "".join(full).split("\n"), "".join(solid).split("\n")
     rules = [i for i, l in enumerate(lines) if l.strip().startswith("────")]
     for a, b in zip(rules, rules[1:]):
-        first = next((l.strip() for l in lines[a + 1:b] if l.strip()), "")
-        if first.startswith("❯"):
-            return first[1:].strip()
+        if next((l.strip() for l in lines[a + 1:b] if l.strip()), "").startswith("❯"):
+            lines[a + 1:b] = bare[a + 1:b]
+    return "\n".join(lines)
+
+
+def box_text(out):
+    """What is typed after «❯» in the input box at the bottom of this plain screen ('' when it is empty or absent)."""
+    lines = (out or "").splitlines()
+    rules = [i for i, l in enumerate(lines) if l.strip().startswith("────")]
+    for a, b in zip(rules[::-1][1:], rules[::-1]):  # from the bottom up, as herdr-deliver
+        box = [l.strip() for l in lines[a + 1:b] if l.strip()]
+        if box and box[0].startswith("❯"):
+            text = " ".join([box[0][1:].strip()] + box[1:]).strip()
+            return "" if text.startswith('Try "') else text
     return ""
+
+
+def stop_screen(host, place):
+    """place_screen for the question «does it wait for the owner?»: a text in the box is read again with its colours,
+    because the CLI's own dim suggestion looks the same without them."""
+    out = place_screen(host, place) or ""
+    if not box_text(out):
+        return out
+    raw = place_screen(host, place, color=True)
+    return plain_screen(raw) if raw.strip() else out
+
+
+DIALOG_HINT = re.compile(r"enter to (?:confirm|select|submit)|esc to (?:cancel|exit)", re.I)
+SHELL_LINE = re.compile(r"^\s*❯|@\S+.*\s[%$#](?:\s|$)|(?:^|[^\d\s]\s)[%$#](?:\s|$)|claude --resume")
+# ^ a shell prompt («94 %» of the status line is not one), or what Claude prints when it ends
+DIALOG_FRAME = ("────", "▔▔▔▔", "╭───")
+DIALOG_BELOW = 12  # at most this many lines may follow the last option (hints, a description)
+
+
+def open_dialog(out):
+    """The own text of the dialog that is open at the bottom of this screen (its question and its options, without the
+    cursor), or None. It is a list with the cursor «❯» on one row: rows numbered from 1, or rows with no number and a
+    key hint («Enter to confirm · Esc to cancel») under them. No phrase counts alone: a session that ended keeps its
+    last question on the screen above the shell prompt. With the line that Claude Code draws over a dialog, the text
+    starts there (it names the command); without it, only the line above the options counts, so nothing that changes
+    around the dialog changes this text."""
+    lines = [l.strip(" \t│|\xa0") for l in (out or "").splitlines()]
+    lines = [l for l in lines if l]
+    cur = max((i for i, l in enumerate(lines) if l.startswith("❯")), default=None)
+    if cur is None or not lines[cur][1:].strip():
+        return None
+    rows = [(i, int(m.group(2))) for i, m in ((i, MENU_ROW.match(l)) for i, l in enumerate(lines)) if m]
+    if MENU_ROW.match(lines[cur]):
+        first = max((i for i, n in rows if n == 1 and i <= cur), default=None)
+        if first is None:
+            return None
+        opts = [first]
+        for i, n in rows:
+            if i > first and n == len(opts) + 1:
+                opts.append(i)
+        if len(opts) < 2 or cur not in opts:
+            return None
+    else:
+        hint = next((i for i in range(cur + 1, min(cur + DIALOG_BELOW, len(lines))) if DIALOG_HINT.search(lines[i])), None)
+        if hint is None:
+            return None
+        opts = list(range(cur, hint))
+        first = cur
+    below = lines[opts[-1] + 1:]
+    if len(below) > DIALOG_BELOW or any(SHELL_LINE.search(l) for l in below):
+        return None
+    frame = max((i for i in range(first) if lines[i].startswith(DIALOG_FRAME)), default=None)
+    head = lines[frame + 1:first] if frame is not None else lines[max(first - 1, 0):first]
+    if not MENU_ROW.match(lines[cur]):  # the cursor may be on any row, and the rows have no number: all of it is one text
+        head = lines[frame + 1:cur] if frame is not None else []
+    return "\n".join(head + [lines[i].lstrip("❯ ") for i in opts])
 
 
 def stuck_reason(out):
@@ -12668,7 +12761,7 @@ def stuck_reason(out):
         return None
     if has_input_box(out):
         return ("draft", "hay un borrador en la caja de entrada") if box_text(out) else None
-    if re.search(r"do you want|esc to cancel|\(y/n\)|enter to confirm|❯\s*1\.", out, re.I):
+    if open_dialog(out) is not None:
         return "question", "espera una respuesta a una pregunta o un permiso"
     return None
 
@@ -12695,20 +12788,20 @@ SCREEN_MARK = "@@agent-bus-screen "
 def server_screens():
     """{tmux name: the text on its screen} of every server session, in one call. None when it failed."""
     rc, out = ssh(f"for s in $({SERVER_TMUX} list-sessions -F '#S' 2>/dev/null); do echo '{SCREEN_MARK}'\"$s\"; "
-                  f"{SERVER_TMUX} capture-pane -p -t \"=$s:\" 2>/dev/null; done; true")
+                  f"{SERVER_TMUX} capture-pane -p -e -t \"=$s:\" 2>/dev/null; done; true")
     if rc != 0:
         return None
     parts = [p.split("\n", 1) for p in ("\n" + (out or "")).split("\n" + SCREEN_MARK)[1:]]
-    return {p[0].strip(): (p[1] if len(p) > 1 else "") for p in parts}
+    return {p[0].strip(): plain_screen(p[1] if len(p) > 1 else "") for p in parts}
 
 
 def stuck_watch(c, now_s=None):
     """Ring the phone while a server session waits for the owner at a dialog for STUCK_MIN min, also with no message
     in its queue, and end its key when the screen moves on. A draft counts only with a message that waits: with none, a
     person types there. Not for a parked session or one that waits on a Polar card, unless a message waits too
-    (a resume that opened a menu). Presses no key and sends no card. stuck-watch.json = {session id: {since, sig, n,
-    moved}}: `since` moves when another screen stays for two looks (he answered, and the next dialog opened), so a
-    screen with a clock keeps its time. Returns the session ids that rang."""
+    (a resume that opened a menu). Presses no key and sends no card. stuck-watch.json = {session id: {since, sig}}:
+    `sig` is the dialog's own text (open_dialog), so a clock or a counter around it changes nothing; another dialog is a
+    new stop with its own time. Returns the session ids that rang."""
     now_s = time.time() if now_s is None else now_s
     screens = server_screens()
     if screens is None:
@@ -12736,18 +12829,14 @@ def stuck_watch(c, now_s=None):
                                             "AND cancelled_at IS NULL", (sid,)).fetchone()
         if waits and not late(DELIVERY_ALARM_MIN):
             continue
-        sig = _screen_sig(out)
+        own = "" if hit[0] == "draft" else open_dialog(out) or ""  # a draft that grows is the same draft
+        sig = hashlib.sha1(f"{hit[0]}\n{own}".encode()).hexdigest()[:16]
         e = st.get(sid) or {}
-        if "since" not in e:
-            e = {"since": now_s, "sig": sig, "n": 0, "moved": None}
-        if e["sig"] != sig:
-            e = dict(e, sig=sig, n=0, moved=now_s)
-        e["n"] += 1
+        if e.get("sig") != sig:
+            if "sig" in e:
+                end(sid)  # he answered, and the next dialog opened
+            e = {"since": now_s, "sig": sig}
         new[sid] = e
-        if e["n"] == 2 and e["moved"]:  # another dialog, and it stays: a new stop
-            e.update(since=e["moved"], moved=None)
-            end(sid)
-            continue
         if now_s - e["since"] < STUCK_MIN * 60:
             continue
         said = c.execute("SELECT at, data FROM events WHERE session_id=? AND type='stuck-answer' ORDER BY rowid DESC LIMIT 1",
@@ -12859,7 +12948,7 @@ def stuck_sweep(c, limit=2):
         if not place:
             continue
         try:
-            out = place_screen(SERVER_LABEL, place)
+            out = stop_screen(SERVER_LABEL, place)
         except Exception:
             continue
         why = stuck_reason(out)
