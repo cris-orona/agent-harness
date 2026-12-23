@@ -120,6 +120,44 @@ class Base(unittest.TestCase):
         return [dict(r) for r in self.c.execute('SELECT * FROM events WHERE type=? ORDER BY rowid', (typ,))]
 
 
+class PhoneTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.rang = []
+        p = mock.patch.object(bus, 'harness_alarm', lambda k, t, x='', wait=True, repeat_min=None: self.rang.append((k, t, wait)) or True)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_weekly_limit_rings_once_and_again_after_a_new_stop(self):
+        self.usage(99)
+        self.assertEqual(self.tick()['blocked_by'], 'weekly')
+        self.tick()
+        self.assertEqual([r[0] for r in self.rang], ['agent-bus:starter:weekly'])
+        self.assertIs(self.rang[0][2], False)                        # the tick never waits for the phone
+        self.usage(10)
+        self.tick()
+        self.usage(99)
+        self.tick()
+        self.assertEqual(len(self.rang), 2)
+
+    def test_off_and_daily_do_not_ring(self):
+        for why in ('off', 'daily', 'host', None):
+            bus.starter_push(why)
+        self.assertEqual(self.rang, [])
+
+    def test_unknown_usage_rings_only_after_30_min(self):
+        for at in (0, 600, 1799):
+            bus.starter_push('weekly-unknown', 1e9 + at)
+        self.assertEqual(self.rang, [])
+        for at in (1800, 1900, 80000):
+            bus.starter_push('weekly-unknown', 1e9 + at)
+        self.assertEqual(len(self.rang), 1)
+        bus.starter_push('weekly-unknown', 1e9 + 1800 + 86400)
+        self.assertEqual(len(self.rang), 2)
+        bus.starter_push('unregistered', 1e9 + 90000)
+        self.assertEqual(self.rang[-1][0], 'agent-bus:starter:unregistered')
+
+
 class GuardTest(Base):
     def test_off_starts_nothing(self):
         self.add('alpha', 'one')

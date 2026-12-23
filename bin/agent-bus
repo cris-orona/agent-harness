@@ -2484,24 +2484,46 @@ def sweep_error(sweep, e):
         pass
 
 
-def harness_alarm(key, title, text="", wait=True, log_only=False):
+def harness_alarm(key, title, text="", wait=True, log_only=False, repeat_min=None):
     """Loud failure channel that does not depend on Polar (the harness-alarm tool). Never raises.
     True when a channel took it. HARNESS_ALARM=0 turns it off; HARNESS_ALARM_BIN sets the tool path.
     wait=False starts it and returns True at once: for a caller that must not hold a delivery for the alarm's
     60 s (its result is then only in the alarm's own log).
-    log_only=True: a notice that asks nothing of the owner; it goes to the alarm log, with no push."""
+    log_only=True: a notice that asks nothing of the owner; it goes to the alarm log, with no push.
+    repeat_min: minutes in which the same key does not ring again (None: 60, the default of harness-alarm)."""
     if os.environ.get("HARNESS_ALARM") == "0":
         return False
     bin_ = (os.environ.get("HARNESS_ALARM_BIN") or shutil.which("harness-alarm")
             or os.path.expanduser("~/.local/bin/harness-alarm"))
     try:
         cmd = [bin_] + (["--log-only"] if log_only else []) + ["--key", key, "--title", title] + (["--text", text[:300]] if text else [])
+        cmd += ["--repeat-min", str(repeat_min)] if repeat_min else []
         if not wait:
             subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
             return True
         return subprocess.run(cmd, capture_output=True, timeout=60).returncode == 0
     except Exception:
+        return False
+
+
+STUCK_PUSH_MIN = 360  # minutes: a session that stays stuck rings again after this long
+
+
+def stuck_push(c, sid, what, todo, new=False):
+    """Ring the owner's phone at once for a session that waits for him: a dialog, a full box, a message that does not get in. One
+    key for each session, so the watchers that see the same stop ring once in STUCK_PUSH_MIN. new=True: a stop that is
+    known to be a new one rings at once. The title names the session, never an id. Never waits, never raises."""
+    try:
+        s = c.execute("SELECT title FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        raw = flat((s["title"] if s else "") or "", 200)
+        name = clip_text(strip_secrets(raw), 40)
+        if name.lower() in GENERIC_TITLES or re.search(r"[0-9a-f]{8}|_|«|\btask-", raw):
+            name = ""
+        return harness_alarm("agent-bus:stuck:" + sid[:8], (f"Se atoró «{name}»: " if name else "Se atoró una sesión: ") + what,
+                             todo, wait=False, repeat_min=1 if new else STUCK_PUSH_MIN)
+    except Exception as e:
+        log_line(f"stuck push for {sid[:8]} failed: {type(e).__name__}")
         return False
 
 
@@ -4117,6 +4139,48 @@ def starter_lock_path():
     return os.path.join(state_dir(), "starter.lock")
 
 
+STARTER_PUSH_S = 24 * 3600    # a starter that stays stopped rings again after this long
+STARTER_UNKNOWN_S = 1800      # no usage reading for this long: one missed reading comes back by itself
+STARTER_PUSH = {  # reason -> (title, what to do). off, host and daily are not a stop: the owner or the plan chose them
+    "weekly": ("Ya no arranco tareas solo: la cuota de la semana llegó a tu tope",
+               "Sigue cuando la cuota vuelva. Para arrancar antes, sube el tope."),
+    "weekly-unknown": ("Ya no arranco tareas solo: no puedo leer la cuota de Claude",
+                       "Revisa en Polar que la cuenta de Claude siga activa."),
+    "unregistered": ("Ya no arranco tareas solo hoy: una sesión nueva no abrió",
+                     "Vuelve mañana solo. Si quieres más hoy, abre las tareas tú."),
+}
+
+
+def starter_push(why, now_s=None):
+    """Ring the phone when the session starter stopped for a reason of STARTER_PUSH: once for each stop, again after
+    STARTER_PUSH_S. starter-push.json = {why, since, at}; it goes when the starter may work again, or when another
+    reason holds. Never raises."""
+    now_s = time.time() if now_s is None else now_s
+    path = os.path.join(state_dir(), "starter-push.json")
+    try:
+        try:
+            with open(path) as fh:
+                st = json.load(fh)
+        except (OSError, ValueError):
+            st = {}
+        if why not in STARTER_PUSH:
+            if st:
+                os.remove(path)
+            return
+        if st.get("why") != why:
+            st = {"why": why, "since": now_s}
+        elif now_s - st.get("at", 0) < STARTER_PUSH_S:
+            return
+        if why != "weekly-unknown" or now_s - st["since"] >= STARTER_UNKNOWN_S:
+            harness_alarm("agent-bus:starter:" + why, *STARTER_PUSH[why], wait=False, repeat_min=STUCK_PUSH_MIN)
+            st["at"] = now_s
+        with open(path + ".tmp", "w") as fh:
+            json.dump(st, fh)
+        os.replace(path + ".tmp", path)
+    except Exception as e:
+        log_line(f"starter push failed: {type(e).__name__}")
+
+
 def starter_tick(c):
     """One tick under a non-blocking lock (a second tick meanwhile: blocked_by «busy», only in this output). Not the
     router host: nothing. Else the «no result» closing always (also off or over a limit), then the switch and the
@@ -4135,6 +4199,7 @@ def starter_tick(c):
         res["closed"] = starter_close(c)
         cfg = starter_settings()
         res["blocked_by"] = starter_gate(c, cfg, starter_weekly_pct())
+        starter_push(res["blocked_by"])
         if res["blocked_by"]:
             return res
         if len(starter_starts(c, starter_day_start())) >= cfg["max_per_day"]:
@@ -8316,6 +8381,15 @@ def told_at(c, sid, typ):
     return r
 
 
+CARD_PUSH = {  # a card for a session that waits at a dialog -> what the phone says
+    "start-question-card": ("Claude hace una pregunta al arrancar", "Respóndela en la tarjeta de Polar."),
+    "trust-question-card": ("pregunta si confías en su carpeta", "Mira la tarjeta en Polar y contesta en la sesión."),
+    "settings-error-card": ("un archivo de configuración está roto", "La tarjeta en Polar dice qué arreglar."),
+    "account-move-card": ("pide confirmar el cambio de cuenta", "La tarjeta en Polar dice qué correr."),
+    "model-limit-card": ("llegó al límite de su modelo", "Abre la sesión y elige otro modelo."),
+}
+
+
 def card_once(c, sid, typ, send, extra=None):
     """One owner card of type `typ` for a session and the question on its screen (told_at). A card that Polar did not
     take is tried again after CARD_RETRY_S, so a Polar that is down does not leave the owner without it.
@@ -8331,6 +8405,8 @@ def card_once(c, sid, typ, send, extra=None):
             return "had"
         if not older_than(r["at"], CARD_RETRY_S):
             return ""
+    if typ in CARD_PUSH:  # also when Polar does not take the card: the push does not need Polar
+        stuck_push(c, sid, *CARD_PUSH[typ], new=not r)
     got = send()
     sent = bool(got)
     data = {"sent": sent}
@@ -8347,6 +8423,8 @@ def card_sent(c, sid, typ, sent):
     try:
         with c:
             event(c, sid, typ, {"sent": bool(sent)})
+        if typ in CARD_PUSH:
+            stuck_push(c, sid, *CARD_PUSH[typ], new=True)
     except Exception as e:
         log_line(f"card record {typ} for {sid[:8]} failed: {e}")
 
@@ -12079,9 +12157,9 @@ def delivery_alarm(c, now_s=None):
         with c:
             event(c, sid, "delivery-alarm", data)
         log_line(f"delivery alarm {sid[:8]}: {len(ds)} open, card {'sent' if sent else 'NOT sent'}")
-        if not sent:  # the card is the only way the owner learns of stuck messages: use the channel that needs no Polar
-            harness_alarm("agent-bus:delivery-alarm-card:" + sid[:8], "Undelivered messages and Polar does not take the card",
-                          f"{clip_text(title, 80)}: {len(ds)} message(s) older than {mins} min")
+        stuck_push(c, sid, f"no le llegan mensajes desde hace más de {mins} min",
+                   f"Hay {len(ds)} en espera. " + ("Toca «Entregar ahora» en la tarjeta de Polar." if sent else
+                                                  "Polar no recibió la tarjeta: abre la sesión."))
         told.append(sid)
     return told
 
@@ -12639,6 +12717,8 @@ def stuck_sweep(c, limit=2):
             event(c, sid, "stuck-card", {"delivery": first["id"], "card": card, "kind": kind,
                                          "ids": [d["id"] for d in ds]})
         log_line(f"stuck box {sid[:8]} ({kind}): card {card or 'NOT sent'}")
+        stuck_push(c, sid, "espera una respuesta tuya" if kind == "question" else "hay un borrador sin enviar en su caja",
+                   f"Hay {len(ds)} mensaje(s) en espera. Decide en la tarjeta de Polar.", new=not prev)
         if card:
             told.append(sid)
     return told

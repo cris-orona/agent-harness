@@ -2,7 +2,15 @@
 """harness-alarm: make one delivery failure loud, through a channel that does not use Polar.
 
   harness-alarm --key K --title T [--text X] [--repeat-min 60]
+  harness-alarm --clear --key K --title "Ya volvió: ..." [--text X]
   harness-alarm --log-only --key K --title T [--text X]
+
+--clear is the recovery notice. It sends one notice, through the same channels, only when the key has alarmed and was
+not cleared since; else it prints "none" and exits 0, so a detector may call it at every tick. After it, the next
+alarm of the key is a new episode and rings at once.
+
+Each push carries the key as its notification tag: two alarms never replace each other on the phone, and a recovery
+replaces the alarm it ends.
 
 --log-only is the quiet level for a notice that asks nothing of the owner (a switch that went well, a quota that
 came back): it writes the history line (how = "logged") and uses no channel: no push, no DM, no Polar card, no
@@ -20,7 +28,8 @@ Every call appends one JSON line to <state>/log. Exit 0 when a channel worked (o
 
 Env (all optional):
   HARNESS_ALARM_STATE_DIR    default ~/.local/state/harness-alarm
-  HARNESS_ALARM_PUSH_CMD     push command prefix; `send --title T --body B --url /` is added. Unset: no push channel.
+  HARNESS_ALARM_PUSH_CMD     push command prefix; `send --title T --body B --url / --tag K` is added (tried again
+                             without --tag when the command answers 2, «unknown option»). Unset: no push channel.
   HARNESS_ALARM_PUSH_CWD     where that command runs (default: the current folder)
   HARNESS_ALARM_SSH_CMD      ssh prefix for the laptop (default: ssh -o BatchMode=yes -o ConnectTimeout=8
                              $AGENT_BUS_SERVER_HOST, where that host defaults to `server`)
@@ -120,13 +129,18 @@ def run(cmd, cwd=None, timeout=45):
         return 255
 
 
-def push(title, text):
+def push(title, text, tag=""):
     raw = os.environ.get("HARNESS_ALARM_PUSH_CMD")
     if not raw:
         return False  # no push command set: skip this channel
     cwd = os.environ.get("HARNESS_ALARM_PUSH_CWD") or ""
-    return run(shlex.split(raw) + ["send", "--title", title, "--body", text, "--url", "/"],
-               cwd=cwd if os.path.isdir(cwd) else None) == 0
+    cmd = shlex.split(raw) + ["send", "--title", title, "--body", text, "--url", "/"]
+    cwd = cwd if os.path.isdir(cwd) else None
+    if tag:
+        rc = run(cmd + ["--tag", tag], cwd=cwd)
+        if rc != 2:  # 2 = usage: the command does not know --tag. Any other failure would fail again without it
+            return rc == 0
+    return run(cmd, cwd=cwd) == 0
 
 
 def ssh_prefix():
@@ -135,10 +149,37 @@ def ssh_prefix():
     return shlex.split(raw)
 
 
+def ssh_cmd(remote):
+    return ssh_prefix() + ["PATH=$HOME/.local/bin:$PATH " + remote]
+
+
 def over_ssh(key, title, text, repeat_min):
-    remote = "harness-alarm --key %s --title %s --text %s --repeat-min %d" % (
-        shlex.quote(key), shlex.quote(title), shlex.quote(text), repeat_min)
-    return run(ssh_prefix() + ["PATH=$HOME/.local/bin:$PATH " + remote], timeout=60) == 0
+    return run(ssh_cmd("harness-alarm --key %s --title %s --text %s --repeat-min %d" % (
+        shlex.quote(key), shlex.quote(title), shlex.quote(text), repeat_min)), timeout=60) == 0
+
+
+def clear_over_ssh(key, title, text):
+    """The recovery on the server: "ssh" when it went out there, "" when it did not (server away, or the server
+    never alarmed this key because the alarm was shown on the laptop screen only)."""
+    try:
+        p = subprocess.run(ssh_cmd("harness-alarm --clear --key %s --title %s --text %s" % (
+            shlex.quote(key), shlex.quote(title), shlex.quote(text))), capture_output=True, text=True, timeout=60)
+        return "ssh" if p.returncode == 0 and p.stdout.strip() != "none" else ""
+    except Exception:
+        return ""
+
+
+def set_key(path, key, value):
+    """Write one key on a fresh read: a push takes seconds, and another alarm may have written the file since."""
+    st = load_state(path)
+    if value is None:
+        st.pop(key, None)
+    else:
+        st[key] = value
+    try:
+        save_state(path, st)
+    except OSError:
+        pass
 
 
 def slack_dm(title, text):
@@ -188,7 +229,7 @@ def alarm(key, title, text="", repeat_min=60):
     how = None
     server = role() == "server"
     if server:
-        if push(title, text):
+        if push(title, text, key):
             how = "push"
         elif slack_dm(title, text):
             how = "slack"
@@ -199,12 +240,29 @@ def alarm(key, title, text="", repeat_min=60):
         if shown and not server:
             how = "osascript"  # the laptop screen is watched; the server screen is not, so there it stays a failure
     if how:
-        st[key] = now
-        try:
-            save_state(sp, st)
-        except OSError:
-            pass
+        set_key(sp, key, now)
     log_line(d, {"t": int(now), "key": key, "title": title, "text": text[:300], "how": how or "FAILED"})
+    return how is not None, how or "failed"
+
+
+def clear(key, title, text=""):
+    """The recovery notice: at most one for each alarm. Returns (ok, how); "none" = nothing to clear. When no channel
+    takes it, the key stays, so the next call tries again. Never raises."""
+    if os.environ.get("HARNESS_ALARM") == "0":
+        return True, "off"
+    d = state_dir()
+    sp = os.path.join(d, "state.json")
+    if key not in load_state(sp):
+        return True, "none"
+    server = role() == "server"
+    if server:
+        how = "push" if push(title, text, key) else "slack" if slack_dm(title, text) else None
+    else:
+        how = clear_over_ssh(key, title, text) or ("osascript" if notify(title, text) else None)
+    if how:
+        set_key(sp, key, None)
+    log_line(d, {"t": int(time.time()), "key": key, "title": title, "text": text[:300], "how": how or "FAILED",
+                 "clear": True})
     return how is not None, how or "failed"
 
 
@@ -237,8 +295,8 @@ def main(argv):
         a = {"repeat-min": 60, "text": ""}
         i = 0
         while i < len(argv):
-            if argv[i] == "--log-only":
-                a["log-only"] = True
+            if argv[i] in ("--log-only", "--clear"):
+                a[argv[i][2:]] = True
                 i += 1
             elif argv[i].startswith("--") and i + 1 < len(argv):
                 a[argv[i][2:]] = argv[i + 1]
@@ -246,10 +304,12 @@ def main(argv):
             else:
                 i += 1
         if not a.get("key") or not a.get("title"):
-            print("usage: harness-alarm --key K --title T [--text X] [--repeat-min 60]", file=sys.stderr)
+            print("usage: harness-alarm --key K --title T [--text X] [--repeat-min 60] [--clear | --log-only]", file=sys.stderr)
             return 2
         if a.get("log-only"):
             ok, how = record(a["key"], a["title"], a["text"])
+        elif a.get("clear"):
+            ok, how = clear(a["key"], a["title"], a["text"])
         else:
             ok, how = alarm(a["key"], a["title"], a["text"], int(a["repeat-min"]))
         print(how)

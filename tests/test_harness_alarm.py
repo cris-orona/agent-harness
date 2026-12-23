@@ -195,6 +195,71 @@ class AlarmTest(unittest.TestCase):
         self.assertEqual(self.alarm(), (0, 'ssh'))
         self.assertIn('my-host', open(os.path.join(self.d, 'ssh.log')).read())
 
+    # ---- the tag, --clear and --repeat-min
+
+    def push_log(self, rc=0, body=''):
+        """A push command that writes its arguments, one line for each call."""
+        log = os.path.join(self.d, 'push.log')
+        self.env['HARNESS_ALARM_PUSH_CMD'] = script(os.path.join(self.d, 'push'), 'echo "$@" >> %s\n%s\nexit %d' % (log, body, rc))
+        return lambda: open(log).read().splitlines() if os.path.exists(log) else []
+
+    def run_bin(self, *args):
+        p = subprocess.run([sys.executable, str(BIN), *args], env=self.env, capture_output=True, text=True, timeout=30)
+        return p.returncode, p.stdout.strip()
+
+    def clear(self, key='k1'):
+        return self.run_bin('--clear', '--key', key, '--title', 'Ya volvió', '--text', 'X')
+
+    def test_the_push_has_the_key_as_its_tag(self):
+        calls = self.push_log()
+        self.alarm('watchdog:desk')
+        self.assertEqual(len(calls()), 1)
+        self.assertIn('--tag watchdog:desk', calls()[0])
+
+    def test_a_push_command_without_tag_gets_the_push_with_no_tag(self):
+        calls = self.push_log(body='case "$*" in *--tag*) exit 2;; esac')
+        self.assertEqual(self.alarm(), (0, 'push'))
+        self.assertEqual(['--tag' in c for c in calls()], [True, False])
+
+    def test_a_push_that_failed_is_not_sent_twice(self):
+        calls = self.push_log(rc=1)
+        self.assertEqual(self.alarm(), (0, 'slack'))
+        self.assertEqual(len(calls()), 1)
+
+    def test_clear_sends_one_notice_only_after_an_alarm(self):
+        calls = self.push_log()
+        self.assertEqual(self.clear(), (0, 'none'))                 # it never rang
+        self.assertEqual(calls(), [])
+        self.alarm()
+        self.assertEqual(self.clear(), (0, 'push'))
+        self.assertIn('--tag k1', calls()[1])                        # it replaces its own alarm on the phone
+        self.assertEqual(self.clear(), (0, 'none'))
+        self.assertEqual(len(calls()), 2)
+        self.assertEqual(self.alarm(), (0, 'push'))                  # a new episode rings at once
+
+    def test_a_clear_that_failed_is_tried_again(self):
+        self.alarm()
+        self.set_push(1)
+        self.slack_ok = False
+        self.assertEqual(self.clear()[0], 1)
+        self.set_push(0)
+        self.assertEqual(self.clear(), (0, 'push'))
+
+    def test_clear_on_the_laptop_goes_to_the_server(self):
+        self.env['AGENT_BUS_ROLE'] = 'client'
+        self.env['HARNESS_ALARM_SSH_CMD'] = script(os.path.join(self.d, 'ssh'), 'echo "$@" >> %s/ssh.log' % self.d)
+        self.assertEqual(self.alarm()[0], 0)
+        self.assertEqual(self.clear()[0], 0)
+        last = open(os.path.join(self.d, 'ssh.log')).read().splitlines()[-1]
+        self.assertIn('--clear', last)
+        self.assertEqual(self.osa_calls(), 0)
+
+    def test_clear_on_the_laptop_with_no_server(self):
+        self.env['AGENT_BUS_ROLE'] = 'client'                        # setUp's ssh stub exits 255
+        self.assertEqual(self.alarm(), (0, 'osascript'))
+        self.assertEqual(self.clear()[0], 0)
+        self.assertEqual(self.osa_calls(), 2)
+
     def test_off(self):
         self.env['HARNESS_ALARM'] = '0'
         self.assertEqual(self.alarm(), (0, 'off'))

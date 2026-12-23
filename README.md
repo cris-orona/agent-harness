@@ -140,7 +140,8 @@ its own failure. On the server it tries a push command, then a Slack DM from a b
 the same command on the server over ssh, then a local notification. A key that was sent is quiet for
 `--repeat-min` minutes (default 60); a failed send is tried again on the next call. Every call writes one line to a
 log. `agent-bus` and `polar-notify` call it after repeated failures (for example `polar list` fails 3 runs in a
-row). `HARNESS_ALARM=0` turns it off.
+row). They also call it when something that the owner must act on stops: a stuck session, a dialog, a stopped
+session starter. `--clear` sends one recovery notice, only for a key that rang. `HARNESS_ALARM=0` turns it off.
 
 ```
 harness-alarm --key polar-down --title "Polar is down" --text "polar list failed 3 times" --repeat-min 60
@@ -160,7 +161,7 @@ set. The result of the last run is in `<state>/last.json`. `harness-canary --rea
 | `HARNESS_ALARM` | `0` turns harness-alarm off | on |
 | `HARNESS_ALARM_BIN` | path of harness-alarm (agent-bus, polar-notify, canary) | `harness-alarm` on PATH, else `~/.local/bin/harness-alarm` |
 | `HARNESS_ALARM_STATE_DIR` | quiet-time state and log | `~/.local/state/harness-alarm` |
-| `HARNESS_ALARM_PUSH_CMD` | push command prefix (gets `send --title T --body B --url /`) | none: no push channel |
+| `HARNESS_ALARM_PUSH_CMD` | push command prefix (gets `send --title T --body B --url / --tag K`) | none: no push channel |
 | `HARNESS_ALARM_PUSH_CWD` | folder where the push command runs | current folder |
 | `HARNESS_ALARM_SSH_CMD` | ssh prefix the laptop uses to reach the server | `ssh -o BatchMode=yes ... $AGENT_BUS_SERVER_HOST` |
 | `HARNESS_ALARM_SLACK_TOKEN_FILE` | Slack bot token file (mode 0600) | `~/.config/harness-alarm/slack-token` |

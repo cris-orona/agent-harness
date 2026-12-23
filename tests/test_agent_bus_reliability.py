@@ -4,6 +4,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _isolate  # noqa: F401,E402
 import importlib.machinery, importlib.util, json, subprocess, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 
 PATH = Path(__file__).resolve().parents[1] / 'bin/agent-bus'
 loader = importlib.machinery.SourceFileLoader('agent_bus_rel', str(PATH))
@@ -186,6 +187,59 @@ class StuckBoxTest(Base):
         self.assertLessEqual(len(ctx), 280)
         self.assertEqual(bus.stuck_sweep(self.c), [])  # same episode: no second card
         self.assertEqual(len(self.cards), 1)
+
+    def rings(self):
+        rang = []
+        p = mock.patch.object(bus, 'harness_alarm',
+                              lambda k, t, x='', wait=True, repeat_min=None: rang.append((k, t, x, wait, repeat_min)) or True)
+        p.start()
+        self.addCleanup(p.stop)
+        return rang
+
+    def test_a_stuck_box_rings_the_phone_beside_the_card(self):
+        rang = self.rings()
+        bus.stuck_sweep(self.c)
+        bus.stuck_sweep(self.c)
+        self.assertEqual(len(rang), 1)
+        key, title, text, wait, repeat = rang[0]
+        self.assertEqual((key, wait, repeat), ('agent-bus:stuck:' + A[:8], False, 1))
+        self.assertEqual(title, 'Se atoró «Case Alpha»: hay un borrador sin enviar en su caja')
+        self.assertIn('2 mensaje(s) en espera', text)
+
+    def test_messages_that_do_not_get_in_ring_with_the_same_key(self):
+        rang = self.rings()
+        with self.c:
+            self.c.execute("UPDATE deliveries SET created_at=? WHERE text='hola'", (bus.ago_s(45 * 60),))
+        saved = bus.polar_wake_card
+        self.addCleanup(setattr, bus, 'polar_wake_card', saved)
+        bus.polar_wake_card = lambda *a, **k: True
+        self.assertEqual(bus.delivery_alarm(self.c), [A])
+        self.assertEqual(bus.delivery_alarm(self.c), [])
+        self.assertEqual([(r[0], r[4]) for r in rang], [('agent-bus:stuck:' + A[:8], bus.STUCK_PUSH_MIN)])
+        self.assertIn('no le llegan mensajes desde hace más de 30 min', rang[0][1])
+        self.assertIn('Entregar ahora', rang[0][2])
+
+    def test_a_dialog_card_rings_and_its_retry_uses_the_quiet_time(self):
+        rang = self.rings()
+        for sent in (False, True):                                   # Polar did not take the first card
+            bus.card_once(self.c, A, 'trust-question-card', lambda: sent)
+            with self.c:
+                self.c.execute("UPDATE events SET at=? WHERE type='trust-question-card' AND data LIKE '%false%'", (bus.ago_s(bus.CARD_RETRY_S + 5),))
+        bus.card_once(self.c, A, 'trust-question-card', lambda: True)
+        self.assertEqual([r[4] for r in rang], [1, bus.STUCK_PUSH_MIN])
+        self.assertEqual(rang[0][1], 'Se atoró «Case Alpha»: pregunta si confías en su carpeta')
+        bus.card_sent(self.c, A, 'start-question-card', True)
+        self.assertEqual(len(rang), 3)
+        bus.card_sent(self.c, A, 'other-card', True)
+        self.assertEqual(len(rang), 3)
+
+    def test_the_phone_never_shows_an_id_as_the_name(self):
+        rang = self.rings()
+        for title in ('', 'Claude Code', A[:8], 'task-wabcdef12'):
+            with self.c:
+                self.c.execute('UPDATE sessions SET title=? WHERE session_id=?', (title, A))
+            bus.stuck_push(self.c, A, 'x', 'y')
+        self.assertEqual({r[1] for r in rang}, {'Se atoró una sesión: x'})
 
     def test_reasons(self):
         for screen, word in ((DRAFT, 'borrador'), ('Do you want to proceed?\nEsc to cancel\n', 'pregunta o un permiso')):
