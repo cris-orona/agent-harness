@@ -186,7 +186,7 @@ class LongTextTest(DeliverTest):
     def text(self, n):
         return ('ñandú 🚚 «ok»\n' * (n // 12 + 1))[:n - 1] + '.'
 
-    def send(self, text, tmux=False, box=''):
+    def send(self, text, tmux=False, box='', stash=False):
         self.box, self.files, self.typed, self.enters, self.cmds = box, [], [], 0, []
 
         def sh(cmd, timeout=40, stdin=None):
@@ -196,6 +196,8 @@ class LongTextTest(DeliverTest):
                 self.files.append(cmd[0])
                 if self.rcs.get('file'):
                     return self.rcs['file'], ''
+                if self.rcs.get('cut'):  # ssh dropped: `cat` gets an early end of input
+                    stdin = stdin[:-10]
                 return subprocess.run(['/bin/sh', '-c', cmd[-1]], input=stdin, timeout=10,
                                       env={'HOME': str(self.home), 'PATH': '/usr/bin:/bin'}).returncode, ''
             if 'capture-pane' in line or 'read' in cmd:
@@ -209,8 +211,8 @@ class LongTextTest(DeliverTest):
                 return self.rcs['text'], ''
             self.typed.append(shlex.split(line)[-1] if tmux else cmd[-1])
             self.box = self.typed[-1].replace('\n', ' ')
-            return 0, ''
-        return self.run_it(sh, ['--tmux', 't1', text] if tmux else ['w1:p1', text])
+            return self.rcs.get('late', 0), ''
+        return self.run_it(sh, ['--stash'] * stash + (['--tmux', 't1', text] if tmux else ['w1:p1', text]))
 
     def long_files(self):
         return sorted((self.home / hd.LONG_DIR).glob('*'))
@@ -233,6 +235,7 @@ class LongTextTest(DeliverTest):
                                  f'file before you act: cat ~/{hd.LONG_DIR}/{f.name}]')
                 self.assertEqual(f.read_bytes(), t.encode())
                 self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(f.parent.stat().st_mode & 0o777, 0o700)
                 self.assertFalse(any('ñandú' in c for c in self.cmds))  # never in a command line
                 f.unlink()
 
@@ -240,6 +243,31 @@ class LongTextTest(DeliverTest):
         self.rcs = {'file': 1}
         self.assertEqual(self.send(self.text(5000)), 5)
         self.assertEqual((self.typed, self.enters), ([], 0))
+
+    def test_a_cut_write_leaves_no_file(self):
+        self.rcs = {'cut': True}
+        for tmux in (False, True):
+            self.assertEqual(self.send(self.text(5000), tmux), 5)
+            self.assertEqual((self.typed, self.enters, self.long_files()), ([], 0, []))
+
+    def test_text_that_arrived_late_is_only_submitted(self):
+        for t in ('hello there;', self.text(5000) + '\n'):  # the text, or the pointer line
+            for stash in (False, True):
+                self.rcs = {'late': 1}
+                self.assertEqual(self.send(t), 5)
+                self.assertEqual((len(self.typed), self.enters), (1, 0))
+                left, self.rcs = self.box, {}
+                self.assertTrue(left)
+                self.assertEqual(self.send(t, box=left, stash=stash), 0)
+                self.assertEqual((self.typed, self.files, self.enters, self.box), ([], [], 1, ''))
+
+    def test_a_box_that_is_not_exactly_our_text_is_the_owners(self):
+        self.send(self.text(5000))
+        line = self.typed[0]
+        for t, box in (('hello there', 'hello there you'), (self.text(5000), line + ' you'),
+                       (self.text(5000)[:-1] + '!', line)):  # the same length, another hash
+            self.assertEqual(self.send(t, box=box), 3)
+            self.assertEqual((self.typed, self.files, self.enters, self.box), ([], [], 0, box))
 
     def test_an_occupied_box_writes_no_file(self):
         self.assertEqual(self.send(self.text(5000), box='half a sentence'), 3)

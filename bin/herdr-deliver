@@ -103,6 +103,19 @@ def is_bus_server():
     return r == "server"
 
 
+def long_bytes(text):
+    return text.encode("utf-8", "surrogateescape")
+
+
+def long_hash(text):
+    return hashlib.sha256(long_bytes(text)).hexdigest()[:8]
+
+
+def pointer_line(text, name):
+    return (f"[Message of {len(text):,} characters, too long to type here. Read the whole file before you act: "
+            f"cat ~/{LONG_DIR}/{name}]")
+
+
 class Target:
     """One pane (Herdr) or one tmux session on server."""
 
@@ -123,15 +136,15 @@ class Target:
 
     def write_long(self, text):
         """Write `text` to a file on the machine of the pane, mode 0600. Return the line to type, None on failure."""
-        data = text.encode("utf-8", "surrogateescape")
-        name = f"{time.strftime('%Y%m%d-%H%M%S')}-{hashlib.sha256(data).hexdigest()[:8]}.txt"
-        cmd = (f'umask 077; d="$HOME/{LONG_DIR}"; mkdir -p "$d" && cat > "$d/{name}.tmp" && '
-               f'mv "$d/{name}.tmp" "$d/{name}"')
+        data = long_bytes(text)
+        name = f"{time.strftime('%Y%m%d-%H%M%S')}-{long_hash(text)}.txt"
+        # The byte count: a dropped ssh ends the input early, and `cat` still exits 0.
+        cmd = (f'umask 077; d="$HOME/{LONG_DIR}"; t="$d/{name}.tmp"; mkdir -p "$d" && cat > "$t" && '
+               f'[ $(wc -c < "$t") -eq {len(data)} ] && mv "$t" "$d/{name}" || {{ rm -f "$t"; exit 1; }}')
         rc = (self._ssh(cmd, stdin=data) if self.tmux else sh(["/bin/sh", "-c", cmd], stdin=data))[0]
         if rc != 0:
             return None
-        return (f"[Message of {len(text):,} characters, too long to type here. Read the whole file before you act: "
-                f"cat ~/{LONG_DIR}/{name}]")
+        return pointer_line(text, name)
 
     def type_text(self, text):
         if self.tmux:
@@ -229,6 +242,14 @@ def stash_draft(target, box, sleep=time.sleep):
     return False
 
 
+def is_ours(box, full, text):
+    """True when the whole box is what this call would type: an earlier try typed it, but its call failed."""
+    if len(text) <= TYPE_MAX:
+        return _squash(box) == _squash(text)
+    before, after = (re.escape(x) for x in _squash(pointer_line(full, "@")).split("@"))
+    return re.fullmatch(before + r"\d{8}-\d{6}-" + long_hash(full) + r"\.txt" + after, _squash(box)) is not None
+
+
 def drop_old_files():
     """Delete the long texts on this machine that are older than LONG_DAYS."""
     d = os.path.join(HOME, LONG_DIR)
@@ -247,6 +268,8 @@ def deliver(target, text, stash=False, sleep=time.sleep):
     box = box_text(target.read())
     if box is None:
         return 5  # a shell would run the text as a command: never type without a Claude Code box
+    if box and is_ours(box, full, text):
+        return _submit(target)  # before the stash: our own text is not a draft of the owner
     draft = ""
     if box:
         if not stash or not stash_draft(target, box, sleep=sleep):
@@ -264,6 +287,11 @@ def _send(target, text):
     if target.type_text(text) != 0:
         return 5
     wait_for(target, lambda b: shows_text(b, text), SHOW_WAIT)  # go on even if unseen: Enter is the safe next step
+    return _submit(target)
+
+
+def _submit(target):
+    """Press Enter until the box is empty. Return the exit code."""
     pressed = False
     for attempt in range(TRIES):
         ok = target.enter() == 0
