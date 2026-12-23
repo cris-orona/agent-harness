@@ -1,4 +1,5 @@
 """prod-op: the script kind, the plugin loader (a toy plugin) and the owner-facing text, with a fake Polar and a temp HOME."""
+import datetime
 import json
 import os
 from pathlib import Path
@@ -229,10 +230,12 @@ class ProdOpTest(unittest.TestCase):
     def test_older_open_rehearsal_cards_are_withdrawn(self):
         a, _ = self.rehearsal(60)
         b, _ = self.rehearsal(61, requester='aaaa laptop-tab')
-        for op, at in ((a, '2'), (b, '1')):     # two open desk cards from before this rule
+        # Whole times from one base: only the last digit changed the order when a and b crossed a ten-second step.
+        base = datetime.datetime.strptime(self.op(a['id'])['created_at'], '%Y-%m-%dT%H:%M:%SZ')
+        for op, ago in ((a, 10), (b, 20)):      # two open desk cards from before this rule, a the newer one
             f = self.home / f'.local/state/prod-op/ops/{op["id"]}/op.json'
             o = json.loads(f.read_text())
-            o['created_at'] = o['created_at'][:-2] + at + 'Z'
+            o['created_at'] = (base - datetime.timedelta(seconds=ago)).strftime('%Y-%m-%dT%H:%M:%SZ')
             f.write_text(json.dumps(o))
         cards = self.cards()
         cards[b['polar_id']]['requester'] = 'prod-op x aaaa1111 release-desk'
