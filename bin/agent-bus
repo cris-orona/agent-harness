@@ -33,6 +33,8 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus lane take <name> [--force --why T] | who <name> [--json] | release <name> | list [--json]   (a job for one
                                    session at a time, from lanes.json. take: exit 3 = another live or parked session
                                    holds it; --force tells it. who: exit 3 = nobody, 4 = the bus cannot be read)
+  agent-bus lane start <name> [--json]   (the holder's id; nobody holds it: start a session on the server that holds it.
+                                   {session, started}; exit 1 = the start failed, 2 = no such lane or no `start` in it)
   agent-bus initiative note <slug> --text "<done, left, who has the next step>" [--state active|waiting|paused|done]
                                    [--next "<next step>"] [--waits "<who or what>"] [--progress <done>/<total> [--doing <n>]]
                                    (also joins; park needs a fresh one; --progress = the PMO subtask count, 0/0 = none;
@@ -3099,6 +3101,45 @@ def lane_release(c, name, sid):
     return 0, "ok"
 
 
+def lane_start(c, name, start):
+    """The session that holds the lane, or a new one started from the lane's `start` {prompt, tier, pin}. Returns
+    (session id or None, started, error). The row and the claim are written before the spawn, under the write lock:
+    a second call meanwhile gets the same id. A failed spawn ends the row and frees the lane."""
+    label = str(start.get("pin") or "").strip()[:60]
+    new, t, cwd = str(uuid.uuid4()), now(), starter_dir(c, "")
+    with c:
+        c.execute("UPDATE claims SET at=at WHERE kind='lane' AND key=?", (name,))  # the write lock, as in lane_take
+        h = lane_holder(c, name)
+        if h:
+            return h["session_id"], False, ""
+        c.execute("INSERT INTO sessions(session_id, pane, cwd, branch, repo, title, started_at, last_seen, host, tmux) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?)", (new, "", cwd, "", "", ("Arranque: " + (label or name))[:80], t, t,
+                                                    SERVER_LABEL, starter_tmux_name(new)))
+        c.execute("UPDATE claims SET released_at=? WHERE kind='lane' AND key=? AND released_at IS NULL", (t, name))
+        claim(c, "lane", name, new)
+        event(c, new, "lane-start", {"lane": name, "tmux": starter_tmux_name(new)})
+    try:
+        ok, msg = starter_spawn(c, new, start["prompt"], cwd, start["tier"])
+    except Exception as e:  # noqa: BLE001 - a broken spawn must free the lane
+        ok, msg = False, f"{type(e).__name__}: {e}"
+    if not ok:
+        def undo(cc):
+            t2 = now()
+            cc.execute("UPDATE sessions SET ended_at=? WHERE session_id=?", (t2, new))
+            cc.execute("UPDATE claims SET released_at=? WHERE session_id=? AND released_at IS NULL", (t2, new))
+            event(cc, new, "lane-start-fail", {"lane": name, "why": str(msg)[:2000]})
+        freed = write_retry(c, undo)
+        return None, False, str(msg)[:200] + ("" if freed else f"; the bus did not answer, so {new[:8]} still holds the lane")
+    if label:
+        try:
+            with c:
+                c.execute("INSERT INTO session_pins(session_id, label, at) VALUES(?,?,?) ON CONFLICT(session_id) "
+                          "DO UPDATE SET label=excluded.label", (new, label, now()))
+        except (BusOffline, sqlite3.Error) as e:  # the session runs: its id is the answer
+            log_line(f"lane {name}: {new[:8]} started, but it is not pinned ({e})")
+    return new, True, ""
+
+
 def lane_session(c, text):
     """The full id of the one live (or parked) session that `text` names: a full id or 6 or more of its first characters.
     The guard compares full ids, so a short id must never be stored."""
@@ -3145,8 +3186,9 @@ def lane_cli(c, args, pos):
             print("\n".join(f"{r['lane']}: {lane_holder_text(r['holder']) if r['holder'] else 'nobody holds it'}. {r['what']}"
                             for r in rows) or "no lanes")
         return 0
-    if sub not in ("take", "who", "release"):
-        die2("usage: agent-bus lane take <name> [--force --why T] | who <name> [--json] | release <name> | list [--json]")
+    if sub not in ("take", "who", "release", "start"):
+        die2("usage: agent-bus lane take <name> [--force --why T] | who <name> [--json] | release <name> | "
+             "start <name> [--json] | list [--json]")
     if name not in lanes:
         die2(f"agent-bus: no lane `{name}`. Known lanes: {', '.join(sorted(lanes)) or 'none'}.")
     if sub == "who":
@@ -3158,6 +3200,19 @@ def lane_cli(c, args, pos):
         else:
             print(f"lane {name}: " + (lane_holder_text(h) if h else "nobody holds it"))
         return 0 if h else 3
+    if sub == "start":
+        if bus_role() == "client":  # the undo of a failed start needs the same link as the start
+            die2(f"agent-bus: lane start runs on the server only (ssh {SERVER_HOST} agent-bus lane start {name}). Nothing started.")
+        start = lanes[name].get("start")
+        if not (isinstance(start, dict) and isinstance(start.get("prompt"), str) and start["prompt"].strip()
+                and start.get("tier") in ("build", TIER_ROUTINE)):
+            die2(f"agent-bus: lane {name} has no `start` with a prompt and a tier (build|routine) in lanes.json. Nothing started.")
+        sid, started, err = lane_start(c, name, start)
+        if not sid:
+            print(f"agent-bus: lane {name}: the session did not start ({' '.join(err.split())}).", file=sys.stderr)
+            return 1
+        print(json.dumps({"session": sid, "started": started}) if "--json" in args else sid)  # a contract: other apps read it
+        return 0
     given = flag(args, "--session")
     sid = lane_session(c, given) if given else caller_session(c)
     if not sid:
@@ -15714,7 +15769,7 @@ def main():
         if sub in (["on"], ["off"], ["status"], []):
             sys.exit(starter_remote_cli(sys.argv[1:]))
     if sys.argv[1] in ("claim", "release", "settle", "notmine") and positional(sys.argv[2:])[:1] == ["lane"]:
-        die2("agent-bus: a lane has its own commands: agent-bus lane take|who|release <name>")  # one holder, never `also`
+        die2("agent-bus: a lane has its own commands: agent-bus lane take|who|release|start <name>")  # one holder, never `also`
     try:
         if bus_role() == "client":
             client_cli(sys.argv[1:])

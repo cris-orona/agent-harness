@@ -2,7 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _isolate  # noqa: F401,E402
-import json, subprocess, tempfile, time, unittest
+import contextlib, io, json, subprocess, tempfile, time, unittest
 from pathlib import Path
 from unittest import mock
 from test_agent_bus_items import A, B, C, PATH, Base, bus
@@ -151,9 +151,96 @@ class LaneTest(LaneBase):
         self.assertEqual(self.cli('note', A).stdout, 'later note\n')
 
     def test_offline_is_exit_4(self):
-        for a in (('who', 'page', '--json'), ('take', 'page', '--session', A), ('list',)):
+        for a in (('who', 'page', '--json'), ('take', 'page', '--session', A), ('list',), ('start', 'page', '--json')):
             r = self.offline('lane', *a)
             self.assertEqual((r.returncode, r.stdout), (4, ''), a)
+
+
+class StartTest(LaneBase):
+    """`lane start`. The spawn is a stub and ssh() fails the test: no tmux, no claude."""
+    START = {'prompt': 'Load the skill.', 'tier': 'build', 'pin': 'boss'}
+
+    def setUp(self):
+        super().setUp()
+        Path(self.tmp.name, 'lanes.json').write_text(json.dumps({'page': dict(LANE, start=self.START), 'plain': LANE}))
+        self.spawns, self.result, self.during = [], (True, 'tmux'), None
+
+        def spawn(c, new, text, cwd, tier=None):
+            self.spawns.append((new, text, tier))
+            if self.during:
+                self.during()
+            if isinstance(self.result, Exception):
+                raise self.result
+            return self.result
+        for p in (mock.patch.object(bus, 'starter_spawn', spawn),
+                  mock.patch.object(bus, 'ssh', side_effect=AssertionError('a real ssh or tmux'))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def start(self, *a, code=0):
+        out, self.err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(self.err), self.assertRaises(SystemExit) as e:
+            bus.cli(['lane', 'start', *a])
+        self.assertEqual(e.exception.code, code, self.err.getvalue())
+        return out.getvalue()
+
+    def pins(self):
+        return [tuple(r) for r in self.c.execute('SELECT session_id, label FROM session_pins')]
+
+    def test_a_live_or_parked_holder_is_the_answer(self):
+        self.cli('lane', 'take', 'page', '--session', A)
+        self.assertEqual(json.loads(self.start('page', '--json')), {'session': A, 'started': False})
+        self.sql('UPDATE sessions SET parked_at=?, ended_at=? WHERE session_id=?', bus.now(), bus.now(), A)
+        self.assertEqual(self.start('page'), A + '\n')
+        self.assertEqual((self.spawns, self.pins()), ([], []))
+
+    def test_nobody_starts_one_session(self):
+        self.cli('lane', 'take', 'page', '--session', A)
+        self.sql('UPDATE sessions SET ended_at=? WHERE session_id=?', bus.now(), A)  # its claim stays open
+        d = json.loads(self.start('page', '--json'))
+        new = d['session']
+        self.assertEqual(d, {'session': new, 'started': True})
+        self.assertEqual(self.spawns, [(new, 'Load the skill.', 'build')])
+        row = self.c.execute('SELECT * FROM sessions WHERE session_id=?', (new,)).fetchone()
+        self.assertEqual((row['host'], row['tmux'], row['ended_at']), ('server', 'task-w' + new[:8], None))
+        self.assertEqual(self.holder()['session_id'], new)
+        self.assertEqual(self.pins(), [(new, 'boss')])
+        self.cli('lane', 'take', 'page', '--session', new)  # the skill takes it again
+        self.assertEqual(self.c.execute("SELECT COUNT(*) FROM claims WHERE kind='lane' AND released_at IS NULL").fetchone()[0], 1)
+
+    def test_two_calls_start_one_session(self):
+        inside = []
+        self.during = lambda: inside.append(json.loads(self.start('page', '--json')))  # a call while the first one spawns
+        first = json.loads(self.start('page', '--json'))['session']
+        self.assertEqual(json.loads(self.start('page', '--json')), {'session': first, 'started': False})
+        self.assertEqual(inside, [{'session': first, 'started': False}])
+        self.assertEqual(len(self.spawns), 1)
+
+    def test_failed_spawn_frees_the_lane(self):
+        for self.result in ((False, 'tmux\nfailed'), OSError('no ssh')):
+            self.assertEqual(self.start('page', '--json', code=1), '')
+            self.assertEqual(self.err.getvalue().count('\n'), 1)
+            new = self.spawns[-1][0]
+            self.assertIsNone(self.holder())
+            self.assertTrue(self.c.execute('SELECT ended_at FROM sessions WHERE session_id=?', (new,)).fetchone()[0])
+            self.assertEqual(self.c.execute("SELECT COUNT(*) FROM claims WHERE released_at IS NULL").fetchone()[0], 0)
+            self.assertEqual(self.c.execute("SELECT session_id FROM events WHERE type='lane-start-fail' ORDER BY rowid DESC").fetchone()[0], new)
+        self.assertEqual(self.pins(), [])
+        self.result = (True, 'tmux')
+        self.assertTrue(json.loads(self.start('page', '--json'))['started'])
+
+    def test_no_start_or_no_lane_is_exit_2(self):
+        self.start('plain', code=2)
+        self.assertIn('no `start`', self.err.getvalue())
+        err = io.StringIO()  # lane_cli itself: cli() as the laptop would open a real link to the server
+        with mock.patch.object(bus, 'bus_role', return_value='client'), contextlib.redirect_stderr(err), \
+                self.assertRaises(SystemExit) as e:
+            bus.lane_cli(self.c, ['start', 'page'], ['start', 'page'])
+        self.assertEqual(e.exception.code, 2)
+        self.assertIn('the server only', err.getvalue())
+        self.start('nope', code=2)
+        self.assertIn('Known lanes', self.err.getvalue())
+        self.assertEqual(self.spawns, [])
 
 
 class StateTest(LaneBase):
