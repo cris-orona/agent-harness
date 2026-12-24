@@ -92,6 +92,64 @@ class LaneTest(LaneBase):
         self.assertEqual(self.holder()['session_id'], new)
         self.assertEqual(bus.state_slugs(self.c, new), ['demo'])
 
+    def start(self, s, src):
+        bus.hook(json.dumps({'session_id': s, 'hook_event_name': 'SessionStart', 'cwd': self.tmp.name, 'source': src}),
+                 host='server', tmux='t1', c=self.c)
+
+    def test_compact_moves_no_lane(self):
+        """A holds the lane and ends; B starts in the same tmux and compacts: B gets nothing."""
+        for src in ('startup', 'compact'):
+            self.start(C, 'startup')
+            self.cli('lane', 'take', 'page', '--session', C)
+            self.sql("INSERT INTO claims(kind, key, session_id, role, at) VALUES('initiative', 'demo', ?, 'primary', ?)", C, bus.now())
+            self.sql('UPDATE sessions SET ended_at=? WHERE session_id=?', bus.now(), C)
+            new = 'e' * 8 + C[8:]
+            self.start(new, 'startup')
+            self.start(new, src)
+            self.assertIsNone(self.holder(), src)
+            self.assertEqual(bus.state_slugs(self.c, new), [], src)
+            self.sql('DELETE FROM claims')
+
+    def test_short_session_id_is_stored_in_full(self):
+        self.cli('lane', 'take', 'page', '--session', A[:8])
+        self.assertEqual(self.c.execute("SELECT session_id FROM claims WHERE kind='lane'").fetchone()[0], A)
+        self.cli('lane', 'release', 'page', '--session', A[:8])
+        with self.c:
+            bus.touch(self.c, A[:-1] + '7')
+        for bad, text in ((A[:8], '2 live sessions'), (C, 'no live session'), (A[:4], 'no live session')):
+            self.assertIn(text, self.cli('lane', 'take', 'page', '--session', bad, code=2).stderr)
+        self.sql('UPDATE sessions SET ended_at=? WHERE session_id=?', bus.now(), A[:-1] + '7')
+        self.cli('lane', 'take', 'page', '--session', A[:8])  # one of the two ended
+        self.assertEqual(self.holder()['session_id'], A)
+
+    def test_release_only_closes_the_callers_claim(self):
+        self.cli('lane', 'take', 'page', '--session', A)
+        q = "SELECT COUNT(*) FROM claims WHERE kind='lane' AND released_at IS NULL"
+        self.sql("INSERT INTO claims(kind, key, session_id, role, at) VALUES('lane', 'page', ?, 'also', '2026-01-01T00:00:00Z')", B)
+        self.assertEqual(bus.lane_release(self.c, 'page', B)[0], 2)
+        self.assertEqual(self.c.execute(q).fetchone()[0], 2)
+        self.assertEqual(bus.lane_release(self.c, 'page', A)[0], 0)
+        self.assertEqual(self.holder()['session_id'], B)  # its claim was not touched
+
+    def test_force_does_not_wake_a_parked_holder(self):
+        self.cli('lane', 'take', 'page', '--session', A)
+        with self.c:
+            bus.event(self.c, A, 'park', {'note': 'my own note', 'waits': []})
+        self.sql('UPDATE sessions SET parked_at=?, ended_at=? WHERE session_id=?', bus.now(), bus.now(), A)
+        out = self.cli('lane', 'take', 'page', '--force', '--why', 'A sleeps', '--session', B).stdout
+        self.assertIn('not awake', out)
+        self.assertEqual(self.holder()['session_id'], B)
+        for t in ('deliveries', 'waits'):  # nothing that resumes A
+            self.assertEqual(self.c.execute(f'SELECT COUNT(*) FROM {t}').fetchone()[0], 0)
+        note = self.cli('note', A).stdout
+        self.assertLess(note.index('my own note'), note.index('A sleeps'))
+        with self.c:
+            bus.event(self.c, A, 'park', {'note': 'automatic', 'auto_note': True})
+        self.assertIn('A sleeps', self.cli('note', A).stdout)  # a fresh wake wrote its automatic note after it
+        with self.c:
+            bus.event(self.c, A, 'park', {'note': 'later note', 'waits': []})
+        self.assertEqual(self.cli('note', A).stdout, 'later note\n')
+
     def test_offline_is_exit_4(self):
         for a in (('who', 'page', '--json'), ('take', 'page', '--session', A), ('list',)):
             r = self.offline('lane', *a)
@@ -156,10 +214,54 @@ class StateTest(LaneBase):
         f.write_text('x' * 8001)
         self.assertIn('8000', self.cli('initiative', 'state', 'demo', '--set-file', str(f), code=2).stderr)
         f.write_text('x' * 8000)
-        self.cli('initiative', 'state', 'demo', '--set-file', str(f))
+        self.cli('initiative', 'join', 'demo', '--session', A)
+        self.cli('initiative', 'state', 'demo', '--set-file', str(f), '--session', A)
         self.cli('initiative', 'state', 'nope', '--set-file', str(f), code=2)
         self.cli('initiative', 'state', 'nope', code=2)
         self.assertEqual(len(self.cli('initiative', 'state', 'demo', '--max-chars', '1000').stdout.strip()), 1000)
+
+    def test_set_file_needs_the_initiative_or_its_lane(self):
+        f = Path(self.tmp.name, 'p.md')
+        f.write_text('words')
+        put = ('initiative', 'state', 'demo', '--set-file', str(f), '--session')
+        self.assertIn('Not stored', self.cli(*put, B, code=2).stderr)
+        self.assertIsNone(self.c.execute('SELECT 1 FROM initiative_state').fetchone())
+        self.cli('lane', 'take', 'page', '--session', B)
+        self.cli(*put, B)
+        self.cli(*put, A, '--force', code=2)  # no reason
+        self.cli(*put, A, '--force', '--why', 'the map moved')
+        self.assertEqual(self.c.execute('SELECT forced_why FROM initiative_state').fetchone()[0], 'the map moved')
+        self.assertIn('not of this initiative: the map moved', self.cli('initiative', 'state', 'demo').stdout)
+        self.cli(*put, B)
+        self.assertNotIn('the map moved', self.cli('initiative', 'state', 'demo').stdout)
+
+    def test_no_control_characters_on_the_page(self):
+        self.sql("INSERT INTO initiative_notes(slug, at, session_id, text) VALUES('demo', ?, ?, ?)", bus.now(), A, 'no\x1b[31mte\x00 x')
+        self.sql("INSERT INTO initiative_state(slug, text, source, set_at, set_by) VALUES('demo', ?, ?, ?, ?)",
+                 'one\n\ttwo\x1b]0;t\x07\r', 'so\x1burce', bus.now(), A)
+        self.sql("UPDATE initiatives SET title='De\x1bmo'")
+        for t in (self.cli('initiative', 'state', 'demo').stdout, self.cache.read_text(),
+                  json.dumps(self.js('initiative', 'state', 'demo', '--json'), ensure_ascii=False)):
+            self.assertEqual([ch for ch in t if ord(ch) < 32 and ch not in '\n\t'], [])
+            self.assertNotIn('\\u00', t)
+        self.assertIn('one\n\ttwo', self.cache.read_text())
+
+    def test_cleared_reads_the_old_id_until_its_claims_move(self):
+        self.cli('initiative', 'join', 'demo', '--session', A)
+        self.sql("UPDATE sessions SET pane='p1' WHERE session_id=?", A)
+        with mock.patch.dict(os.environ, HERDR_PANE_ID='p1', AGENT_BUS_ROLE='local'):
+            self.assertIn('State of Demo', self.cli('initiative', 'state', '--session', C, '--cleared').stdout)
+            self.assertEqual(self.cli('initiative', 'state', '--session', C).stdout, '')
+        with mock.patch.dict(os.environ, HERDR_PANE_ID='p2', AGENT_BUS_ROLE='local'):
+            self.assertEqual(self.cli('initiative', 'state', '--session', C, '--cleared').stdout, '')
+
+    def test_reads_keep_the_initiatives_of_the_session(self):
+        known = Path(self.tmp.name, 'state-cache', 'session-' + A)
+        self.cli('initiative', 'join', 'demo', '--session', A)
+        self.assertEqual(known.read_text(), 'demo\n')
+        self.sql('UPDATE claims SET released_at=?', bus.now())
+        self.cli('initiative', 'state', '--session', A)
+        self.assertEqual(known.read_text(), '')
 
     def test_join_prints_the_page(self):
         out = self.cli('initiative', 'join', 'demo', '--session', A).stdout
@@ -222,6 +324,45 @@ class CancelTest(LaneBase):
         rows = {r['key']: r for r in self.c.execute('SELECT * FROM waits')}
         self.assertTrue(rows[f'deliver-{did}']['cancelled_at'])
         self.assertEqual((rows['card1']['met_at'], rows['card1']['cancelled_at']), (None, None))  # it waits again
+
+    def deliver(self, wait='polar:000000000009'):
+        """A message for A that the bus holds (nothing is resumed)."""
+        with mock.patch.object(bus, 'wake', return_value=[]), mock.patch.object(bus, 'can_wake', return_value=False):
+            bus.deliver(self.c, A, f'hello {time.time()}', wait=wait, sender=B)
+        return self.c.execute('SELECT MAX(id) FROM deliveries').fetchone()[0]
+
+    def state(self):
+        s = self.c.execute('SELECT parked_at, ended_at FROM sessions WHERE session_id=?', (A,)).fetchone()
+        return tuple(s), [tuple(w) for w in self.c.execute(
+            'SELECT kind, key, met_at, delivery_id FROM waits WHERE cancelled_at IS NULL')]
+
+    def test_cancel_undoes_what_the_message_made(self):
+        old = '2026-12-01T00:00:00Z'
+        for parked, has_wait in ((None, False), (None, True), (old, False), (old, True)):
+            for wait in ('polar:000000000009', None):
+                self.sql('DELETE FROM waits')
+                self.sql('UPDATE sessions SET ended_at=?, parked_at=? WHERE session_id=?', old, parked, A)
+                if has_wait:
+                    self.sql("INSERT INTO waits(session_id, kind, key, created_at) VALUES(?, 'polar', '000000000009', ?)", A, old)
+                before = self.state()
+                did = self.deliver(wait)
+                self.assertTrue(self.state()[0][0])
+                self.assertTrue([w for w in self.state()[1] if w[3] == did and w[2]])
+                self.cli('deliveries', 'cancel', str(did), '--session', B)
+                self.assertEqual(self.state(), before, (parked, has_wait, wait))
+
+    def test_cancel_keeps_the_park_that_another_message_needs(self):
+        self.sql("UPDATE sessions SET ended_at='2026-12-01T00:00:00Z' WHERE session_id=?", A)
+        first = self.deliver('polar:000000000009')
+        with self.c:
+            self.c.execute('UPDATE deliveries SET done_at=? WHERE id=?', (bus.now(), first))
+        second = self.deliver('polar:000000000008')
+        self.sql('UPDATE deliveries SET done_at=NULL WHERE id=?', first)
+        self.cli('deliveries', 'cancel', str(first), '--session', B)
+        self.assertTrue(self.state()[0][0])
+        self.assertEqual([w[1] for w in self.state()[1]], ['000000000008'])
+        self.cli('deliveries', 'cancel', str(second), '--session', B)
+        self.assertEqual(self.state()[1], [])
 
     def test_deliver_records_the_sender(self):
         env = dict(os.environ, CLAUDE_SESSION_ID=B)

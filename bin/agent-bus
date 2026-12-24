@@ -28,7 +28,8 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus initiative state <slug> [--json] [--max-chars 6000] | state --session ID   (one page: lanes, sessions, items,
                                    notes and the project text; --session: the page of each open initiative of that
                                    session. Bus offline: the last copy of this machine, or exit 4)
-  agent-bus initiative state <slug> --set-file <path|-> [--source T]   (store the project text, at most 8000 characters)
+  agent-bus initiative state <slug> --set-file <path|-> [--source T] [--force --why T]   (store the project text, at most
+    8000 characters; a session of the initiative or the holder of one of its lanes)
   agent-bus lane take <name> [--force --why T] | who <name> [--json] | release <name> | list [--json]   (a job for one
                                    session at a time, from lanes.json. take: exit 3 = another live or parked session
                                    holds it; --force tells it. who: exit 3 = nobody, 4 = the bus cannot be read)
@@ -444,7 +445,8 @@ CREATE TABLE IF NOT EXISTS initiatives(slug TEXT PRIMARY KEY, title TEXT, pmo TE
   progress_total INTEGER, progress_at TEXT, progress_by TEXT);
 CREATE TABLE IF NOT EXISTS initiative_notes(id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT, at TEXT, session_id TEXT,
   text TEXT);
-CREATE TABLE IF NOT EXISTS initiative_state(slug TEXT PRIMARY KEY, text TEXT, source TEXT, set_at TEXT, set_by TEXT);
+CREATE TABLE IF NOT EXISTS initiative_state(slug TEXT PRIMARY KEY, text TEXT, source TEXT, set_at TEXT, set_by TEXT,
+  forced_why TEXT);
 CREATE TABLE IF NOT EXISTS followups(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, kind TEXT, key TEXT,
   label TEXT, phrase TEXT, text TEXT, card TEXT, title TEXT, by TEXT, created_at TEXT, met_at TEXT,
   delivered_at TEXT, delivered_to TEXT, delivery_id INTEGER, cancelled_at TEXT, cancelled_by TEXT);
@@ -578,7 +580,7 @@ def connect():
                        ("deliveries", "channel TEXT"), ("deliveries", "kind TEXT"),
                        ("deliveries", "retargeted_at TEXT"), ("deliveries", "now_card TEXT"),
                        ("deliveries", "now_at TEXT"), ("deliveries", "now_tried_at TEXT"),
-                       ("deliveries", "sender_sid TEXT"),
+                       ("deliveries", "sender_sid TEXT"), ("deliveries", "made TEXT"),
                        ("sessions", "stage TEXT"),
                        ("sessions", "last_prompt_at TEXT"),
                        ("initiatives", "progress_done INTEGER"), ("initiatives", "progress_doing INTEGER"),
@@ -2099,20 +2101,25 @@ def pin_follow(c, old, new):
     return row["label"]
 
 
-def pin_successor(c, sid):
+def pin_successor(c, sid, compact=True):
     """The last session after `sid`: handoff_from chain (handoff, fresh wake, stuck-successor) and a /clear
-    (event cleared-into, which sets no handoff_from). `sid` itself when none. At most 10 steps."""
+    (event cleared-into, which sets no handoff_from). `sid` itself when none. At most 10 steps.
+    compact=False: not the cleared-into of a compact, which can name an unrelated session of the same place."""
     seen = {sid}
     for _ in range(10):
         row = c.execute("SELECT session_id FROM sessions WHERE handoff_from=? ORDER BY started_at DESC LIMIT 1", (sid,)).fetchone()
         nxt = row["session_id"] if row else None
         if not nxt:
-            e = c.execute("SELECT data FROM events WHERE session_id=? AND type='cleared-into' ORDER BY at DESC LIMIT 1",
-                          (sid,)).fetchone()
-            try:
-                nxt = (json.loads(e["data"]) or {}).get("to") if e else None
-            except (TypeError, ValueError, AttributeError):
-                nxt = None
+            for e in c.execute("SELECT data FROM events WHERE session_id=? AND type='cleared-into' ORDER BY at DESC",
+                               (sid,)).fetchall():
+                try:
+                    d = json.loads(e["data"]) or {}
+                    if not compact and d.get("source") == "compact":
+                        continue
+                    nxt = d.get("to")
+                except (TypeError, ValueError, AttributeError):
+                    nxt = None
+                break
         if not nxt or nxt in seen:
             break
         seen.add(nxt)
@@ -2161,13 +2168,8 @@ def pin_sweep(c):
     return len(plan)
 
 
-def move_cleared(c, sid, p, host, place, t):
-    """A /clear (or compact) gives the same Claude process a new session id. The old id's open waits and pending
-    deliveries (and open followups) belong to the process, not to the old conversation: move them to the new id in the same tmux or pane,
-    and close the old row with no park. Without this, a met wait or a deliver to the old id resumes the old
-    conversation as a second copy next to the live one."""
-    if p.get("source") not in ("clear", "compact") or not place:
-        return None
+def cleared_old(c, sid, host, place, t):
+    """The session id that a /clear (or compact) at `place` replaced with `sid`, or None."""
     col = "tmux" if host else "pane"
     try:
         base = datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ")
@@ -2177,9 +2179,19 @@ def move_cleared(c, sid, p, host, place, t):
     old = c.execute(f"""SELECT session_id FROM sessions WHERE {col}=? AND session_id!=? AND COALESCE(host,'local')=?
                         AND (ended_at IS NULL OR ended_at>=?) AND last_seen>=? ORDER BY last_seen DESC LIMIT 1""",
                     (place, sid, host or "local", since, since)).fetchone()
-    if not old:
+    return old["session_id"] if old else None
+
+
+def move_cleared(c, sid, p, host, place, t):
+    """A /clear (or compact) gives the same Claude process a new session id. The old id's open waits and pending
+    deliveries (and open followups) belong to the process, not to the old conversation: move them to the new id in the same tmux or pane,
+    and close the old row with no park. Without this, a met wait or a deliver to the old id resumes the old
+    conversation as a second copy next to the live one."""
+    if p.get("source") not in ("clear", "compact") or not place:
         return None
-    o = old["session_id"]
+    o = cleared_old(c, sid, host, place, t)
+    if not o:
+        return None
     w = c.execute("UPDATE waits SET session_id=?, waking_at=NULL WHERE session_id=? AND woken_at IS NULL "
                   "AND cancelled_at IS NULL", (sid, o)).rowcount
     d = c.execute("UPDATE deliveries SET session_id=? WHERE session_id=? AND done_at IS NULL", (sid, o)).rowcount
@@ -2187,7 +2199,9 @@ def move_cleared(c, sid, p, host, place, t):
                   (sid, o)).rowcount
     overlap_move(c, o, sid)
     item_holder_move(c, o, sid)
-    c.execute("UPDATE claims SET session_id=? WHERE session_id=? AND kind IN ('lane', 'initiative') AND released_at IS NULL", (sid, o))
+    if p["source"] == "clear":  # not on compact: `o` can be another session that ended here a moment ago
+        c.execute("UPDATE claims SET session_id=? WHERE session_id=? AND kind IN ('lane', 'initiative') AND released_at IS NULL",
+                  (sid, o))
     pin_follow(c, o, sid)  # no tab rename: a /clear keeps the Herdr tab and its label (same pane)
     c.execute("UPDATE sessions SET ended_at=COALESCE(ended_at, ?), parked_at=NULL WHERE session_id=?", (t, o))
     event(c, o, "cleared-into", {"to": sid, "place": place, "waits": w, "deliveries": d, "followups": f,
@@ -3030,16 +3044,16 @@ def lanes_config():
 
 
 def lane_holder(c, name):
-    """{session_id, title, host, since, parked} of the lane's holder, or None. Live and parked sessions count; an ended
+    """{session_id, title, host, since, parked, claim_sid} of the lane's holder, or None (claim_sid: the id on the claim). Live and parked sessions count; an ended
     one gives the lane to its living successor, and with none it does not count (its claim stays: a resume has it again)."""
     for cl in c.execute("SELECT session_id, at FROM claims WHERE kind='lane' AND key=? AND released_at IS NULL "
                         "ORDER BY (role='primary') DESC, at DESC", (name,)).fetchall():
-        for sid in dict.fromkeys((cl["session_id"], pin_successor(c, cl["session_id"]))):
+        for sid in dict.fromkeys((cl["session_id"], pin_successor(c, cl["session_id"], compact=False))):
             s = c.execute("SELECT session_id, title, host, parked_at, ended_at, last_seen FROM sessions WHERE session_id=?",
                           (sid,)).fetchone()
             if session_alive(s):
                 return {"session_id": sid, "title": s["title"] or "", "host": s["host"] or "local", "since": cl["at"],
-                        "parked": bool(s["parked_at"])}
+                        "parked": bool(s["parked_at"]), "claim_sid": cl["session_id"]}
     return None
 
 
@@ -3064,6 +3078,52 @@ def lane_take(c, name, sid, force=False, why=""):
         if other:
             event(c, sid, "lane-forced", {"lane": name, "from": other["session_id"], "why": why})
     return 0, f"ok: you hold lane {name}", other
+
+
+def lane_release(c, name, sid):
+    """Returns (exit code, message)."""
+    with c:
+        c.execute("UPDATE claims SET at=at WHERE kind='lane' AND key=?", (name,))  # the write lock, as in lane_take
+        h = lane_holder(c, name)
+        if not h or h["session_id"] != sid:
+            return 2, (f"agent-bus: you do not hold lane {name}. " + (f"Holder: {lane_holder_text(h)}." if h else "Nobody holds it."))
+        c.execute("UPDATE claims SET released_at=? WHERE kind='lane' AND key=? AND session_id=? AND released_at IS NULL",
+                  (now(), name, h["claim_sid"]))
+    return 0, "ok"
+
+
+def lane_session(c, text):
+    """The full id of the one live (or parked) session that `text` names: a full id or 6 or more of its first characters.
+    The guard compares full ids, so a short id must never be stored."""
+    text = text.strip().lower()
+    rows = c.execute("SELECT session_id, parked_at, ended_at, last_seen FROM sessions WHERE substr(session_id, 1, ?)=?",
+                     (len(text), text)).fetchall() if len(text) >= 6 else []
+    ids = [x["session_id"] for x in rows if session_alive(x)]
+    if len(ids) != 1:
+        die2(f"agent-bus: --session {text}: " + (f"{len(ids)} live sessions match ({', '.join(ids[:6])})." if ids else
+                                                 "no live session matches.") + " Use the full session id.")
+    return ids[0]
+
+
+def lane_tell(c, name, old, sid, text):
+    """Tell the old holder that the lane is gone. A live one gets a message. A parked one is not woken for it: the text
+    goes after its park note (`agent-bus note`), which it reads at its next wake. Returns the outcome line."""
+    if not old["parked"]:
+        out = deliver(c, old["session_id"], text, source="lane", live_only=True, sender=sid)
+        if not out.startswith("not delivered"):
+            return out
+    with c:
+        event(c, old["session_id"], "lane-taken", {"lane": name, "by": sid, "text": text})
+    return "not awake; it reads this in its bus note at its next wake"
+
+
+def lane_notes(c, sid):
+    """Texts of lane_tell since the session's last own park note (the bus's automatic note is not its own)."""
+    row = c.execute("SELECT MAX(rowid) AS n FROM events WHERE session_id=? AND type='park' AND "
+                    "data NOT LIKE '%\"auto_note\": true%'", (sid,)).fetchone()
+    return [json.loads(e["data"]).get("text") or "" for e in c.execute(
+        "SELECT data FROM events WHERE session_id=? AND type='lane-taken' AND rowid>? ORDER BY rowid",
+        (sid, (row["n"] if row else None) or 0)).fetchall()]
 
 
 def lane_cli(c, args, pos):
@@ -3091,17 +3151,14 @@ def lane_cli(c, args, pos):
         else:
             print(f"lane {name}: " + (lane_holder_text(h) if h else "nobody holds it"))
         return 0 if h else 3
-    sid = flag(args, "--session") or caller_session(c)
+    given = flag(args, "--session")
+    sid = lane_session(c, given) if given else caller_session(c)
     if not sid:
         die2("agent-bus: no session id (use --session or CLAUDE_SESSION_ID)")
     if sub == "release":
-        h = lane_holder(c, name)
-        if not h or h["session_id"] != sid:
-            die2(f"agent-bus: you do not hold lane {name}. " + (f"Holder: {lane_holder_text(h)}." if h else "Nobody holds it."))
-        with c:
-            c.execute("UPDATE claims SET released_at=? WHERE kind='lane' AND key=? AND released_at IS NULL", (now(), name))
-        print("ok")
-        return 0
+        code, msg = lane_release(c, name, sid)
+        print(msg, file=sys.stderr if code else sys.stdout)
+        return code
     why = (flag(args, "--why") or "").strip()
     if "--force" in args and not why:
         die2("agent-bus: lane take --force needs --why \"<reason>\"; the old holder reads it.")
@@ -3111,7 +3168,7 @@ def lane_cli(c, args, pos):
         text = (f"Session {sid[:8]} took lane {name} from you: {why}. You are no longer {lanes[name].get('what') or 'its holder'}. "
                 f"Do not do that work now. Send your changes to {sid[:8]}.")
         try:
-            print(f"told {old['session_id'][:8]}: {deliver(c, old['session_id'], text, source='lane', sender=sid)}")
+            print(f"told {old['session_id'][:8]}: {lane_tell(c, name, old, sid, text)}")
         except (BusOffline, sqlite3.Error) as e:  # the lane moved already
             print(f"agent-bus: the lane is yours, but the message to {old['session_id'][:8]} failed ({e}).", file=sys.stderr)
     return code
@@ -3125,6 +3182,16 @@ STATE_CAP = 6000
 STATE_PROJECT_MAX = 8000
 STATE_STALE_S = 86400
 SLUG_RE = r"[a-z0-9][a-z0-9-]{1,40}"
+
+
+def printable(x):
+    """`x` (a text, or lists and dicts of them) with no control or format characters but newline and tab."""
+    import unicodedata
+    if isinstance(x, str):
+        return "".join(ch for ch in x if ch in "\n\t" or unicodedata.category(ch)[0] != "C")
+    if isinstance(x, dict):
+        return {k: printable(v) for k, v in x.items()}
+    return [printable(v) for v in x] if isinstance(x, list) else x
 
 
 def state_data(c, slug):
@@ -3158,11 +3225,11 @@ def state_data(c, slug):
     d["notes"] = [dict(n) for n in c.execute("SELECT at, session_id, text FROM initiative_notes WHERE slug=? "
                                              "ORDER BY id DESC LIMIT 3", (slug,))]
     try:
-        p = c.execute("SELECT text, source, set_at, set_by FROM initiative_state WHERE slug=?", (slug,)).fetchone()
+        p = c.execute("SELECT text, source, set_at, set_by, forced_why FROM initiative_state WHERE slug=?", (slug,)).fetchone()
     except sqlite3.Error:  # an older server has no state table
         p = None
     d["project"] = dict(p, stale=older_than(p["set_at"], STATE_STALE_S)) if p else None
-    return d
+    return printable(d)
 
 
 def state_render(d, note_chars=300, free=None, project=None, lines_max=None):
@@ -3195,7 +3262,8 @@ def state_render(d, note_chars=300, free=None, project=None, lines_max=None):
         if project is not None and len(text) > project:
             text = text[:project].rstrip() + f"\n… (cut; the whole text: {cmd} --max-chars 16000)"
         out += ["", f"From the project ({flat(p['source'], 80) or 'no source'}, set {p['set_at'][:16].replace('T', ' ')} UTC by "
-                    f"{(p['set_by'] or 'unknown')[:8]})" + (" (older than 24 h, may be stale)" if p["stale"] else ""), text]
+                    f"{(p['set_by'] or 'unknown')[:8]}" + (f", not of this initiative: {flat(p['forced_why'], 160)}" if p.get("forced_why") else "")
+                    + ")" + (" (older than 24 h, may be stale)" if p["stale"] else ""), text]
     return "\n".join(out)
 
 
@@ -3231,6 +3299,24 @@ def state_cache_write(d):
         pass
 
 
+def state_known_write(sid, slugs):
+    """Keep which initiatives a session has, in state-cache/session-<id>: with the bus away, initiative-state-hook prints
+    their copies. Files older than 30 days go."""
+    try:
+        folder = os.path.dirname(state_cache("x"))
+        os.makedirs(folder, exist_ok=True)
+        p = os.path.join(folder, "session-" + re.sub(r"[^\w-]", "", sid))
+        tmp = f"{p}.{os.getpid()}.tmp"
+        with open(tmp, "w") as fh:
+            fh.write("".join(x + "\n" for x in slugs))
+        os.replace(tmp, p)
+        for e in os.scandir(folder):
+            if e.name.startswith("session-") and time.time() - e.stat().st_mtime > 30 * 86400:
+                os.unlink(e.path)
+    except OSError:
+        pass
+
+
 def state_slugs(c, sid):
     """The open initiatives of a session that starts. A fresh wake moves the claims only after the start is confirmed:
     until then the new id has none, and those of the parked session count."""
@@ -3244,7 +3330,17 @@ def state_slugs(c, sid):
     return out
 
 
-def state_set(c, slug, path, source, sid):
+def state_writer(c, slug, sid):
+    """True when `sid` may set the project text: it has an open claim on the initiative, or holds one of its lanes."""
+    if not sid:
+        return False
+    if c.execute("SELECT 1 FROM claims WHERE kind='initiative' AND key=? AND session_id=? AND released_at IS NULL", (slug, sid)).fetchone():
+        return True
+    held = (lane_holder(c, n) for n, l in lanes_config().items() if l.get("initiative") == slug)
+    return any(h and h["session_id"] == sid for h in held)
+
+
+def state_set(c, slug, path, source, sid, force=False, why=""):
     try:
         text = (sys.stdin.read() if path == "-" else open(os.path.expanduser(path)).read()).strip()
     except (OSError, UnicodeDecodeError) as e:
@@ -3255,10 +3351,15 @@ def state_set(c, slug, path, source, sid):
         die2(f"agent-bus: the state text has {len(text)} characters; the limit is {STATE_PROJECT_MAX}. Make it shorter.")
     if not c.execute("SELECT 1 FROM initiatives WHERE slug=?", (slug,)).fetchone():
         die2(f"agent-bus: no initiative `{slug}`. List them with `agent-bus initiatives`.")
+    ok = state_writer(c, slug, sid)
+    if not ok and not force:
+        die2(f"agent-bus: session {(sid or 'unknown')[:8]} is not in initiative {slug} and holds none of its lanes. Not stored. "
+             f"Run `agent-bus initiative join {slug}` if you work on it, or use --force --why \"<reason>\".")
     with c:
-        c.execute("INSERT INTO initiative_state(slug, text, source, set_at, set_by) VALUES(?,?,?,?,?) ON CONFLICT(slug) DO UPDATE "
-                  "SET text=excluded.text, source=excluded.source, set_at=excluded.set_at, set_by=excluded.set_by",
-                  (slug, text, (source or "").strip()[:200], now(), sid or ""))
+        c.execute("INSERT INTO initiative_state(slug, text, source, set_at, set_by, forced_why) VALUES(?,?,?,?,?,?) ON CONFLICT(slug) "
+                  "DO UPDATE SET text=excluded.text, source=excluded.source, set_at=excluded.set_at, set_by=excluded.set_by, "
+                  "forced_why=excluded.forced_why",
+                  (slug, text, (source or "").strip()[:200], now(), sid or "", None if ok else why[:500]))
 
 
 def state_cli(c, args, slug):
@@ -3266,14 +3367,30 @@ def state_cli(c, args, slug):
     if "--set-file" in args or path is not None:
         if not path:
             die2("agent-bus: --set-file needs <path|->.")
-        state_set(c, slug, path, flag(args, "--source") or ("" if path == "-" else os.path.basename(path)), my_session(flag(args, "--session")))
+        why = (flag(args, "--why") or "").strip()
+        if "--force" in args and not why:
+            die2("agent-bus: --set-file --force needs --why \"<reason>\"; the page shows it.")
+        given = flag(args, "--session")
+        state_set(c, slug, path, flag(args, "--source") or ("" if path == "-" else os.path.basename(path)),
+                  resolve_session(c, given) if given else caller_session(c), "--force" in args, why)
         print("ok")
         return
     raw = flag(args, "--max-chars")
     if raw is not None and not (raw.isdigit() and int(raw) >= 500):
         die2("agent-bus: --max-chars takes a number, 500 or more.")
     cap = int(raw or STATE_CAP)
-    slugs = [slug] if slug else state_slugs(c, need_session(args))
+    if slug:
+        slugs = [slug]
+    else:
+        sid = need_session(args)
+        slugs = state_slugs(c, sid)
+        if not slugs and "--cleared" in args:
+            # A /clear: the bus hook of the same start moves the claims, beside this read. Until then they are on the old id.
+            host = SERVER_LABEL if bus_role() == "server" else None
+            place = tmux_name() if host else os.environ.get("HERDR_PANE_ID", "")
+            old = cleared_old(c, sid, host, place, now()) if place else None
+            slugs = state_slugs(c, old) if old else []
+        state_known_write(sid, slugs)
     pages = [d for d in (state_data(c, s) for s in slugs) if d]
     if slug and not pages:
         die2(f"agent-bus: no initiative `{slug}`. List them with `agent-bus initiatives`.")
@@ -3334,11 +3451,19 @@ def cancel_delivery(c, did, me, force=False, why=""):
             return 3, f"agent-bus: delivery {did} is being delivered now. Look at `agent-bus deliveries` in a minute."
         outcome = f"cancelled by its sender {me[:8]}" if mine else f"cancelled by {(me or 'unknown')[:8]} (forced): {why}"
         c.execute("UPDATE deliveries SET done_at=?, lease_at=NULL, outcome=? WHERE id=?", (now(), outcome[:500], did))
-        if w and not w["woken_at"] and not w["cancelled_at"]:
-            if w["kind"] == "task" and w["key"] == f"deliver-{did}":  # made for this message
+        made = delivery_made_read(r)
+        for w in c.execute("SELECT id, kind, key FROM waits WHERE delivery_id=? AND woken_at IS NULL AND cancelled_at IS NULL",
+                           (did,)).fetchall():
+            if w["id"] in made["waits"] or (w["kind"] == "task" and w["key"] == f"deliver-{did}"):  # made for this message
                 c.execute("UPDATE waits SET cancelled_at=? WHERE id=?", (now(), w["id"]))
             else:  # a wait of the session that this message met: it waits again
                 c.execute("UPDATE waits SET met_at=NULL, met_by=NULL, delivery_id=NULL, waking_at=NULL WHERE id=?", (w["id"],))
+        for s_, at in made["parks"]:
+            # This message parked an ended session. It is closed again, unless a newer park took over, or another message
+            # that came after this one still needs the park for its resume.
+            c.execute("""UPDATE sessions SET parked_at=NULL WHERE session_id=? AND parked_at=? AND ended_at IS NOT NULL
+                         AND NOT EXISTS (SELECT 1 FROM waits WHERE session_id=sessions.session_id AND met_at>=?
+                                         AND woken_at IS NULL AND cancelled_at IS NULL)""", (s_, at, r["created_at"]))
         event(c, me or "", "delivery-cancelled", {"delivery": did, "outcome": outcome[:200]})
     return 0, f"{did}: {outcome}"
 
@@ -5104,17 +5229,24 @@ def meet(c, kind, key, summary, sid=None, add=False, resume=False, delivery=None
     rows = c.execute(q, a).fetchall()
     with c:
         if resume and sid:  # a closed session: park it so `wake` resumes it, also when an open wait matches
-            c.execute("UPDATE sessions SET parked_at=? WHERE session_id=? AND ended_at IS NOT NULL AND parked_at IS NULL",
-                      (repark_time(c, sid), sid))
+            t = repark_time(c, sid)
+            if c.execute("UPDATE sessions SET parked_at=? WHERE session_id=? AND ended_at IS NOT NULL AND parked_at IS NULL",
+                         (t, sid)).rowcount and delivery:
+                delivery_made(c, delivery, park=[sid, t])
         if not rows and add and sid:
             s = c.execute("SELECT parked_at FROM sessions WHERE session_id=?", (sid,)).fetchone()
             if s and not s["parked_at"] and resume:
-                c.execute("UPDATE sessions SET parked_at=? WHERE session_id=?", (repark_time(c, sid), sid))
+                t = repark_time(c, sid)
+                c.execute("UPDATE sessions SET parked_at=? WHERE session_id=?", (t, sid))
+                if delivery:
+                    delivery_made(c, delivery, park=[sid, t])
                 s = {"parked_at": True}
             if s and s["parked_at"]:
                 cur = c.execute("INSERT INTO waits(session_id, kind, key, about, created_at, delivery_id) VALUES(?,?,?,?,?,?)",
                                 (sid, kind, key, f"{kind} {key}", now(), delivery))
                 rows = c.execute("SELECT * FROM waits WHERE id=?", (cur.lastrowid,)).fetchall()
+                if delivery:
+                    delivery_made(c, delivery, wait=rows[0]["id"])
         for w in rows:
             mark_met(c, w, {"summary": summary}, delivery)
     return len(rows)
@@ -12256,6 +12388,23 @@ def delivery_add(c, sid, text, ref=None, wait=None, source=None, place=None, liv
     return row["id"], False
 
 
+def delivery_made(c, did, wait=None, park=None):
+    """Note on delivery `did` what it created: a wait (its id), or the park of an ended session ([id, parked_at]).
+    `deliveries cancel` undoes exactly that. In the caller's transaction."""
+    d = delivery_made_read(c.execute("SELECT made FROM deliveries WHERE id=?", (did,)).fetchone())
+    d["waits"] += [wait] if wait else []
+    d["parks"] += [park] if park else []
+    c.execute("UPDATE deliveries SET made=? WHERE id=?", (json.dumps(d), did))
+
+
+def delivery_made_read(row):
+    try:
+        d = json.loads(row["made"] or "{}") if row else {}
+    except ValueError:
+        d = {}
+    return {"waits": d.get("waits") or [], "parks": d.get("parks") or []}
+
+
 def own_wait(c, did):
     """The newest wait that delivery `did` met (waits.delivery_id), or None."""
     return c.execute("SELECT * FROM waits WHERE delivery_id=? ORDER BY id DESC LIMIT 1", (did,)).fetchone()
@@ -12457,7 +12606,9 @@ def _delivery_try(c, d, again=False):
     if s["ended_at"] or s["parked_at"]:
         if w:  # met by an earlier try: no second met wait, only make sure wake sees the session
             with c:
-                c.execute("UPDATE sessions SET parked_at=? WHERE session_id=? AND parked_at IS NULL", (now(), sid))
+                t = now()
+                if c.execute("UPDATE sessions SET parked_at=? WHERE session_id=? AND parked_at IS NULL", (t, sid)).rowcount:
+                    delivery_made(c, did, park=[sid, t])
         else:
             meet(c, kind, key, " ".join((d["text"] or "").split()), sid, add=True, resume=True, delivery=did)
         if not can_wake(host, s):
@@ -14506,6 +14657,7 @@ def cli(argv):
                 try:
                     d = state_data(c, slug)
                     state_cache_write(d)
+                    state_known_write(sid, state_slugs(c, sid))
                     print("\n" + state_text(d))
                 except Exception as e:  # the join is done: a page problem must not fail it
                     print(f"agent-bus: joined, but the state page failed ({e}).", file=sys.stderr)
@@ -14710,7 +14862,7 @@ def cli(argv):
     elif cmd == "note":
         sid = resolve_session(c, pos[0]) if pos else need_session(args)
         row = c.execute("SELECT data FROM events WHERE session_id=? AND type='park' ORDER BY rowid DESC LIMIT 1", (sid,)).fetchone()
-        print(json.loads(row["data"]).get("note", "") if row else "")
+        print("\n\n".join([json.loads(row["data"]).get("note") or "" if row else ""] + lane_notes(c, sid)).strip("\n"))
     elif cmd == "match-slack":
         msgs = []
         for line in sys.stdin:
