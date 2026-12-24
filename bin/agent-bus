@@ -96,7 +96,12 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus move-all [--dry-run] [SESSION...]   (laptop: stage each live laptop session now and ask server to
       take it over at once; one table: session, title, result. The session that runs it goes last and its tab
       closes. A lid close needs no command: server takes over working sessions when the laptop is lost.)
-  agent-bus take-over SESSION   (server: the move-all step for one session)
+  agent-bus take-over [--idle] SESSION   (server: the move-all step for one session; --idle: the step of
+      move-overload, it refuses a session with a prompt newer than its stage)
+  agent-bus move-overload [--dry-run | --on | --off]   (laptop, macOS: run it from cron or launchd every 5 minutes.
+      When the laptop is short of memory on 3 checks in a row, move one idle session to the server, the one with the
+      most memory, at most one every 10 minutes. OFF until `--on`. --dry-run: the signal, and the verdict for each
+      session; no move)
   agent-bus register --session ID [--host server] [--tmux NAME] [--pane P] [--cwd DIR] [--title T]
   agent-bus hook [--host server --tmux NAME --pane P] < hook-json   (Claude hooks; --host: replayed from server)
   --host server marks a session that runs on server (tmux). the task runner replays the server shim calls with it.
@@ -1133,6 +1138,8 @@ def client_cli(argv):
         return
     except BusOffline as e:
         why = str(e)
+    if cmd == "move-overload" and "--dry-run" not in args:
+        overload_log([f"no move: the link to the server failed ({why})"])
     if _CONNECTED and cmd not in QUEUE_CMDS:
         print(f"agent-bus: the link to {SERVER_LABEL} broke during `{cmd}` ({why}). Part of it may be recorded: "
               "check with `agent-bus who` or `agent-bus waits --open` before you try again.", file=sys.stderr)
@@ -4567,13 +4574,13 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
         return handoff_spawn_remote(c, old, new, s, text, ready_timeout, poll, model=model)
     ns = c.execute("SELECT * FROM sessions WHERE session_id=?", (new,)).fetchone()
     if ns is not None and (ns["host"] or "local") != "local":  # an earlier try of this start moved it already
-        return handoff_spawn_remote(c, old, new, ns, prompt(MOVE_NOTE + base), ready_timeout, poll,
+        return handoff_spawn_remote(c, old, new, ns, prompt(move_note(c, new) + base), ready_timeout, poll,
                                     model=model)
     moved, why = move_to_server(c, new, ns, transcript=False, history_sid=old)
     if moved:
         old_tab = session_tab(c, old) if close_old else None
         ok, msg = handoff_spawn_remote(c, old, new, c.execute("SELECT * FROM sessions WHERE session_id=?", (new,)).fetchone(),
-                                       prompt(MOVE_NOTE + base), ready_timeout, poll,
+                                       prompt(move_note(c, new) + base), ready_timeout, poll,
                                        model=model)
         if ok and old_tab:
             schedule_tab_close(old_tab)
@@ -4932,7 +4939,9 @@ def followups_text():
 
 
 def ci_status(repo, n):
-    """'done' when no check is pending, 'pending', or None on error. `gh pr checks` exits 8 while pending."""
+    """'done' when no check is pending, 'pending', or None on error. `gh pr checks` exits 8 while pending. It exits 1
+    for a failed check and also for a repo it cannot see: that is None, so that the wait is not met at once as
+    «done»."""
     env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GH_TOKEN")}
     try:
         r = subprocess.run(["gh", "pr", "checks", str(n), "--repo", f"{GH_ORG}/{repo}"], capture_output=True, text=True, timeout=40, env=env)
@@ -4940,6 +4949,8 @@ def ci_status(repo, n):
         return None
     if r.returncode == 8:
         return "pending"
+    if r.returncode == 1 and "Could not resolve to a Repository" in (r.stderr or ""):
+        return None
     if r.returncode in (0, 1):
         return "done"
     return None
@@ -6244,7 +6255,32 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
     return True, f"{sid} -> {SERVER_LABEL} {name}" + (f" tab {tab}" if tab else " (no laptop tab)")
 
 
-MOVE_ORG = GH_ORG + "/"   # product repos may move to server; personal repos stay on the laptop
+def move_owners(extra):
+    """{GitHub owner: ssh host alias or ""} whose repos may move to the server: GH_ORG, then the entries of `extra`
+    (env AGENT_BUS_MOVE_OWNERS, a comma list of `owner` or `owner=alias`). The alias is the ~/.ssh/config host that the
+    laptop and the server use for the repos of that owner; "" means github.com."""
+    out = {GH_ORG: ""}
+    for item in (extra or "").split(","):
+        owner, _, alias = (x.strip() for x in item.partition("="))
+        if re.fullmatch(r"[\w.-]+", owner) and re.fullmatch(r"(?:[A-Za-z0-9][\w.-]*)?", alias):
+            out[owner] = alias
+    return out
+
+
+MOVE_OWNERS = move_owners(os.environ.get("AGENT_BUS_MOVE_OWNERS"))
+# A folder in ~ that is mostly loose folders, not repos (env AGENT_BUS_LOOSE_ROOT, default "personal"). A session that
+# used a file of it that is in no repo stays on the laptop.
+LOOSE_ROOT = (os.environ.get("AGENT_BUS_LOOSE_ROOT") or "").strip()
+if LOOSE_ROOT in ("", ".", "..") or os.sep in LOOSE_ROOT:
+    LOOSE_ROOT = "personal"
+# folders in ~ that are no repo: a session in one of them moves and resumes there
+MOVE_AREAS = tuple(dict.fromkeys((*AREA_ROOTS, LOOSE_ROOT)))
+# The origin URLs that are GitHub. The whole URL must match: an owner name in the path of another host does not count.
+# The part before `@` may be a user name and a token: it is never kept (move_url builds the URL again).
+_GITHUB_HOSTS = "|".join(map(re.escape, ["github.com", *sorted({a for a in MOVE_OWNERS.values() if a})]))
+GITHUB_RE = re.compile(r"(?:https://(?:[^/?#\\\s]*@)?github\.com/|git@(?:" + _GITHUB_HOSTS + r"):|"
+                       r"ssh://(?:[^/?#\\\s]*@)?(?:" + _GITHUB_HOSTS + r")/)([\w.-]+)/([\w.-]+?)(?:\.git)?/?",
+                       re.I | re.A)
 # A private repo kept only on the server: its origin is `<server>:git/<name>.git` on the laptop and `~/git/<name>.git`
 # on the server. It moves like a product repo; its slug is "server:git/<name>.git" and the server clones it from
 # that local path.
@@ -6253,18 +6289,50 @@ SERVER_REPO_RE = r"^(?:ssh://(?:[\w.-]+@)?" + re.escape(SERVER_LABEL) + r"/~/|(?
 
 
 def move_slug(url):
-    """The slug of an origin URL that may move to server, or None."""
-    m = re.search(r"[:/](" + re.escape(MOVE_ORG) + r"[\w.-]+?)(?:\.git)?$", url or "")
+    """The slug of an origin URL that may move to the server (GitHub and an owner in MOVE_OWNERS, or a server repo), or
+    None. The owner is compared without case, as GitHub does, and comes back as MOVE_OWNERS writes it."""
+    m = GITHUB_RE.fullmatch(url or "")
     if m:
-        return m.group(1)
+        owner = next((o for o in MOVE_OWNERS if o.lower() == m.group(1).lower()), None)
+        return f"{owner}/{m.group(2)}" if owner and m.group(2).strip(".") else None
     m = re.fullmatch(SERVER_REPO_RE % re.escape(os.path.expanduser("~")), url or "")
     return "server:" + m.group(1) if m else None
+
+
+def move_url(url, slug):
+    """The URL from which the server clones the repo of a laptop origin `url`, built from the slug and a known host. No
+    text of `url` goes through, so a stage never holds a credential. "": a server repo, found from the slug."""
+    if slug.startswith("server:"):
+        return ""
+    host = MOVE_OWNERS.get(slug.split("/")[0])
+    if not host and url.lower().startswith("https:"):
+        return f"https://github.com/{slug}.git"
+    return f"git@{host or 'github.com'}:{slug}.git"
+
+
+def move_refusal(url):
+    """Why a repo with origin `url` stays on the laptop, with the fix (move_slug gave None). It never quotes `url`: an
+    URL can hold a credential."""
+    if not url:
+        return "the repo has no origin remote (push it to a repo of " + " or ".join(MOVE_OWNERS) + ", or stay on the laptop)"
+    m = GITHUB_RE.fullmatch(url)
+    if not m:
+        return "the origin is not a GitHub URL (only repos of " + ", ".join(MOVE_OWNERS) + " on github.com may move)"
+    return (f"the origin belongs to {m.group(1)}, not to an owner that may move "
+            f"({', '.join(MOVE_OWNERS)}; add it to AGENT_BUS_MOVE_OWNERS)")
 
 
 MOVE_NOTE = (f"You now run on {SERVER_LABEL} (moved from the laptop to free its memory). Same folder and branch. "
              "node_modules may be missing: run the repo install before builds or tests. Chrome and the "
              "laptop files are not here: for a browser step or another laptop-only step, use `polar handoff`. Vercel and "
              + (os.environ.get("AGENT_BUS_MOVE_NOTE_TOOLS") or "CLI tools need no browser here."))
+
+
+def move_note(c, sid):
+    """MOVE_NOTE, plus what the move left on the laptop (left_behind, kept in the stage)."""
+    s = c.execute("SELECT stage FROM sessions WHERE session_id=?", (sid,)).fetchone()
+    left = stage_of(s).get("left")
+    return MOVE_NOTE + (f"On the laptop remain, not moved: {left}. " if left else "")
 
 
 def git_out(cwd, *a, timeout=20):
@@ -6280,13 +6348,16 @@ SHARED_CHECKOUT = "works in the main checkout of a server repo (use a worktree)"
 
 def move_plan(cwd, snap=False):
     """Can a closed laptop session in `cwd` continue on server? Returns (plan dict, None) or (None, reason).
-    Plan: cwd, top (git toplevel), main (main clone path), slug (Org/repo or server:git/<name>.git), branch, sha.
+    Plan: cwd, top (git toplevel), main (main clone path), slug (Org/repo or server:git/<name>.git), url (move_url),
+    gname and gmail (the repo's Git author), branch, sha.
     snap (a stage): uncommitted changes or commits not pushed do not refuse; the plan gets local=True and the stage
     moves the tree as a snapshot (snapshot_repo)."""
     home = os.path.expanduser("~")
-    work = os.path.join(home, "work")
-    if not cwd or os.path.realpath(cwd) in (os.path.realpath(home), os.path.realpath(work)):
-        return {"cwd": work, "top": None}, None
+    if not cwd or os.path.realpath(cwd) == os.path.realpath(home):
+        return {"cwd": os.path.join(home, AREA_ROOTS[0]), "top": None}, None
+    for area in (os.path.join(home, a) for a in MOVE_AREAS):
+        if os.path.realpath(cwd) == os.path.realpath(area):
+            return {"cwd": area, "top": None}, None
     if not os.path.isdir(cwd):
         return None, "folder is gone"
     rc, top = git_out(cwd, "rev-parse", "--show-toplevel")
@@ -6295,7 +6366,7 @@ def move_plan(cwd, snap=False):
     rc, url = git_out(top, "remote", "get-url", "origin")
     slug = move_slug(url)
     if not slug:
-        return None, "not a product repo"
+        return None, move_refusal(url if rc == 0 else "")
     rc, status = git_out(top, "status", "--porcelain")
     if rc != 0 or (status and not snap):
         return None, "uncommitted changes"
@@ -6310,8 +6381,9 @@ def move_plan(cwd, snap=False):
         return None, SHARED_CHECKOUT
     _, branch = git_out(top, "rev-parse", "--abbrev-ref", "HEAD")
     _, sha = git_out(top, "rev-parse", "HEAD")
-    plan = {"cwd": cwd, "top": top, "main": main, "slug": slug, "branch": "" if branch == "HEAD" else branch,
-            "sha": sha}
+    plan = {"cwd": cwd, "top": top, "main": main, "slug": slug, "url": move_url(url, slug),
+            "gname": git_out(top, "config", "user.name")[1], "gmail": git_out(top, "config", "user.email")[1],
+            "branch": "" if branch == "HEAD" else branch, "sha": sha}
     if local:
         plan["local"] = True
     return plan, None
@@ -6320,14 +6392,42 @@ def move_plan(cwd, snap=False):
 PREPARE_SH = r"""set -e
 main=%(main)s; top=%(top)s; slug=%(slug)s; br=%(branch)s; sha=%(sha)s
 bundle=%(bundle)s; wip=%(wip)s; sref=%(sref)s
+from=%(url)s; gname=%(gname)s; gmail=%(gmail)s; live=%(live)s; org=%(org)s
 name=$(basename "$main")
 if [ ! -d "$main/.git" ] && [ ! -f "$main/.git" ]; then
+  desk=""; last=""; ref=()
   case "$slug" in
-    server:*) url="$HOME/${slug#server:}"; ref="" ;;
-    *) url=$(git -C "$HOME/release-desk/$name" remote get-url origin 2>/dev/null || echo "git@github.com:$slug.git")
-       ref=""; [ -d "$HOME/release-desk/$name/.git" ] && ref="--reference-if-able $HOME/release-desk/$name --dissociate" ;;
+    server:*) from="$HOME/${slug#server:}" ;;
+    "$org"/*)  # the release desk's clone first: its origin works here. Not a desk clone of another repo
+       last="git@github.com:$slug.git"
+       desk=$(git -C "$HOME/release-desk/$name" remote get-url origin 2>/dev/null) || desk=""
+       case "$desk" in */"$slug"|*/"$slug".git|*:"$slug"|*:"$slug".git) ;; *) desk="" ;; esac
+       [ ! -d "$HOME/release-desk/$name/.git" ] || ref=(--reference-if-able "$HOME/release-desk/$name" --dissociate) ;;
+    *) [ -n "$from" ] || { echo "no origin URL for $slug" >&2; exit 1; } ;;
   esac
-  mkdir -p "$(dirname "$main")"; git clone -q $ref "$url" "$main"
+  mkdir -p "$(dirname "$main")"
+  for url in "$desk" "$from" "$last"; do
+    [ -n "$url" ] || continue
+    if git clone -q ${ref[@]+"${ref[@]}"} -- "$url" "$main"; then break; fi
+  done
+  [ -e "$main/.git" ] || { echo "no source gave a clone of $slug" >&2; exit 1; }
+  # A new clone has no Git author, and the server may have no global one: without it every commit there fails
+  [ -z "$gname" ] || git -C "$main" config user.name "$gname"
+  [ -z "$gmail" ] || git -C "$main" config user.email "$gmail"
+fi
+# The steps below switch the branch of an existing checkout: never under a live session of this machine that works in it
+if [ -n "$live" ] && [ -e "$top/.git" ]; then
+  cur=$(git -C "$top" symbolic-ref -q --short HEAD) || cur=""
+  if [ "$cur" != "$br" ] || { [ -z "$br" ] && [ "$(git -C "$top" rev-parse HEAD)" != "$sha" ]; }; then
+    while IFS= read -r d; do
+      # a worktree inside the folder is its own checkout; a folder that is gone counts by its path
+      if t=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null); then [ "$t" -ef "$top" ] || continue
+      else case "$d/" in "$top"/*) ;; *) continue ;; esac; fi
+      echo "REFUSED: on the server $top is on ${cur:-no branch} and a live session works in it" \
+        "(use a worktree for ${br:-this commit})"
+      exit 1
+    done <<< "$live"
+  fi
 fi
 git -C "$main" fetch -q origin
 [ -z "$bundle" ] || git -C "$main" fetch -q "$bundle" "+$sref:$sref"
@@ -6367,7 +6467,7 @@ git -C "$top" merge-base --is-ancestor "$sha" HEAD && echo READY
 LAPTOP_ONLY_DIRS = ("Downloads", "Desktop", "Documents", "Pictures", "Movies", "Library", "Docs")
 
 
-SCAN_V = 3      # the scan-cache format: a new number makes each cache scan its transcript again
+SCAN_V = 4      # the scan-cache format: a new number makes each cache scan its transcript again
 SCAN_DEPTH = 4  # folder levels under ~ where a repo is found: ~/work/<repo>/.worktrees/<wt>, ~/<repo>-wt/<wt>
 BROWSER_TOOLS = ("mcp__claude-in-chrome__", "mcp__computer-use__")  # tools that exist on the laptop only
 BROWSER_TIED = "it used the browser or the desktop"
@@ -6411,13 +6511,14 @@ def browser_call_at(line):
 
 def transcript_scan(sid):
     """What the session's tool calls used: {"tied": why it is tied to the laptop for good or "", "browser_at": the
-    time (epoch s) of its last browser or desktop tool call or 0, "dirs": [repo-looking folders under ~]}. The
+    time (epoch s) of its last browser or desktop tool call or 0, "dirs": [repo-looking folders under ~], "loose":
+    [paths under ~/LOOSE_ROOT that were in no Git repo at the scan, relative to ~]}. The
     transcript only grows, so a cache (client_dir()/scan-cache) keeps the result and the offset read; the next call
     reads only the new tail. A different path or a shorter file: a full scan."""
     import glob
     files = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{sid}.jsonl"))
     if not files:
-        return {"tied": "", "browser_at": 0, "dirs": []}
+        return {"tied": "", "browser_at": 0, "dirs": [], "loose": []}
     path = files[0]
     cache = os.path.join(client_dir(), "scan-cache", f"{sid}.json")
     try:
@@ -6426,12 +6527,14 @@ def transcript_scan(sid):
             res = None
     except (OSError, ValueError):
         res = None
-    res = res or {"v": SCAN_V, "path": path, "offset": 0, "tied": "", "browser_at": 0, "dirs": []}
+    res = res or {"v": SCAN_V, "path": path, "offset": 0, "tied": "", "browser_at": 0, "dirs": [], "loose": []}
     home_dir = os.path.expanduser("~")
     home = re.escape(home_dir)
     tie = re.compile(home + r"/(" + "|".join(LAPTOP_ONLY_DIRS) + r")/")
     repo = re.compile(home + r"/(?!\.)((?:[\w.-]+/){0,%d}[\w.-]+)" % (SCAN_DEPTH - 1))
-    dirs, memo = set(res["dirs"]), {}
+    # LOOSE_ROOT also as a shell writes it: most of it is loose folders, and a file there does not move
+    pers = re.compile(r"(?:~|\$HOME|\$\{HOME\})/(" + re.escape(LOOSE_ROOT) + r"/(?!\.)(?:[\w.-]+/){0,%d}[\w.-]+)" % (SCAN_DEPTH - 2))
+    dirs, loose, memo = set(res["dirs"]), set(res["loose"]), {}
 
     def tops(rel):
         """The folders to keep for one path under ~: the deepest git top on it (a clone or a worktree, at any of
@@ -6441,6 +6544,8 @@ def transcript_scan(sid):
             cand = [os.path.join(home_dir, *parts[:i]) for i in range(len(parts), 0, -1)]
             top = next((d for d in cand if os.path.exists(os.path.join(d, ".git"))), None)
             memo[rel] = [top] if top else [d for d in cand if not os.path.exists(d)]
+            if not top and parts[0] == LOOSE_ROOT and len(parts) > 1:
+                loose.add(rel)
         return memo[rel]
     try:
         with open(path, "rb") as fh:
@@ -6458,11 +6563,11 @@ def transcript_scan(sid):
                     m = tie.search(line)
                     if m and ".claude/" not in line[max(0, m.start() - 10):m.end()]:
                         res["tied"] = f"it used files in ~/{m.group(1)}"
-                for m in repo.finditer(line):
+                for m in (*repo.finditer(line), *pers.finditer(line)):
                     dirs.update(tops(m.group(1)))
     except OSError:
-        return {"tied": "", "browser_at": 0, "dirs": []}
-    res["dirs"] = sorted(dirs)
+        return {"tied": "", "browser_at": 0, "dirs": [], "loose": []}
+    res["dirs"], res["loose"] = sorted(dirs), sorted(loose)
     try:
         os.makedirs(os.path.dirname(cache), exist_ok=True)
         tmp = f"{cache}.{os.getpid()}"
@@ -6505,6 +6610,108 @@ def used_repo_dirs(sid):
     session's tool calls used and that still exist."""
     return [d for d in transcript_scan(sid)["dirs"]
             if os.path.isdir(d) and os.path.exists(os.path.join(d, ".git"))]
+
+
+def cut_name(home, parts):
+    """The scan reads a path up to the first space (or other character outside its pattern): «~/personal/Tax 2026/a.md»
+    is personal/Tax. When that name does not exist and its parent has an entry that goes on with such a character:
+    that entry ("personal/Tax 2026"), else ""."""
+    for i in range(2, len(parts) + 1):
+        if not os.path.lexists(os.path.join(home, *parts[:i])):
+            try:
+                names = sorted(os.listdir(os.path.join(home, *parts[:i - 1])))
+            except OSError:
+                return ""
+            n = len(parts[i - 1])
+            hit = next((x for x in names if x.startswith(parts[i - 1]) and not re.match(r"[\w.-]", x[n:])), None)
+            return "/".join([*parts[:i - 1], hit]) if hit else ""
+    return ""
+
+
+def transcript_start(f):
+    """The epoch second at which the session of transcript `f` started: its first time, else the file's birth."""
+    try:
+        with open(f, "rb") as fh:
+            for _, raw in zip(range(50), fh):
+                m = re.search(rb'"timestamp":\s*"([^"]+)"', raw)
+                if m:
+                    return datetime.fromisoformat(m.group(1).decode().replace("Z", "+00:00")).timestamp()
+    except (OSError, ValueError):
+        pass
+    try:
+        st = os.stat(f)
+        return getattr(st, "st_birthtime", st.st_mtime)
+    except OSError:
+        return 0
+
+
+def changed_personal(sid):
+    """The first entry of LOOSE_ROOT in no Git repo with a file that is new or changed since session `sid` started
+    ("~/<LOOSE_ROOT>/<name>"), or "". For a session that runs in LOOSE_ROOT: a relative path in a shell command
+    (`python3 gen.py > out.csv`) names no folder, so the scan does not see it. Another session can be the one that
+    wrote the file: the bus cannot tell, so this session stays too."""
+    f = transcript_file(sid)
+    if not f:
+        return ""  # no transcript: nothing moves
+    start, root = transcript_start(f), os.path.join(os.path.expanduser("~"), LOOSE_ROOT)
+    skip = ("node_modules", "__pycache__")
+
+    def fresh(p):
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return False
+        return max(st.st_mtime, st.st_ctime) >= start  # ctime: a file copied or moved in keeps its old mtime
+
+    def folder(p):
+        for d, subs, files in os.walk(p):
+            if ".git" in subs or ".git" in files:
+                subs[:] = []
+                continue
+            subs[:] = [x for x in subs if not x.startswith(".") and x not in skip]
+            if any(x != ".DS_Store" and fresh(os.path.join(d, x)) for x in files):
+                return True
+        return False
+    try:
+        entries = sorted(os.scandir(root), key=lambda e: e.name)
+    except OSError:
+        return ""
+    for e in entries:
+        if e.is_dir(follow_symlinks=False):
+            if not e.name.startswith(".") and e.name not in skip and folder(e.path):
+                return f"~/{LOOSE_ROOT}/{e.name}"
+        elif e.name != ".DS_Store" and fresh(e.path):
+            return f"~/{LOOSE_ROOT}/{e.name}"
+    return ""
+
+
+def loose_personal(sid):
+    """The first file or folder of LOOSE_ROOT that the session's tool calls used, that still exists and that is in no
+    Git repo ("~/<LOOSE_ROOT>/<name>"), or "". It would stay behind on the laptop, so the session stays too. Not loose:
+    LOOSE_ROOT itself, an empty folder, and a folder that only holds repos (~/personal/app-worktrees)."""
+    home = os.path.expanduser("~")
+    for rel in transcript_scan(sid)["loose"]:
+        parts = rel.split("/")
+        if parts[1].startswith("."):
+            continue
+        cand = [os.path.join(home, *parts[:i]) for i in range(len(parts), 1, -1)]
+        p = next((d for d in cand if os.path.exists(d)), None)
+        if any(os.path.exists(os.path.join(d, ".git")) for d in cand):
+            continue
+        cut = cut_name(home, parts)
+        if cut:
+            return "~/" + cut
+        if not p:
+            continue
+        if os.path.isdir(p):
+            try:
+                kids = [e.path for e in os.scandir(p) if e.name != ".DS_Store"]
+            except OSError:
+                kids = [p]
+            if all(os.path.exists(os.path.join(k, ".git")) for k in kids):
+                continue
+        return f"~/{LOOSE_ROOT}/{parts[1]}"
+    return ""
 
 
 STAGE_DIR = ".local/state/agent-bus/stage"  # on the server, under its home: the staged transcripts
@@ -6653,6 +6860,9 @@ def copy_transcript(sid):
         return False
 
 
+LOOSE_WHY = "in no git repo and would stay behind"
+
+
 def move_checks(cwd, hist_sid, snap=False, browser=True):
     """(plan, repos, None) when a laptop session in `cwd` whose history is `hist_sid` may continue on server,
     else (None, None, reason). Reads the laptop disk (repos, transcript). snap: see move_plan. browser=False: a
@@ -6663,6 +6873,13 @@ def move_checks(cwd, hist_sid, snap=False, browser=True):
     tied = laptop_only_use(hist_sid) if browser else transcript_scan(hist_sid)["tied"]
     if tied:
         return None, None, tied
+    loose = loose_personal(hist_sid)
+    if loose:
+        return None, None, f"it used {loose}, which is {LOOSE_WHY}"
+    if os.path.realpath(plan["cwd"]) == os.path.realpath(os.path.expanduser(f"~/{LOOSE_ROOT}")):
+        loose = changed_personal(hist_sid)
+        if loose:
+            return None, None, f"it runs in ~/{LOOSE_ROOT} and {loose} changed after it started, which is {LOOSE_WHY}"
     repos = [plan] if plan["top"] else []
     for d in used_repo_dirs(hist_sid):
         p2, why2 = move_plan(d, snap)
@@ -6675,23 +6892,92 @@ def move_checks(cwd, hist_sid, snap=False, browser=True):
     return plan, repos, None
 
 
-def prepare_vars(r):
-    """The PREPARE_SH values of one repo plan (not quoted). A snapshot adds its bundle, WIP commit and ref."""
+# Folders and files that a command makes again: not worth a word when they stay behind
+REBUILT = {"node_modules", ".next", ".turbo", ".vercel", "dist", "build", "out", "coverage", "__pycache__", ".venv", "venv",
+           ".pytest_cache", ".ruff_cache", ".mypy_cache", ".cache", ".DS_Store", "next-env.d.ts"}
+LEFT_NAMES = 4  # names per kind in the text of left_behind
+
+
+def left_behind(repos):
+    """What a move of these repo plans leaves on the laptop, as one text for the moved session, or "": stashes, commits
+    of other branches that no remote has, ignored files (`.env.local`). Nothing of it moves."""
+    out, seen = [], set()
+
+    def names(xs):
+        return ", ".join(xs[:LEFT_NAMES]) + (f" and {len(xs) - LEFT_NAMES} more" if len(xs) > LEFT_NAMES else "")
+    for r in repos:
+        top, main, bits = r["top"], r["main"], []
+        if main not in seen:  # the worktrees of one repo share its stashes and branches
+            seen.add(main)
+            rc, st = git_out(top, "stash", "list", "--format=%H")
+            rc2, tips = git_out(top, "for-each-ref", "refs/heads", "--format=%(objectname) %(refname:short)")
+            rc3, shas = git_out(top, "rev-list", "--branches", "--not", "--remotes")
+            if rc or rc2 or rc3:
+                bits.append("stashes and branches (git did not list them)")
+            else:
+                n = len(st.split())
+                moved, new = {x["branch"] for x in repos if x["main"] == main}, set(shas.split())
+                br = [b for h, b in (x.split(" ", 1) for x in tips.splitlines()) if h in new and b not in moved]
+                if n:
+                    bits.append(f"{n} stash{'es' if n > 1 else ''}")
+                if br:
+                    bits.append(f"{len(br)} branch{'es' if len(br) > 1 else ''} with unpushed commits ({names(br)})")
+        rc, ign = git_out(top, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
+        files = [x for x in ign.split("\0") if x and not REBUILT & set(x.rstrip("/").split("/"))
+                 and not x.endswith((".log", ".pyc", ".tsbuildinfo"))]
+        files.sort(key=lambda x: not SECRET_NAME_RE.match(os.path.basename(x)))  # .env first: a run needs it
+        if rc:
+            bits.append("ignored files (git did not list them)")
+        elif files:
+            bits.append(f"ignored files ({names(files)})")
+        if bits:
+            out.append(", ".join(bits) + " in " + top.replace(os.path.expanduser("~"), "~"))
+    return clip_text(" ".join("; ".join(out).split()), 600)
+
+
+PLAN_KEYS = ("main", "top", "slug", "url", "gname", "gmail", "branch", "sha")  # what a stage keeps of a repo plan
+
+
+LIVE_UNKNOWN = "the bus did not say which sessions run on the server"
+
+
+def live_server_dirs(c, sid):
+    """The folders of the live server sessions other than `sid`, or None when the bus cannot say."""
+    try:
+        return sorted({r["cwd"] for r in c.execute(
+            "SELECT cwd FROM sessions WHERE host IN (?, ?) AND ended_at IS NULL AND parked_at IS NULL AND session_id<>? "
+            "AND COALESCE(cwd, '')<>''", (SERVER_LABEL, SERVER_HOST, sid)).fetchall()})
+    except Exception as e:
+        log_line(f"live sessions of {SERVER_LABEL}: {type(e).__name__}: {e}")
+        return None
+
+
+def prepare_vars(r, live=()):
+    """The PREPARE_SH values of one repo plan (not quoted). A snapshot adds its bundle, WIP commit and ref. live: see
+    live_server_dirs."""
     snap = r.get("snap") or {}
-    out = {k: r.get(k) or "" for k in ("main", "top", "slug", "branch", "sha")}
-    out.update(bundle=snap.get("bundle") or "", wip=snap.get("wip") or "", sref=snap.get("ref") or "")
+    out = {k: r.get(k) or "" for k in PLAN_KEYS}
+    out.update(bundle=snap.get("bundle") or "", wip=snap.get("wip") or "", sref=snap.get("ref") or "",
+               live="\n".join(live))
+    out["org"] = GH_ORG
     return out
 
 
-def prepare_repos(repos, before_each=None):
-    """Clone or update each repo plan at the same path on server. Returns (True, None) or (False, reason).
-    before_each(): called before each repo (server renews the wake lease: one clone may take 10 min)."""
-    ssh("mkdir -p \"$HOME/work\"")
+def prepare_repos(repos, before_each=None, live=()):
+    """Clone or update each repo plan at the same path on the server. Returns (True, None) or (False, reason).
+    live: live_server_dirs; a checkout that one of them uses keeps its branch (refused), and None refuses all.
+    before_each(): called before each repo (the server renews the wake lease: one clone may take 10 min)."""
+    if repos and live is None:
+        return False, LIVE_UNKNOWN
+    ssh("mkdir -p " + " ".join(f'"$HOME/{a}"' for a in MOVE_AREAS))
     for r in repos:
         if before_each:
             before_each()
-        q = {k: shlex_quote(v) for k, v in prepare_vars(r).items()}
+        q = {k: shlex_quote(v) for k, v in prepare_vars(r, live or ()).items()}
         rc, out = ssh("bash -c " + shlex_quote(PREPARE_SH % q), timeout=600)  # zsh would not split $ref
+        no = next((x[9:] for x in out.splitlines() if x.startswith("REFUSED: ")), "")
+        if no:
+            return False, no.replace(os.path.expanduser("~"), "~")
         if rc != 0 or "READY" not in out:
             return False, "the server could not prepare " + (r.get("top") or "").replace(os.path.expanduser("~"), "~")
     return True, None
@@ -6760,10 +7046,12 @@ def _stage_session(c, sid, wait_close, poll, live=False):
     if plan and size is None:
         plan, why = None, "the transcript copy failed"
     if plan:
-        keys = ("main", "top", "slug", "branch", "sha")
-        st.update(ok=True, cwd=plan["cwd"], repos=[{**{k: r.get(k) for k in keys}, **({"snap": r["snap"]} if r.get("snap") else {})}
+        st.update(ok=True, cwd=plan["cwd"], repos=[{**{k: r.get(k) for k in PLAN_KEYS}, **({"snap": r["snap"]} if r.get("snap") else {})}
                                                    for r in repos], path=f, size=size,
                   stage_path=stage_rel(sid))
+        left = left_behind(repos)
+        if left:
+            st["left"] = left
         if until:
             st["browser_until"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until + 1))
     else:
@@ -6938,7 +7226,7 @@ def move_staged(c, sid, s):
             with c:
                 c.execute("UPDATE waits SET waking_at=? WHERE session_id=? AND woken_at IS NULL AND waking_at IS NOT NULL",
                           (now(), sid))
-        ok, why = prepare_repos(st.get("repos") or [], before_each=renew)
+        ok, why = prepare_repos(st.get("repos") or [], before_each=renew, live=live_server_dirs(c, sid))
         why = None if ok else why
     if why:
         st["tries"] = int(st.get("tries") or 0) + 1
@@ -6967,7 +7255,8 @@ def move_staged(c, sid, s):
 
 def move_to_server(c, sid, s, transcript=True, history_sid=None):
     """Move a closed laptop session to server before it resumes. Returns (True, server cwd) or (False, reason).
-    Its folder and every repo folder its history used must be a clean, pushed product repo (or ~/work); the server
+    Its folder and every repo folder its history used must be a clean, pushed repo of MOVE_OWNERS (or one of
+    MOVE_AREAS); the server
     gets each of them at the same path. Never moves a session that runs now."""
     if os.environ.get("AGENT_BUS_NO_MOVE"):
         return False, "moves are off (AGENT_BUS_NO_MOVE)"
@@ -6978,13 +7267,14 @@ def move_to_server(c, sid, s, transcript=True, history_sid=None):
     plan, repos, why = move_checks(s["cwd"], history_sid or sid)
     if not plan:
         return False, why
-    ok, why = prepare_repos(repos)
+    ok, why = prepare_repos(repos, live=live_server_dirs(c, sid))
     if not ok:
         return False, why
     if transcript and not copy_transcript(sid):
         return False, "the transcript copy failed"
     with c:
-        c.execute("UPDATE sessions SET host=?, cwd=? WHERE session_id=?", (SERVER_HOST, plan["cwd"], sid))
+        c.execute("UPDATE sessions SET host=?, cwd=?, stage=? WHERE session_id=?",
+                  (SERVER_HOST, plan["cwd"], json.dumps({**stage_of(s), "left": left_behind(repos)}), sid))
         event(c, sid, "moved", {"to": SERVER_HOST, "cwd": plan["cwd"], "sha": plan.get("sha")})
     log_line(f"moved {sid[:8]} to {SERVER_HOST}: {plan['cwd']}")
     return True, plan["cwd"]
@@ -8497,12 +8787,17 @@ def card_sent(c, sid, typ, sent):
 LANG = (os.environ.get("AGENT_BUS_LANG") or "en").strip().lower()
 TEXTS = {
     "en": {
+        "closed_when_overload": "the laptop was short of memory",
+        "closed_when_lost": "the laptop did not answer",
+        "closed_head": "The server took this session while {when}",
+        "closed_used": ", and its laptop copy kept working. So that there are never two copies, I closed the laptop "
+                       "one. What it did after the last saved point is in the laptop folder {where} (I did not touch "
+                       "it) and in its laptop history.",
+        "closed_plain": ". So that there are never two copies, I closed the laptop one.",
+        "closed_draft": " You had this text typed and not sent, the session did not get it:\n\n«{draft}»\n\n",
+        "closed_tail": "The session goes on on the server.",
         "attach_line": "- Where: its ☁️ tab, if your laptop opened it. Or run `ssh -t {host} tmux attach -t {place}`.",
         "copy_closed_title": "Laptop copy closed: ",
-        "copy_closed_body": "The server took this session while the laptop did not answer, and its laptop copy "
-                            "kept working. So that there are never two copies, I closed the laptop one. What it did "
-                            "after the last saved point is in the laptop folder {where} (I did not touch it) and in "
-                            "its laptop history. The session goes on on the server.",
         "took_over_title": "Continues on the server: ",
         "took_over_body": "The laptop did not answer (lid closed or asleep) and a message arrived for this session. "
                           "It continues on the server with its history and the message.\n\nWhen the laptop opens, its "
@@ -8510,12 +8805,17 @@ TEXTS = {
         "tz_note": "en tu zona horaria",
     },
     "es": {
+        "closed_when_overload": "la laptop tenía poca memoria",
+        "closed_when_lost": "la laptop no respondía",
+        "closed_head": "{server} tomó esta sesión mientras {when}",
+        "closed_used": ", y su copia en la laptop siguió trabajando. Para que no haya dos copias, cerré la de la "
+                       "laptop. Lo que hizo después del último punto guardado está en la carpeta de la laptop "
+                       "{where} (no la toqué) y en su historial de la laptop.",
+        "closed_plain": ". Para que no haya dos copias, cerré la de la laptop.",
+        "closed_draft": " Tenías este texto escrito y sin enviar, no le llegó a la sesión:\n\n«{draft}»\n\n",
+        "closed_tail": "La sesión sigue en {server}.",
         "attach_line": "- Dónde: su pestaña ☁️, si tu laptop la abrió. O entra con `ssh -t {host} tmux attach -t {place}`.",
         "copy_closed_title": "Copia de laptop cerrada: ",
-        "copy_closed_body": "{server} tomó esta sesión mientras la laptop no respondía, y su copia en la laptop "
-                            "siguió trabajando. Para que no haya dos copias, cerré la de la laptop. Lo que hizo "
-                            "después del último punto guardado está en la carpeta de la laptop {where} (no la "
-                            "toqué) y en su historial de la laptop. La sesión sigue en {server}.",
         "took_over_title": "Sigue en {server}: ",
         "took_over_body": "La laptop no respondía (tapa cerrada o dormida) y llegó un mensaje para esta sesión. "
                           "Sigue en {server} con su historial y el mensaje.\n\nAl abrir la laptop, su pestaña "
@@ -9203,12 +9503,13 @@ def fresh_seen(c, n):
 def fresh_text(c, sid, wait_rows, parked_s, moved):
     """(extra prompt text, the waits in it) for a fresh start."""
     rows = met_waits(c, sid) or list(wait_rows)
-    reason, summ, used = fitted_wake_text(c, rows, WAKE_PROMPT_CAP - 350 - (len(MOVE_NOTE) if moved else 0), fresh=True)
+    note = move_note(c, sid) if moved else ""
+    reason, summ, used = fitted_wake_text(c, rows, WAKE_PROMPT_CAP - 350 - len(note), fresh=True)
     hours = f"{round((parked_s or 0) / 3600, 1):g}"
     auto = fresh_park(c, sid)[1]
     state = ("Automatic note: the session left no handoff note. The note has its last message, its Polar cards "
              "and the old transcript path." if auto else "Your handoff note has the state.")
-    extra = ((MOVE_NOTE if moved else "") + f"{reason} You were parked for {hours} h, so this is a new session by "
+    extra = (note + f"{reason} You were parked for {hours} h, so this is a new session by "
              f"design. {state}")
     return extra, used
 
@@ -9437,7 +9738,7 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
         if not moved:
             return False, f"{sid}: {why}"
         s = c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
-        return wake_remote(c, sid, s, wait_rows, ready_timeout, poll, note=MOVE_NOTE)
+        return wake_remote(c, sid, s, wait_rows, ready_timeout, poll, note=move_note(c, sid))
     t0 = now()
     live = live_agent_panes().get(sid)
     if live:  # it runs already (a resume whose bus write was lost, or a tab never closed): no second claude
@@ -9464,7 +9765,7 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
     moved, why = move_to_server(c, sid, s)
     if moved:
         s = c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
-        return wake_remote(c, sid, s, wait_rows, ready_timeout, poll, note=MOVE_NOTE)
+        return wake_remote(c, sid, s, wait_rows, ready_timeout, poll, note=move_note(c, sid))
     if s:
         log_line(f"resume {sid[:8]} on the laptop: {why}")
     cwd, folder_gone = prepare_start(s["cwd"] if s else None)  # the one trust step (prepare_start)
@@ -10390,11 +10691,21 @@ def stage_idle(c, panes=None, agents=None):
     return out
 
 
+def reap_draft(pane):
+    """The text not sent in the input box of a laptop pane, or ""."""
+    try:
+        return box_text(stop_screen("local", pane))
+    except Exception as e:
+        log_line(f"input box of {pane}: {type(e).__name__}: {e}")
+        return ""
+
+
 def reap_taken_over(c, panes=None, agents=None):
     """Laptop: stop the laptop copy of a session that the server took over while the laptop was away or lost (never
     two copies at work). Only the pane of the takeover, only once; also a copy that works now. Its tab closes and a
     marker makes its next hook stop the turn. A copy used after the stage (offline work) gets one Polar card that
-    names the laptop folder: it stays as it is. Returns sids."""
+    names the laptop folder: it stays as it is. After a move that nobody asked for (overload), a text not sent in its
+    input box goes into the card: the owner may have typed it after the last check. Returns sids."""
     agents = herdr_json("agent", "list").get("agents", []) if agents is None else agents
     out = []
     for a in agents:
@@ -10427,16 +10738,23 @@ def reap_taken_over(c, panes=None, agents=None):
         used = a.get("agent_status") not in ("idle", "done") or size != st.get("size")
         mark_taken_over(sid, pane)
         tab = tab_of_pane(pane)
+        draft = reap_draft(pane) if evd.get("reason") == "overload" else ""
         if tab:
             herdr("tab", "close", tab)
         with c:
-            event(c, sid, "laptop-copy-closed", {"pane": pane, "tab": tab, **({"used": True, "status": a.get(
+            event(c, sid, "laptop-copy-closed", {"pane": pane, "tab": tab, **({"draft": draft} if draft else {}),
+                                                   **({"used": True, "status": a.get(
                 "agent_status"), "size": size} if used else {})})
-        if used and evd.get("reason") != "move-all":  # move-all: the owner saw its table
+        if (used or draft) and evd.get("reason") != "move-all":  # move-all: the owner saw its table
             where = (st.get("cwd") or s["cwd"] or "").replace(os.path.expanduser("~"), "~")
+            when = txt("closed_when_overload" if evd.get("reason") == "overload" else "closed_when_lost")
+            text = txt("closed_head", when=when)
+            text += txt("closed_used", where=where) if used else txt("closed_plain")
+            if draft:
+                text += txt("closed_draft", draft=draft)
             laptop_polar_notice(txt("copy_closed_title") + clip_text(s["title"] or a.get("terminal_title_stripped")
                                                                      or sid[:8], 50),
-                                txt("copy_closed_body", where=where), sid)
+                                text.rstrip(" ") + ("" if draft else " ") + txt("closed_tail"), sid)
         log_line(f"closed the laptop copy of {sid[:8]} ({pane}): {SERVER_LABEL} took it over" + (" (used)" if used else ""))
         out.append(sid)
     return out
@@ -10867,7 +11185,8 @@ def lost_handled(c, sid, lost):
 def take_over_lost_one(c, s, lost, work, asked=False):
     """Take one live laptop session over (see take_over_lost). (True, msg) when it runs on the server now. Else
     everything goes back: the session stays valid on the laptop (not ended, not parked, its stage as before).
-    asked: the owner's `move-all` (lost is None): no lost check, its own wake text, not held by the resume budget."""
+    asked: "move-all" (the owner's command) or "overload" (move-overload), with lost None: no lost check, its own
+    wake text, not held by the resume budget."""
     sid, seen, st, t = s["session_id"], s["last_seen"] or "", stage_of(s), now()
     with c:
         # In the write: the laptop may be back, or the session may have run since it was read.
@@ -10880,16 +11199,16 @@ def take_over_lost_one(c, s, lost, work, asked=False):
                       "IS NULL AND COALESCE(host, 'local')='local' AND COALESCE(last_seen, '')=?",
                       (t, json.dumps(st2), sid, seen)).rowcount
         if n:
-            event(c, sid, "taken-over", {"reason": "move-all" if asked else "laptop-lost", "lost": lost,
+            event(c, sid, "taken-over", {"reason": asked or "laptop-lost", "lost": lost,
                                          "work": work, "pane": s["pane"], "cwd": st.get("cwd")})
     if not n:
         return False, f"{sid[:8]}: it ran meanwhile"
     why = None
     try:
         at = (lost or t).replace("T", " ").rstrip("Z")
-        meet(c, "task", LOST_WAIT_KEY, (MOVE_WAKE if asked else LOST_WAKE).format(at=at, server=SERVER_LABEL), sid,
+        meet(c, "task", LOST_WAIT_KEY, ASKED_WAKE.get(asked, LOST_WAKE).format(at=at, server=SERVER_LABEL), sid,
              add=True, resume=True)
-        res = wake(c, 1, sid, ignore_budget=asked)
+        res = wake(c, 1, sid, ignore_budget=bool(asked))
         why = "; ".join(res) or "no wake ran"
     except BusOffline:
         raise
@@ -10897,7 +11216,7 @@ def take_over_lost_one(c, s, lost, work, asked=False):
         why = f"{type(e).__name__}: {e}"
     r = c.execute("SELECT host, parked_at FROM sessions WHERE session_id=?", (sid,)).fetchone()
     if r and r["host"] == SERVER_LABEL:
-        log_line(f"took over {sid[:8]}: " + ("move-all" if asked else f"the laptop is lost since {lost} ({work})"))
+        log_line(f"took over {sid[:8]}: " + (asked if asked else f"the laptop is lost since {lost} ({work})"))
         return True, f"{sid[:8]} -> {SERVER_LABEL} task-w{sid[:8]}"
     with c:  # back to a valid laptop session
         c.execute("UPDATE waits SET cancelled_at=? WHERE session_id=? AND kind='task' AND key=? AND woken_at IS NULL "
@@ -10915,7 +11234,7 @@ def take_over_lost_one(c, s, lost, work, asked=False):
         c.execute("UPDATE sessions SET ended_at=NULL WHERE session_id=? AND COALESCE(host, 'local')='local' AND "
                   "ended_at=?", (sid, t))
         event(c, sid, "lost-takeover-failed", {"lost": lost, "why": clip_text(why or "", 300),
-                                               **({"reason": "move-all"} if asked else {})})
+                                               **({"reason": asked} if asked else {})})
     log_line(f"takeover of {sid[:8]} failed, it stays on the laptop: {why}")
     return False, f"{sid[:8]}: {why}"
 
@@ -10923,12 +11242,18 @@ def take_over_lost_one(c, s, lost, work, asked=False):
 MOVE_WAKE = ("The owner moved you to {server} with `agent-bus move-all` at {at} UTC; your last turn may be cut. "
              "Read `agent-bus note` and the end of your transcript, check `git status`, then continue the task. Chrome "
              "and the laptop files are not here: for a laptop-only step use `polar handoff`.")
+OVERLOAD_WAKE = ("The laptop was short of memory, so the bus moved you to {server} at {at} UTC while you were idle. No "
+                 "turn was cut. Check `git status`. If your last turn was finished and you wait for the owner or for an "
+                 "event, start nothing new: say in one line that you run on {server} now, and stop. Else continue the "
+                 "task. Chrome and the laptop files are not here: for a laptop-only step use `polar handoff`.")
+ASKED_WAKE = {"move-all": MOVE_WAKE, "overload": OVERLOAD_WAKE}
 MOVE_STAGE_FRESH_S = 600  # move-all: the laptop staged the session just before it asks
 
 
-def take_over_now(c, sid):
+def take_over_now(c, sid, idle=False):
     """Server: the owner's `move-all` asks to take one live laptop session over now. (True, msg) or (False, why).
-    Its laptop copy stops when the laptop's reap_taken_over sees the move (move-all runs it at once)."""
+    Its laptop copy stops when the laptop's reap_taken_over sees the move (move-all runs it at once).
+    idle: move-overload asks. Nobody watches that move, so a prompt that came after the stage refuses it."""
     s = c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
     if not s:
         return False, "unknown session"
@@ -10945,15 +11270,21 @@ def take_over_now(c, sid):
         return False, f"{SERVER_LABEL} could not prepare its repos a short time ago"
     if (st.get("seen") or "") < ago_s(MOVE_STAGE_FRESH_S):
         return False, "its stage is old"
-    return take_over_lost_one(c, s, None, lost_work(c, s) or "idle", asked=True)
+    if idle and (s["last_prompt_at"] or "") >= st["seen"]:
+        return False, "it got a prompt after its stage"
+    return take_over_lost_one(c, s, None, lost_work(c, s) or "idle", asked="overload" if idle else "move-all")
 
 
+NO_ANSWER = "result unknown: the server gave no answer in time, so the move may still finish there"
 MOVE_FIXES = (  # move-all: a refusal reason -> the fix in plain words ("": the reason says it)
     ("gitignore", ""), ("commit, ignore", ""),
     ("browser or the desktop", "finish the browser step on the laptop, or give it away with `polar handoff`"),
     ("files in ~/", "move those files into the repo, or finish that step on the laptop"),
-    ("not a git repo", "start the session in a repo folder or in ~/work"),
-    ("not a product repo", "only GitHub product repos and server repos can move"),
+    ("not a git repo", "start the session in a repo folder, " + " or ".join(f"in ~/{a}" for a in MOVE_AREAS)),
+    (LOOSE_WHY, "put that folder in a git repo of " + " or ".join(MOVE_OWNERS) + ", or finish on the laptop"),
+    ("no origin remote", ""), ("the origin belongs to", ""), ("the origin is not a GitHub URL", ""),
+    (NO_ANSWER, "wait some minutes, then run move-all again: it shows if the session moved"),
+    ("a live session works in it", ""), (LIVE_UNKNOWN, "run move-all again in a minute"),
     ("main checkout", "commit and push there, or work in a worktree of that repo"),
     ("folder is gone", "the session folder was deleted; nothing to move"),
     ("snapshot", "run move-all again; if it fails again, commit and push by hand"),
@@ -10973,6 +11304,23 @@ def move_fix(why):
         if k in why:
             return fix
     return "fix the reason, then run move-all again"
+
+
+def move_one(c, sid, idle=False, still=None):
+    """Laptop: stage one live session now and ask the server to take it over at once. (True, "") or (False, why). why
+    is NO_ANSWER when ssh ended with no result: the takeover may go on (a clone may take longer than this ssh).
+    still: called between the two steps; a text it returns stops the move (the session stays on the laptop)."""
+    ok, why = stage_session(c, sid, 0, live=True)
+    if ok and still:
+        why = still()
+        ok = not why
+    if not ok:
+        return False, why
+    rc, res = ssh(f'"$HOME/.local/bin/agent-bus" take-over {"--idle " if idle else ""}{shlex_quote(sid)}', timeout=300)
+    line = (res.strip().splitlines() or [""])[-1]
+    if rc == 0 and line.startswith("moved: "):
+        return True, ""
+    return False, line.split(": ", 1)[-1] if line.startswith("refused: ") else NO_ANSWER
 
 
 def move_all(c, sids=None, dry=False, me=None):
@@ -11001,18 +11349,363 @@ def move_all(c, sids=None, dry=False, me=None):
             out.append((sid[:8], title, "would stage and move" + (" (this session, last)" if sid == me else "")
                         if plan else f"refused: {why}" + (f". Fix: {fix}" if fix else "")))
             continue
-        ok, why = stage_session(c, sid, 0, live=True)
-        if ok:
-            rc, res = ssh(f'"$HOME/.local/bin/agent-bus" take-over {shlex_quote(sid)}', timeout=300)
-            line = (res.strip().splitlines() or [""])[-1]
-            ok, why = rc == 0 and line.startswith("moved: "), (line.split(": ", 1)[-1] if line else
-                                                              f"{SERVER_LABEL} did not answer")
+        ok, why = move_one(c, sid)
         if ok:
             out.append((sid[:8], title, f"moved to task-w{sid[:8]}"))
+        elif why == NO_ANSWER:
+            out.append((sid[:8], title, f"{why}. Next: {move_fix(why)}"))
         else:
             fix = move_fix(why)
             out.append((sid[:8], title, f"refused: {why}" + (f". Fix: {fix}" if fix else "")))
     return out
+
+
+# ---- move-overload: the open laptop is short of memory, so one idle session goes to the server -------------------
+# A cron or launchd job calls it every 5 minutes (macOS only: it reads sysctl and memory_pressure). It is move-all for one session (move_one), with its own
+# rules for when, where to and which one. OFF until the owner turns it on (move_overload_on).
+OVERLOAD_SWAP = 0.70           # share of the swap in use, from this up … (env AGENT_BUS_OVERLOAD_SWAP)
+OVERLOAD_FREE = 25             # … and free memory under this % (…_FREE)
+OVERLOAD_LEVEL = 2             # … or the kernel's memory pressure at this level: 1 normal, 2 warning, 4 critical (…_LEVEL)
+OVERLOAD_CHECKS = 3            # checks in a row that must see it (…_CHECKS)
+OVERLOAD_GAP_S = 900           # s: a longer time between two checks (the Mac slept) starts the count again (…_GAP_S)
+OVERLOAD_EVERY_S = 600         # s between two tries of a move (…_EVERY_S)
+OVERLOAD_QUIET_S = 600         # s: a session with a prompt this recent stays (…_QUIET_S)
+OVERLOAD_LOG_MAX = 1024 * 1024  # bytes: then the log starts again and one old file stays
+OVERLOAD_WHY = ""              # main() sets it for --dry-run: the switch and the signal
+OVERLOAD_UNKNOWN_S = 3600      # s: a takeover with no result by then no longer holds the other sessions
+OVERLOAD_RETRY_S = 6 * 3600    # s: a session whose move failed is not tried again before this (…_RETRY_S)
+
+
+def overload_num(name):
+    """A limit of move-overload: env AGENT_BUS_<name>, else the constant."""
+    try:
+        return float(os.environ.get("AGENT_BUS_" + name) or globals()[name])
+    except ValueError:
+        return float(globals()[name])
+
+
+def move_overload_on():
+    """The switch, read on each call. Env AGENT_BUS_MOVE_OVERLOAD (1 or 0) wins over the file that `--on` writes:
+    a launchd or cron job has no environment of the owner. Default: off. AGENT_BUS_NO_MOVE stops it too."""
+    if os.environ.get("AGENT_BUS_NO_MOVE"):
+        return False
+    v = os.environ.get("AGENT_BUS_MOVE_OVERLOAD")
+    return v.strip().lower() in ("1", "on") if v else os.path.exists(os.path.join(client_dir(), "move-overload.on"))
+
+
+def local_out(*argv):
+    """stdout of a read-only command on this machine, '' when it fails. Tests replace this."""
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=20)
+        return p.stdout if p.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def overload_log(lines):
+    """Print the lines and keep them in client_dir()/move-overload.log: the job that calls it may drop its output."""
+    path = os.path.join(client_dir(), "move-overload.log")
+    if not lines:
+        return
+    print("\n".join(lines))
+    try:
+        os.makedirs(client_dir(), exist_ok=True)
+        if os.path.exists(path) and os.path.getsize(path) > OVERLOAD_LOG_MAX:
+            os.replace(path, path + ".1")
+        with open(path, "a") as fh:
+            fh.write("".join(f"{now()} {x}\n" for x in lines))
+    except OSError as e:
+        log_line(f"move-overload.log: {e}")
+
+
+def overload_signal():
+    """(overloaded, text). Swap and free memory, plus the kernel's own
+    pressure level. A value that cannot be read is never an overload."""
+    m = re.search(r"total = ([\d.]+)M\s+used = ([\d.]+)M", local_out("sysctl", "-n", "vm.swapusage"))
+    f = re.search(r"free percentage: (\d+)%", local_out("memory_pressure"))
+    lv = local_out("sysctl", "-n", "kern.memorystatus_vm_pressure_level").strip()
+    if not m or not f or not lv.isdigit():
+        return False, "memory not readable"
+    share = float(m.group(2)) / float(m.group(1)) if float(m.group(1)) else 0.0
+    bad = share >= overload_num("OVERLOAD_SWAP") and (int(f.group(1)) < overload_num("OVERLOAD_FREE")
+                                                     or int(lv) >= overload_num("OVERLOAD_LEVEL"))
+    return bad, f"swap {share:.0%}, free {f.group(1)} %, pressure level {lv}"
+
+
+def overload_state(change=None):
+    """The state file {hits, at, tried, failed: {session: time}, unknown: {sid, at, t}}. change(state) runs under the
+    lock and its result comes back. None when another call holds the lock."""
+    path = os.path.join(client_dir(), "move-overload.json")
+    fd = _lock("move-overload.lock", wait=2)
+    if fd is None:
+        return None
+    try:
+        try:
+            with open(path) as fh:
+                st = json.load(fh)
+        except (OSError, ValueError):
+            st = {}
+        st = st if isinstance(st, dict) else {}
+        if change is None:
+            return st
+        res = change(st)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(st, fh)
+        os.replace(tmp, path)
+        return res
+    finally:
+        _unlock(fd)
+
+
+def overload_due():
+    """Count this check. (True, text) when a move is due now. No bus link: most checks end here."""
+    if not move_overload_on():
+        return False, ""
+    bad, text = overload_signal()
+    t = time.time()
+
+    def count(st):
+        near = 0 <= t - float(st.get("at") or 0) <= overload_num("OVERLOAD_GAP_S")
+        st["hits"] = (int(st.get("hits") or 0) if near else 0) + 1 if bad else 0
+        st["at"] = t
+        return st["hits"], float(st.get("tried") or 0)
+    res = overload_state(count)
+    if res is None or not res[0]:
+        return False, ""
+    need = int(overload_num("OVERLOAD_CHECKS"))
+    if res[0] < need:
+        return False, f"overloaded, check {res[0]} of {need} ({text})"
+    if t - res[1] < overload_num("OVERLOAD_EVERY_S"):
+        return False, f"overloaded ({text}); the last move was {int(t - res[1])} s ago, no other one yet"
+    return True, f"overloaded on {res[0]} checks ({text})"
+
+
+POLAR_SLOTS, POLAR_MIN_FREE_GB = 4, 2.5  # the defaults of Polar's launcher (polar/tasks.py)
+# The launchd plist of the Polar service on the server, whose environment can change the limits (env
+# AGENT_BUS_POLAR_PLIST, a path on the server; "~/" is the server's home). Unset: the defaults above.
+POLAR_PLIST = (os.environ.get("AGENT_BUS_POLAR_PLIST") or "").strip()
+
+
+def room_cmd():
+    cmd = SERVER_TMUX + " list-sessions -F '#{session_name}' || exit 9; echo @@; vm_stat; echo @@"
+    if not POLAR_PLIST:
+        return cmd
+    path = ('"$HOME"/' + shlex_quote(POLAR_PLIST[2:])) if POLAR_PLIST.startswith("~/") else shlex_quote(POLAR_PLIST)
+    return cmd + f"; plutil -extract EnvironmentVariables json -o - {path} || true"
+
+
+def server_room():
+    """(True, text) when the server has room for one more session: the rule of Polar's launcher (fewer task-* sessions
+    than POLAR_TASK_MAX, and POLAR_TASK_MIN_FREE_GB free) with Polar's own settings. Polar starts when it cannot read
+    the free memory; a move does not. No answer: no room."""
+    rc, out = ssh(room_cmd(), timeout=30)
+    part = (out or "").split("@@\n")
+    if rc != 0 or len(part) != 3:
+        return False, f"{SERVER_LABEL} did not answer"
+    try:
+        env = json.loads(part[2])
+    except ValueError:
+        env = {}
+    env = env if isinstance(env, dict) else {}
+    try:
+        slots = int(env.get("POLAR_TASK_MAX") or POLAR_SLOTS)
+        need = float(env.get("POLAR_TASK_MIN_FREE_GB") or POLAR_MIN_FREE_GB)
+    except ValueError:
+        return False, "Polar's limits are not readable"
+    used = sum(1 for x in part[0].splitlines() if x.startswith("task-"))
+    size = re.search(r"page size of (\d+)", part[1])
+    pages = [re.search(rf"Pages {k}:\s+(\d+)", part[1]) for k in ("free", "inactive", "speculative")]
+    if not size or not all(pages):
+        return False, f"the free memory of {SERVER_LABEL} is not readable"
+    free = sum(int(p.group(1)) for p in pages) * int(size.group(1)) / 1024 ** 3
+    return used < slots and free >= need, f"{used} of {slots} sessions, {free:.1f} GB free (minimum {need:g})"
+
+
+def claude_processes():
+    """{session id: {status, prompted (epoch s), mb}} of the Claude processes that run on this machine: what Claude
+    Code itself writes in ~/.claude/sessions, and the memory of the process with all its children."""
+    rss, kids, name = {}, {}, {}
+    for ln in local_out("ps", "-axo", "pid=,ppid=,rss=,comm=").splitlines():
+        f = ln.split(None, 3)
+        if len(f) == 4 and all(x.isdigit() for x in f[:3]):
+            rss[f[0]], name[f[0]] = int(f[2]), os.path.basename(f[3])
+            kids.setdefault(f[1], []).append(f[0])
+    out = {}
+    for path in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
+        try:
+            with open(path) as fh:
+                d = json.load(fh)
+            pid, sid = str(d["pid"]), d["sessionId"]
+            prompted = float(d.get("promptedAt") or 0) / 1000
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if name.get(pid) != "claude":
+            continue  # the file of a process that ended
+        tree, todo = 0, [pid]
+        while todo:
+            p = todo.pop()
+            tree += rss.get(p, 0)
+            todo += kids.get(p, [])
+        out[sid] = {"status": d.get("status"), "prompted": prompted, "mb": tree // 1024}
+    return out
+
+
+def overload_skip(s, agent, proc, me=None, failed=0):
+    """Why this live laptop session does not move by itself, '' when it may. The cheap checks; move_checks runs after."""
+    sid, st, quiet = s["session_id"], stage_of(s), overload_num("OVERLOAD_QUIET_S")
+    if sid == me:
+        return "it runs this command"
+    if time.time() - failed < overload_num("OVERLOAD_RETRY_S"):
+        return "its last automatic move failed; tried again later"
+    if agent.get("agent_status") not in ("idle", "done"):
+        return f"it is {agent.get('agent_status') or 'in an unknown state'}"
+    if agent.get("focused"):
+        return "its tab is the one on the owner's screen"
+    if not proc:
+        return "its process was not found"
+    if proc["status"] != "idle":  # «shell»: a background command would stop with the laptop copy, and nobody goes on
+        return f"it has work in the background (status {proc['status']})"
+    if time.time() - proc["prompted"] < quiet or (s["last_prompt_at"] or "") > ago_s(quiet):
+        return f"a prompt came in the last {int(quiet // 60)} minutes"
+    if not st.get("seen") or (s["last_prompt_at"] or "") > st["seen"]:
+        return "a prompt is newer than its last stage"
+    screen = stop_screen("local", agent.get("pane_id"))
+    if not has_input_box(screen):
+        return "no input box on its screen (a question or a dialog)"
+    if box_text(screen):
+        return "a text not sent is in its input box"
+    return ""
+
+
+def laptop_claudes():
+    """{session id: agent} of the Claude panes that Herdr shows on the laptop now."""
+    return {a["agent_session"]["value"]: a for a in herdr_json("agent", "list").get("agents") or []
+            if a.get("agent") == "claude" and (a.get("agent_session") or {}).get("value")}
+
+
+def overload_candidates(c, me=None):
+    """([(sid, MB)] with the most memory first, [log line for each session that stays])."""
+    agents = laptop_claudes()
+    procs, failed = claude_processes(), (overload_state() or {}).get("failed") or {}
+    ok, lines = [], []
+    for s in c.execute("SELECT * FROM sessions WHERE COALESCE(host, 'local')='local' AND ended_at IS NULL AND "
+                       "parked_at IS NULL").fetchall():
+        sid = s["session_id"]
+        if sid not in agents:
+            continue  # not open in a laptop tab
+        why = overload_skip(s, agents[sid], procs.get(sid), me, float(failed.get(sid) or 0))
+        if not why:
+            plan, _, no = move_checks(s["cwd"], sid, snap=True)
+            why = "" if plan else no or "it cannot move"
+        if why:
+            lines.append(f"skip {sid[:8]} «{clip_text(s['title'] or '', 40)}»: {why}")
+        else:
+            ok.append((sid, procs[sid]["mb"]))
+    return sorted(ok, key=lambda x: -x[1]), lines
+
+
+def overload_failed(sid):
+    """Keep the time of a failed move, so this session is not tried again for OVERLOAD_RETRY_S."""
+    def note(st):
+        t = time.time()
+        old = st.get("failed") if isinstance(st.get("failed"), dict) else {}
+        st["failed"] = {**{k: v for k, v in old.items() if t - v < overload_num("OVERLOAD_RETRY_S")}, sid: t}
+    overload_state(note)
+
+
+def overload_unknown(c):
+    """The move whose result did not arrive (NO_ANSWER): read now where that session runs. ([log lines], True when a
+    new move may be tried)."""
+    u = (overload_state() or {}).get("unknown")
+    if not isinstance(u, dict) or not u.get("sid"):
+        return [], True
+    sid, name = u["sid"], u["sid"][:8]
+    s = c.execute("SELECT host, stage FROM sessions WHERE session_id=?", (sid,)).fetchone()
+    failed = c.execute("SELECT 1 FROM events WHERE session_id=? AND type='lost-takeover-failed' AND at>=?",
+                       (sid, u.get("at") or "")).fetchone()
+    if s and (s["host"] or "local") != "local":
+        line = f"moved {name} to task-w{name} (its result came late)"
+    elif s and stage_of(s).get("taking") and time.time() - float(u.get("t") or 0) < OVERLOAD_UNKNOWN_S:
+        return [f"no move: {SERVER_LABEL} still takes {name} over"], False
+    elif failed:
+        overload_failed(sid)
+        line = f"the move of {name} failed on {SERVER_LABEL}: it stays on the laptop"
+    elif s and stage_of(s).get("taking"):
+        line = (f"no result for the move of {name} after {int(OVERLOAD_UNKNOWN_S // 60)} min: look at it with "
+                "`agent-bus sessions`")
+    else:
+        line = f"the move of {name} did not happen: it may be tried again"
+    overload_state(lambda st: st.pop("unknown", None))
+    return [line], True
+
+
+def move_overload(c, me=None, dry=False):
+    """Laptop, when overload_due says so: move one session, the largest that may move. Returns the log lines."""
+    first, go = ([], True) if dry else overload_unknown(c)
+    if not go:
+        return first
+    room, text = server_room()
+    if not room and not dry:
+        return first + [f"no move: no room on {SERVER_LABEL} ({text})"]
+    cands, out = overload_candidates(c, me)
+    out = first + out
+    if dry:
+        return (out + [f"may move {sid[:8]}: {mb} MB" for sid, mb in cands]
+                + [f"{SERVER_LABEL}: {'room' if room else 'no room'} ({text})"])
+    if not cands:
+        return out + ["no move: no session may move"]
+    sid, mb = cands[0]
+
+    def claim_try(st):  # two calls at once: only one gets the try
+        if time.time() - float(st.get("tried") or 0) < overload_num("OVERLOAD_EVERY_S"):
+            return False
+        st["tried"] = time.time()
+        return True
+    if not overload_state(claim_try):
+        return out + ["no move: another call moves one now"]
+    before = claude_processes().get(sid)
+
+    def still():
+        """All cheap checks again on fresh data: the stage takes some seconds, and the owner may have opened that tab,
+        typed there or sent a prompt meanwhile (the local file knows a prompt before the bus does)."""
+        p, a = claude_processes().get(sid), laptop_claudes().get(sid)
+        if not p or not before or p["prompted"] != before["prompted"]:
+            return "it was used during its stage"
+        row = c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
+        why = overload_skip(row, a, p, me) if a and row else "its tab is not open any more"
+        return f"after its stage: {why}" if why else ""
+    asked_at = now()
+    ok, no = move_one(c, sid, idle=True, still=still)
+    if ok:
+        return out + [f"moved {sid[:8]} ({mb} MB) to task-w{sid[:8]}"]
+
+    if no == NO_ANSWER:  # not a failure: the next call reads where the session runs before it tries anything
+        overload_state(lambda st: st.update(unknown={"sid": sid, "at": asked_at, "t": time.time()}))
+        return out + [f"{sid[:8]}: {no}"]
+    overload_failed(sid)
+    return out + [f"no move: {sid[:8]} stays on the laptop: {no}"]
+
+
+def move_overload_cli(argv):
+    """The part of `move-overload` with no bus link. Returns None when the bus part has nothing to do, else a text."""
+    if bus_role() == "server":
+        sys.exit("agent-bus: move-overload runs on the laptop")
+    flag_file = os.path.join(client_dir(), "move-overload.on")
+    if "--on" in argv or "--off" in argv:
+        if "--on" in argv:
+            os.makedirs(client_dir(), exist_ok=True)
+            open(flag_file, "w").close()
+        elif os.path.exists(flag_file):
+            os.remove(flag_file)
+        print("move-overload is " + ("on" if move_overload_on() else "off"))
+        return None
+    if "--dry-run" in argv:
+        bad, text = overload_signal()
+        return f"switch {'on' if move_overload_on() else 'off'}; {'overloaded' if bad else 'not overloaded'} ({text})"
+    due, text = overload_due()
+    overload_log([text] if text else [])
+    return "" if due else None
 
 
 def tell_laptop_lost(c, lost, tied=()):
@@ -13692,7 +14385,7 @@ def cli(argv):
         # Server: take one live staged laptop session over now (the laptop's move-all asks for it over ssh).
         if bus_role() != "server" or not pos:
             sys.exit(f"agent-bus: take-over <session id> runs on {SERVER_LABEL} (the laptop uses move-all)")
-        ok, msg = take_over_now(c, resolve_session(c, pos[0]))
+        ok, msg = take_over_now(c, resolve_session(c, pos[0]), idle="--idle" in args)
         print(("moved: " if ok else "refused: ") + msg)
         sys.exit(0 if ok else 1)
     elif cmd == "move-all":
@@ -13709,6 +14402,16 @@ def cli(argv):
         sys.stdout.flush()
         if "--dry-run" not in args:
             reap_taken_over(c)  # never two copies at work: close the moved laptop copies now (this tab last)
+    elif cmd == "move-overload":
+        # Laptop, from a timed job: main() ran move_overload_cli first (the switch and the count need no bus).
+        dry = "--dry-run" in args
+        lines = move_overload(c, my_session(), dry)
+        if dry:
+            print("\n".join([OVERLOAD_WHY] + lines))
+        else:
+            overload_log(lines)
+            sys.stdout.flush()
+            reap_taken_over(c)  # as move-all: never two copies at work
     elif cmd == "resume":
         # Resume a closed session with a message (router relay, Polar answer). It moves to server first
         # when its work is pushed (move_to_server); otherwise it opens in a laptop tab. Exit 3: it runs now.
@@ -13863,6 +14566,11 @@ def main():
     if sys.argv[1] == "trust":  # a file edit on this machine: no bus link
         print(trust_folder(sys.argv[2] if len(sys.argv) > 2 else "", imports="--imports" in sys.argv[3:]))
         return
+    if sys.argv[1] == "move-overload":  # most calls end here: the switch is off, or the laptop has memory
+        global OVERLOAD_WHY
+        OVERLOAD_WHY = move_overload_cli(sys.argv[2:])
+        if OVERLOAD_WHY is None:
+            return
     if sys.argv[1] == "limit-log":  # a file read of this machine's sweep log: no bus link
         limit_log(sys.argv[2:])
         return

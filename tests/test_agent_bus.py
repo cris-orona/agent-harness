@@ -987,6 +987,17 @@ class ParkTest(BusBase):
         os.remove(os.path.join(os.path.dirname(bus.db_path()), 'ci-cache.json'))
         self.assertEqual(bus.due(self.c, ci_fn=lambda r, x: 'done'), 1)
 
+    def test_ci_status_of_a_repo_gh_cannot_see_is_unknown(self):
+        # gh exits 1 for a repo it cannot see, which was «done».
+        run = lambda rc, err: mock.patch.object(bus.subprocess, 'run', lambda *a, **k: mock.Mock(
+            returncode=rc, stdout='', stderr=err))
+        with run(1, "GraphQL: Could not resolve to a Repository with the name 'your-org/app'. (repository)"):
+            self.assertIsNone(bus.ci_status('app', 1))
+        with run(1, 'some checks failed'):
+            self.assertEqual(bus.ci_status('liveops', 1), 'done')
+        with run(8, ''):
+            self.assertEqual(bus.ci_status('liveops', 1), 'pending')
+
     def test_wake_resumes_with_trigger(self):
         calls = self.park(['person:Alex'])
         bus.match_slack(self.c, [self.msg(text='approved')])
@@ -1114,9 +1125,8 @@ class TextTableTest(unittest.TestCase):
 
     def test_copy_closed_body_names_the_folder(self):
         bus.LANG = 'es'
-        body = bus.txt('copy_closed_body', where='~/work/x')
-        self.assertIn('~/work/x', body)
-        self.assertIn(bus.SERVER_LABEL, body)
+        self.assertIn('~/work/x', bus.txt('closed_used', where='~/work/x'))
+        self.assertIn(bus.SERVER_LABEL, bus.txt('closed_tail'))
 
     def test_every_language_has_every_key(self):
         self.assertEqual(set(bus.TEXTS['en']), set(bus.TEXTS['es']))
@@ -1143,6 +1153,8 @@ class MoveToServerTest(BusBase):
         Path(self.repo, 'a.txt').write_text('a')
         g('add', '.', cwd=self.repo); g('commit', '-qm', 'a', cwd=self.repo); g('push', '-q', 'origin', 'HEAD:main', cwd=self.repo)
         g('branch', '-q', '--set-upstream-to=origin/main', cwd=self.repo)
+        g('config', 'remote.origin.pushurl', self.origin, cwd=self.repo)  # only a GitHub origin moves; a push stays local
+        g('remote', 'set-url', 'origin', 'https://github.com/your-org/demo.git', cwd=self.repo)
         self.g = g
         self.ssh_calls = []
         self.saved = (bus.ssh, bus.copy_transcript, bus.live_agent_sessions)
@@ -1179,9 +1191,182 @@ class MoveToServerTest(BusBase):
         self.assertFalse(ok)
         self.assertEqual(self.c.execute("SELECT host FROM sessions WHERE session_id=?", (A,)).fetchone()['host'], 'local')
 
-    def test_personal_repo_stays(self):
+    def test_personal_repo_moves_with_its_own_origin(self):
+        # The repos of an extra owner (AGENT_BUS_MOVE_OWNERS) move too. Here only the ssh alias of that owner reads them.
+        url = 'git@github-alt:me-dev/app.git'
+        for origin in (url, 'ssh://git@github-alt/me-dev/app.git', 'https://github.com/Me-Dev/app'):
+            self.g('remote', 'set-url', 'origin', origin, cwd=self.repo)
+            plan, why = bus.move_plan(self.repo)
+            self.assertIsNone(why)
+            self.assertEqual((plan['slug'], plan['url'], plan['gmail']), ('me-dev/app', url, 't@t'))
+        ok, cwd = bus.move_to_server(self.c, A, self.row(self.repo))
+        self.assertTrue(ok, cwd)
+        self.assertTrue(any(url in c for c in self.ssh_calls))
+        self.assertTrue(any('$HOME/personal' in c for c in self.ssh_calls))
+
+    def test_unknown_owner_or_no_origin_stays(self):
         self.g('remote', 'set-url', 'origin', 'git@github.com:someone/agent-harness.git', cwd=self.repo)
-        self.assertEqual(bus.move_plan(self.repo), (None, 'not a product repo'))
+        plan, why = bus.move_plan(self.repo)
+        self.assertIsNone(plan)
+        self.assertIn('the origin belongs to someone', why)
+        self.assertIn('your-org, me-dev', why)
+        self.assertEqual(bus.move_fix(why), '')  # the reason says the fix
+        self.g('remote', 'remove', 'origin', cwd=self.repo)
+        plan, why = bus.move_plan(self.repo)
+        self.assertIsNone(plan)
+        self.assertIn('no origin remote', why)
+        self.assertEqual(bus.move_fix(why), '')
+
+    def test_move_url(self):
+        pr, me = 'your-org/liveops', 'me-dev/site'
+        https, ssh_pr, ssh_me = f'https://github.com/{pr}.git', f'git@github.com:{pr}.git', f'git@github-alt:{me}.git'
+        for url, slug, want in (
+                (f'https://github.com/{pr}.git', pr, https), (f'https://github.com/{pr}', pr, https),
+                (f'https://github.com/{pr}/', pr, https), (f'git@github.com:{pr}.git', pr, ssh_pr),
+                (f'ssh://git@github.com/{pr}', pr, ssh_pr),
+                # letter case: GitHub reads the owner and the host without it
+                ('https://GitHub.com/YOUR-ORG/liveops.git', pr, https), ('git@github.com:Me-Dev/site', me, ssh_me),
+                (f'https://github.com/{me}.git', me, ssh_me), (ssh_me, me, ssh_me),
+                (f'ssh://git@github-alt/{me}.git', me, ssh_me),
+                # a credential never goes into the stage
+                (f'https://bot:s3cret@github.com/{pr}.git', pr, https), (f'https://s3cret@github.com/{pr}.git', pr, https),
+                (f'https://u:p@s3cret@github.com/{pr}.git', pr, https), (f'ssh://git:s3cret@github.com/{pr}.git', pr, ssh_pr),
+                (f'{bus.SERVER_LABEL}:git/tool.git', 'server:git/tool.git', '')):
+            self.assertEqual(bus.move_slug(url), slug, url)
+            self.assertEqual(bus.move_url(url, slug), want, url)
+
+    def test_an_owner_name_on_another_host_does_not_move(self):
+        for url in ('git@gitlab.com:me-dev/x', 'https://evil.com/a/me-dev/x', 'git@h:evil/your-org/x',
+                    '/tmp/me-dev/x', 'https://github.com.evil.com/me-dev/x', 'https://evil.com/@github.com/me-dev/x',
+                    'https://evil.com?@github.com/me-dev/x', 'http://github.com/me-dev/x', 'file:///x/me-dev/x',
+                    'https://github.com/evil/me-dev/x', 'https://github.com/me-dev/..', 'https://github.com/me-dev/x\n',
+                    'https://u:s3cret@gitlab.com/me-dev/x', 'ext::sh -c x me-dev/x'):
+            self.assertIsNone(bus.move_slug(url), url)
+            why = bus.move_refusal(url)
+            self.assertNotIn('s3cret', why)
+            self.assertEqual(bus.move_fix(why), '')
+        self.assertIn('belongs to someone,', bus.move_refusal('https://u:s3cret@github.com/someone/x'))
+        self.g('remote', 'set-url', 'origin', 'git@gitlab.com:me-dev/x.git', cwd=self.repo)
+        self.assertIn('not a GitHub URL', bus.move_plan(self.repo)[1])
+
+    def server(self):
+        """A fake server home; bus.ssh runs its commands there. Returns (home, git output function)."""
+        home = os.path.join(self.root, 'srv')
+        os.makedirs(home)
+        env = {**os.environ, 'HOME': home, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0', 'GIT_ALLOW_PROTOCOL': 'file'}
+
+        def ssh(cmd, timeout=40):
+            self.ssh_calls.append(cmd)
+            p = subprocess.run(['/bin/sh', '-c', cmd], capture_output=True, text=True, env=env, timeout=60, cwd=home)
+            self.err = p.stderr
+            return p.returncode, p.stdout
+        bus.ssh = ssh
+        return home, lambda d, *a: subprocess.run(['git', '-C', d, *a], capture_output=True, text=True).stdout.rstrip('\n')
+
+    def plan(self, main, **kw):
+        sha = subprocess.run(['git', '-C', self.repo, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+        return {'main': main, 'top': main, 'slug': 'your-org/demo', 'url': 'file://' + self.origin, 'branch': 'main',
+                'sha': sha, 'gname': 'T User', 'gmail': 't@t', **kw}
+
+    def test_clone_source_order(self):
+        home, out = self.server()
+        desk, desk_url = os.path.join(home, 'release-desk', 'demo'), os.path.join(self.root, 'desk', 'your-org', 'demo.git')
+        self.g('clone', '-q', '--bare', self.origin, desk_url)
+        self.g('clone', '-q', desk_url, desk)
+        origin = lambda n, **kw: (bus.prepare_repos([self.plan(os.path.join(home, n, 'demo'), **kw)]),
+                                  out(os.path.join(home, n, 'demo'), 'remote', 'get-url', 'origin'))
+        self.assertEqual(origin('a'), ((True, None), desk_url))  # 1: the desk's origin
+        self.g('remote', 'set-url', 'origin', '/nowhere/your-org/demo.git', cwd=desk)
+        self.assertEqual(origin('b'), ((True, None), 'file://' + self.origin))  # 2: the built URL
+        self.g('remote', 'set-url', 'origin', '/nowhere/your-org/other.git', cwd=desk)  # a desk clone of another repo
+        self.assertEqual(origin('c'), ((True, None), 'file://' + self.origin))
+        self.assertFalse(origin('d', url='')[0][0])  # 3: git@github.com, which this test does not allow
+        self.assertIn("transport 'ssh' not allowed", self.err)
+
+    def test_a_live_server_session_keeps_the_branch_of_its_checkout(self):
+        home, out = self.server()
+        main = os.path.join(home, 'demo')
+        self.g('clone', '-q', self.origin, main)
+        self.g('checkout', '-q', '-b', 'other', cwd=main)
+        os.makedirs(os.path.join(main, 'src'))
+        with self.c:
+            self.c.execute("UPDATE sessions SET host=?, cwd=? WHERE session_id=?", (bus.SERVER_LABEL, os.path.join(main, 'src'), B))
+        self.assertEqual(bus.live_server_dirs(self.c, B), [])
+        live = bus.live_server_dirs(self.c, A)
+        self.assertEqual(live, [os.path.join(main, 'src')])
+        ok, why = bus.prepare_repos([self.plan(main)], live=live)
+        self.assertFalse(ok)
+        self.assertIn('is on other and a live session works in it (use a worktree for main)', why)
+        self.assertEqual(bus.move_fix(why), '')
+        self.assertEqual(out(main, 'branch', '--show-current'), 'other')
+        with self.c:  # move_to_server and the staged move ask the bus themselves
+            self.c.execute("UPDATE sessions SET cwd=? WHERE session_id=?", (self.repo, B))
+        self.g('fetch', '-q', self.origin, 'main:refs/remotes/origin/main', cwd=self.repo)
+        self.g('checkout', '-q', '-b', 'mine', cwd=self.repo)
+        s = self.row(self.repo)
+        plan = dict(bus.move_plan(self.repo)[0], branch='main')
+        with mock.patch.object(bus, 'move_checks', lambda *a, **k: (plan, [plan], None)):
+            self.assertIn('a live session works in it', bus.move_to_server(self.c, A, s)[1], self.err)
+        # the bus cannot say who is live: refused before any command
+        self.ssh_calls.clear()
+        self.assertEqual(bus.prepare_repos([self.plan(main)], live=bus.live_server_dirs(None, A)), (False, bus.LIVE_UNKNOWN))
+        self.assertEqual(self.ssh_calls, [])
+        # a session in a worktree inside that folder has its own checkout: the main one may switch
+        wt = os.path.join(main, '.worktrees', 'x')
+        self.g('worktree', 'add', '-q', '-b', 'x', wt, cwd=main)
+        self.g('config', 'core.excludesFile', os.path.join(home, 'ign'), cwd=main)
+        Path(home, 'ign').write_text('.worktrees\n')
+        self.assertEqual(bus.prepare_repos([self.plan(main)], live=[wt]), (True, None), self.err)
+        self.assertEqual(out(main, 'branch', '--show-current'), 'main')
+        self.assertEqual(bus.prepare_repos([self.plan(main)], live=[main]), (True, None))  # the same branch: no switch
+
+    def test_hostile_values_stay_text(self):
+        home, out = self.server()
+        bad = '$(touch PWNED) `touch PWNED` \'; touch PWNED; \' " \\ \n touch PWNED\n&& touch PWNED; %s ${x}'
+        pwned = lambda: [d for d, _, f in os.walk(self.root) if 'PWNED' in f]
+        main = os.path.join(home, bad, 'demo')
+        self.assertEqual(bus.prepare_repos([self.plan(main, gname=bad, gmail=bad)], live=[bad, home + bad]), (True, None), self.err)
+        self.assertEqual((out(main, 'config', 'user.name'), out(main, 'config', 'user.email')), (bad, bad))
+        self.g('checkout', '-q', '-b', 'other', cwd=main)
+        r0 = self.plan(main)
+        for change in ({'branch': bad}, {'sha': bad}, {'slug': bad}, {'slug': 'your-org/' + bad, 'main': home + '/n1', 'url': ''},
+                       {'url': bad, 'main': home + '/n2'}, {'url': '--upload-pack=touch PWNED', 'main': home + '/n3', 'slug': 'me-dev/x'},
+                       {'slug': 'server:' + bad, 'main': home + '/n4'}, {'main': bad}, {'top': home + '/t/' + bad, 'branch': bad},
+                       {'snap': {'bundle': bad, 'wip': bad, 'ref': bad}}):
+            with self.subTest(change):
+                r = {**r0, **change}
+                if 'main' in change:
+                    r['top'] = r['main']
+                bus.prepare_repos([r], live=[bad, main + bad])  # refused, or a bad branch or slug that nothing uses
+                self.assertEqual(pwned(), [])
+        self.assertEqual(pwned(), [])
+
+    def test_the_moved_session_reads_what_stayed_on_the_laptop(self):
+        self.g('fetch', '-q', self.origin, 'main:refs/remotes/origin/main', cwd=self.repo)
+        plan = bus.move_plan(self.repo)[0]
+        self.assertEqual(bus.left_behind([plan]), '')
+        with self.c:
+            self.c.execute("UPDATE sessions SET stage='{}' WHERE session_id=?", (A,))
+        self.assertEqual(bus.move_note(self.c, A), bus.MOVE_NOTE)
+        Path(self.repo, 'a.txt').write_text('stashed')
+        self.g('stash', cwd=self.repo)
+        self.g('branch', 'pushed', cwd=self.repo)
+        self.g('checkout', '-q', '-b', 'side', cwd=self.repo)
+        self.g('commit', '-q', '--allow-empty', '-m', 'side', cwd=self.repo)
+        self.g('checkout', '-q', plan['branch'], cwd=self.repo)
+        Path(self.repo, '.git', 'info', 'exclude').write_text('.env.local\nnode_modules\nnotes.txt\n*.log\n')
+        os.makedirs(os.path.join(self.repo, 'node_modules', 'x'))
+        for f in ('.env.local', 'notes.txt', 'a.log', 'node_modules/x/i.js'):
+            Path(self.repo, f).write_text('SECRET=1')
+        want = f"1 stash, 1 branch with unpushed commits (side), ignored files (.env.local, notes.txt) in {plan['top']}"
+        self.assertEqual(bus.left_behind([plan]), want)
+        ok, why = bus.move_to_server(self.c, A, self.row(self.repo))
+        self.assertTrue(ok, why)
+        self.assertEqual(bus.move_note(self.c, A), f'{bus.MOVE_NOTE}On the laptop remain, not moved: {want}. ')
+
+    def test_personal_folder_resumes_in_personal(self):
+        personal = os.path.join(os.path.expanduser('~'), 'personal')
+        self.assertEqual(bus.move_plan(personal), ({'cwd': personal, 'top': None}, None))
 
     def test_server_private_repo_moves(self):
         # A private repo kept only on the server has a server origin and moves like a product repo.
@@ -1231,6 +1416,28 @@ class MoveToServerTest(BusBase):
         self.assertIn('READY', p.stdout, p.stderr)
         url = subprocess.run(['git', '-C', main, 'remote', 'get-url', 'origin'], capture_output=True, text=True).stdout.strip()
         self.assertEqual(url, bare)
+
+    def test_prepare_clones_a_personal_repo_from_its_url(self):
+        # Not from GitHub by the slug, and not from a release-desk clone with the same folder name.
+        fake_home = os.path.join(self.root, 'srv')
+        desk = os.path.join(fake_home, 'release-desk', 'demo')
+        self.g('clone', '-q', self.origin, desk)
+        self.g('remote', 'set-url', 'origin', '/nowhere/wrong.git', cwd=desk)
+        sha = subprocess.run(['git', '-C', self.repo, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+        main = os.path.join(fake_home, 'personal', 'demo')
+        r = {'main': main, 'top': main, 'slug': 'me-dev/demo', 'url': 'file://' + self.origin, 'branch': 'main',
+             'sha': sha, 'gname': 'T User', 'gmail': 't@t'}
+        env = {**os.environ, 'HOME': fake_home, 'GIT_CONFIG_NOSYSTEM': '1'}
+
+        def prepare(**kw):
+            q = {k: bus.shlex_quote(v) for k, v in bus.prepare_vars({**r, **kw}).items()}
+            return subprocess.run(['bash', '-c', bus.PREPARE_SH % q], capture_output=True, text=True, env=env, timeout=60)
+        self.assertNotEqual(prepare(url='').returncode, 0)  # no URL: refused, never a guess
+        self.assertFalse(os.path.exists(main))
+        p = prepare()
+        self.assertIn('READY', p.stdout, p.stderr)
+        conf = lambda k: subprocess.run(['git', '-C', main, 'config', '--local', k], capture_output=True, text=True).stdout.strip()
+        self.assertEqual((conf('remote.origin.url'), conf('user.name'), conf('user.email')), (r['url'], 'T User', 't@t'))
 
     def test_home_resumes_in_work(self):
         plan, why = bus.move_plan(os.path.expanduser('~'))
@@ -4511,6 +4718,8 @@ class StageBase(BusBase):
         Path(self.repo, 'a.txt').write_text('a')
         g('add', '.', cwd=self.repo); g('commit', '-qm', 'a', cwd=self.repo); g('push', '-q', 'origin', 'HEAD:main', cwd=self.repo)
         g('branch', '-q', '--set-upstream-to=origin/main', cwd=self.repo)
+        g('config', 'remote.origin.pushurl', self.origin, cwd=self.repo)  # only a GitHub origin moves; a push stays local
+        g('remote', 'set-url', 'origin', 'https://github.com/your-org/demo.git', cwd=self.repo)
         self.g = g
         self.home = os.path.join(self.root, 'home')
         os.makedirs(os.path.join(self.home, '.claude', 'projects', 'p'))
@@ -4568,7 +4777,7 @@ class StageSessionTest(StageBase):
         self.assertGreaterEqual(st['seen'], before)
         self.assertEqual(len(st['repos']), 1)
         r = st['repos'][0]
-        self.assertEqual(set(r), {'main', 'top', 'slug', 'branch', 'sha'})
+        self.assertEqual(set(r), set(bus.PLAN_KEYS))
         self.assertEqual(r['slug'], 'your-org/demo')
         self.assertEqual(len(self.events('stage')), 1)
 
@@ -4806,6 +5015,58 @@ class TranscriptScanTest(unittest.TestCase):
         self.assertNotIn(f'{home}/demo-wt/later', bus.used_repo_dirs(A))
         os.makedirs(os.path.join(home, 'demo-wt', 'later', '.git'))
         self.assertIn(f'{home}/demo-wt/later', bus.used_repo_dirs(A))
+
+    def test_a_loose_name_with_a_space_keeps_the_session(self):
+        # The scan reads a path up to the first space, so it sees personal/Tax: a name that does not exist.
+        os.makedirs(os.path.join(self.home, 'personal', 'Tax 2026'))
+        os.makedirs(os.path.join(self.home, 'personal', 'Taxes', '.git'))
+        self.line('cat ~/personal/gone/a.md ~/personal/Ta')  # nothing there, and «Taxes» does not go on with a space
+        self.assertEqual(bus.loose_personal(A), '')
+        self.line('cat "$HOME/personal/x" "~/personal/Tax 2026/a.md"')
+        self.assertEqual(bus.loose_personal(A), '~/personal/Tax 2026')
+        self.assertIn('it used ~/personal/Tax 2026,', bus.move_checks(os.path.join(self.home, 'work'), A, snap=True)[2])
+
+    def test_a_session_in_personal_stays_with_what_changed_there(self):
+        # A relative path in a command names no folder: `python3 gen.py > notes/out.csv`.
+        personal = os.path.join(self.home, 'personal')
+        for d in ('notes', 'app/.git', '.cache'):
+            os.makedirs(os.path.join(personal, d))
+        for name in ('old.md', 'notes/old.md'):
+            Path(personal, name).write_text('x')
+        time.sleep(0.05)
+        start = time.time()
+        stamp = bus.datetime.fromtimestamp(start, bus.timezone.utc).isoformat().replace('+00:00', 'Z')
+        with open(self.f, 'a') as fh:
+            fh.write(json.dumps({'type': 'user', 'timestamp': stamp}) + '\n')
+        self.assertAlmostEqual(bus.transcript_start(self.f), start, places=3)
+        time.sleep(0.05)
+        for name in ('app/a.ts', '.cache/x'):  # a repo, and a hidden folder
+            Path(personal, name).write_text('x')
+        self.assertIsNone(bus.move_checks(personal, A, snap=True)[2])
+        out = Path(personal, 'notes', 'out.csv')
+        out.write_text('x')
+        os.utime(out, (start - 60, start - 60))  # a file that is copied in keeps its old time
+        self.assertEqual(bus.move_checks(personal, A, snap=True)[2],
+                         'it runs in ~/personal and ~/personal/notes changed after it started, which is in no git repo '
+                         'and would stay behind')
+        self.assertIsNone(bus.move_checks(os.path.join(self.home, 'work'), A, snap=True)[2])  # it runs elsewhere
+
+    def test_loose_files_in_personal_keep_the_session(self):
+        # Most of ~/personal is in no repo. A file there does not move, so the session stays with it.
+        for d in ('personal/app/.git', 'personal/wts/a/.git', 'personal/drafts', 'personal/bare'):
+            os.makedirs(os.path.join(self.home, d))
+        Path(self.home, 'personal/drafts/a.md').write_text('x')
+        self.line(f'ls {self.home}/personal {self.home}/personal/wts {self.home}/personal/bare ~/personal/app/src')
+        self.assertEqual(bus.loose_personal(A), '')
+        self.assertEqual(bus.used_repo_dirs(A), [f'{self.home}/personal/app'])
+        self.line('cat ~/personal/drafts/a.md')
+        self.assertEqual(bus.loose_personal(A), '~/personal/drafts')
+        plan, _, why = bus.move_checks(os.path.join(self.home, 'work'), A, snap=True)
+        self.assertIsNone(plan)
+        self.assertEqual(why, 'it used ~/personal/drafts, which is in no git repo and would stay behind')
+        self.assertIn('put that folder in a git repo', bus.move_fix(why))
+        os.makedirs(os.path.join(self.home, 'personal/drafts/.git'))  # it is a repo now
+        self.assertEqual(bus.loose_personal(A), '')
 
     def test_an_old_cache_is_scanned_again(self):
         os.makedirs(os.path.join(self.home, 'demo-wt', 'fix', '.git'))
@@ -5976,7 +6237,7 @@ class LostTakeoverTest(DeliverBase):
         bus.wake = self.saved['wake']
         bus._wake_one = self.saved['_wake_one']
 
-        def prepare(repos, before_each=None):
+        def prepare(repos, before_each=None, live=()):
             # the laptop returns: its hook touches the row (last_seen up, ended_at cleared) during the prepare
             bus.touch(self.c, A, bus.now())
             return True, None
@@ -6161,7 +6422,7 @@ class LostTakeoverTest(DeliverBase):
 
     def test_a_moved_session_keeps_no_taking_and_can_stage_again_on_the_laptop(self):
         bus.wake, bus._wake_one = self.saved['wake'], self.saved['_wake_one']
-        with mock.patch.object(bus, 'prepare_repos', lambda repos, before_each=None: (True, None)):
+        with mock.patch.object(bus, 'prepare_repos', lambda repos, before_each=None, live=(): (True, None)):
             out = bus.take_over_lost(self.c)
         self.assertTrue(out[0].startswith('moved: '), out)
         self.assertEqual(self.s()['host'], bus.SERVER_LABEL)
@@ -6222,7 +6483,7 @@ class MoveAllTest(DeliverBase):
         self.asked.append(sid)
         os.environ['AGENT_BUS_ROLE'] = 'server'
         try:
-            ok, msg = bus.take_over_now(self.c, sid)
+            ok, msg = bus.take_over_now(self.c, sid, idle=' --idle ' in cmd)
         finally:
             os.environ['AGENT_BUS_ROLE'] = 'local'
         return (0 if ok else 1), ('moved: ' if ok else 'refused: ') + msg + '\n'
@@ -6296,12 +6557,12 @@ class MoveAllTest(DeliverBase):
 
         def checks(cwd, sid, snap=False):
             seen.append((sid, snap))
-            return (None, None, '~/demo: not a product repo') if sid == B else ({'cwd': cwd}, [], None)
+            return (None, None, '~/demo: not a git repo') if sid == B else ({'cwd': cwd}, [], None)
         with mock.patch.object(bus, 'move_checks', checks):
             rows = dict((r[0], r[2]) for r in bus.move_all(self.c, dry=True))
         self.assertEqual(sorted(seen), [(A, True), (B, True)])
-        self.assertEqual(rows, {A[:8]: 'would stage and move', B[:8]: 'refused: ~/demo: not a product repo. Fix: only '
-                                'GitHub product repos and server repos can move'})
+        self.assertEqual(rows, {A[:8]: 'would stage and move', B[:8]: 'refused: ~/demo: not a git repo. Fix: start '
+                                'the session in a repo folder, in ~/work or in ~/personal'})
         self.assertEqual((self.staged, self.asked), ([], []))
 
     def test_fix_is_empty_when_the_reason_says_it(self):
@@ -6326,6 +6587,306 @@ class MoveAllTest(DeliverBase):
                            env=dict(os.environ, AGENT_BUS_ROLE='local'))
         self.assertNotEqual(p.returncode, 0)
         self.assertIn('runs on server', p.stderr)
+
+
+class MoveOverloadTest(MoveAllTest):
+    """`agent-bus move-overload`: the laptop is short of memory, one idle session goes to the server."""
+    BOX = '────────\n❯ {}\n────────\n'
+
+    def setUp(self):
+        super().setUp()
+        self.clock = time.time()
+        self.swap, self.free, self.level = 80, 50, 2
+        self.tmux, self.pages, self.polar, self.room_rc = 3, 400000, {'POLAR_TASK_MAX': '14'}, 0
+        self.agents = {x: {'agent': 'claude', 'agent_session': {'value': x}, 'agent_status': 'idle', 'focused': False,
+                           'pane_id': p} for x, p in ((A, 'w4:p1'), (B, 'w4:p2'))}
+        self.procs = {A: {'status': 'idle', 'prompted': 0, 'mb': 300}, B: {'status': 'idle', 'prompted': 0, 'mb': 900}}
+        self.box = {}
+        self.checks = {}
+        for sid in (A, B):
+            self.set_session(sid, last_prompt_at=minutes_ago(30))
+        env = mock.patch.dict(os.environ, {'AGENT_BUS_MOVE_OVERLOAD': '1',
+                                           'AGENT_BUS_CLIENT_DIR': os.path.join(self.tmp.name, 'client')})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop('AGENT_BUS_NO_MOVE', None)  # _isolate sets it; no real move here: every call out is a fake
+        for x in (mock.patch.object(bus, 'local_out', self.fake_out),
+                  mock.patch.object(bus, 'claude_processes', lambda: {k: dict(v) for k, v in self.procs.items()}),
+                  mock.patch.object(bus, 'herdr_json', lambda *a: {'agents': list(self.agents.values())}),
+                  mock.patch.object(bus, 'stop_screen', lambda h, p: self.box.get(p, self.BOX.format(''))),
+                  mock.patch.object(bus, 'move_checks', lambda cwd, sid, snap=False: (
+                      (None, None, self.checks[sid]) if sid in self.checks else ({'cwd': cwd}, [], None))),
+                  mock.patch.object(bus.time, 'time', lambda: self.clock)):
+            x.start()
+            self.addCleanup(x.stop)
+
+    def fake_out(self, *argv):
+        return {'vm.swapusage': f'total = 1000.00M  used = {self.swap * 10}.00M  free = 1.00M',
+                'memory_pressure': f'System-wide memory free percentage: {self.free}%',
+                'kern.memorystatus_vm_pressure_level': f'{self.level}\n'}[argv[-1]]
+
+    def test_room_cmd_reads_a_plist_only_when_set(self):
+        self.assertNotIn('plutil', bus.room_cmd())
+        with mock.patch.object(bus, 'POLAR_PLIST', '~/Library/LaunchAgents/polar.plist'):
+            self.assertIn('- "$HOME"/Library/LaunchAgents/polar.plist', bus.room_cmd())
+
+    def fake_ssh(self, cmd, timeout=40):
+        if cmd == bus.room_cmd():
+            vm = (f'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: {self.pages}.\n'
+                  'Pages inactive: 0.\nPages speculative: 0.\n')
+            names = 'release-desk\n' + ''.join(f'task-{i}\n' for i in range(self.tmux))
+            return self.room_rc, f'{names}@@\n{vm}@@\n{json.dumps(self.polar)}\n'
+        self.assertIn(' take-over --idle ', cmd)
+        return super().fake_ssh(cmd, timeout)
+
+    def tick(self, after=300):
+        """One call of the command, as main() runs it."""
+        self.clock += after
+        due, text = bus.overload_due()
+        return ([text] if text else []) + (bus.move_overload(self.c) if due else [])
+
+    def ticks(self, n):
+        return [self.tick() for _ in range(n)][-1]
+
+    def assertNoMove(self):
+        self.assertEqual((self.asked, self.s()['host'], self.s(B)['host']), ([], 'local', 'local'))
+
+    def test_not_overloaded(self):
+        for swap, free, level in ((80, 50, 1), (60, 10, 4)):
+            self.swap, self.free, self.level = swap, free, level
+            self.assertEqual(self.ticks(4), [])
+        self.assertNoMove()
+
+    def test_unreadable_memory_is_no_overload(self):
+        with mock.patch.object(bus, 'local_out', lambda *a: ''):
+            self.assertEqual(self.ticks(4), [])
+        self.assertNoMove()
+
+    def test_overloaded_once_or_not_in_a_row(self):
+        self.assertIn('check 1 of 3', self.tick()[0])
+        self.assertIn('check 2 of 3', self.tick()[0])
+        self.level = 1
+        self.assertEqual(self.tick(), [])
+        self.level = 2
+        self.assertIn('check 1 of 3', self.tick()[0])
+        self.tick()
+        self.assertIn('check 1 of 3', self.tick(after=3600)[0])  # the Mac slept
+        self.assertNoMove()
+
+    def test_overloaded_three_times_moves_the_largest_one(self):
+        out = self.ticks(3)
+        self.assertEqual(out[-1], f'moved {B[:8]} (900 MB) to task-w{B[:8]}')
+        self.assertEqual((self.asked, self.s(B)['host'], self.s()['host']), ([B], bus.SERVER_LABEL, 'local'))
+        ev = self.c.execute("SELECT data FROM events WHERE session_id=? AND type='taken-over'", (B,)).fetchone()
+        self.assertEqual(json.loads(ev[0])['reason'], 'overload')
+        w = self.c.execute("SELECT met_by FROM waits WHERE session_id=?", (B,)).fetchone()
+        self.assertIn('short of memory', json.loads(w[0])['summary'])
+
+    def test_one_move_in_ten_minutes(self):
+        self.ticks(3)
+        del self.agents[B]
+        self.assertIn('no other one yet', self.tick()[0])
+        self.assertEqual(self.asked, [B])
+        self.tick()
+        self.assertEqual(self.asked, [B, A])
+
+    def test_no_room_on_the_server(self):
+        self.tmux = 14
+        self.assertIn('14 of 14 sessions', self.ticks(3)[-1])
+        self.tmux, self.pages = 3, 100000  # 1.5 GB
+        self.assertIn('1.5 GB free (minimum 2.5)', self.tick()[-1])
+        self.pages, self.polar = 400000, {}
+        self.tmux = 4
+        self.assertIn('4 of 4 sessions', self.tick()[-1])  # Polar's own default
+        self.room_rc = 255
+        self.assertIn(f'{bus.SERVER_LABEL} did not answer', self.tick()[-1])
+        self.assertNoMove()
+        self.assertEqual(self.staged, [])
+
+    def test_no_eligible_session_gives_a_reason_for_each(self):
+        now_ms = lambda: self.clock + 900
+        for change, why in (
+                (lambda: self.agents[B].update(agent_status='working'), 'it is working'),
+                (lambda: self.agents[B].update(focused=True), "on the owner's screen"),
+                (lambda: self.procs[B].update(status='shell'), 'work in the background'),
+                (lambda: self.procs.pop(B), 'process was not found'),
+                (lambda: self.procs[B].update(prompted=now_ms()), 'a prompt came in the last 10 minutes'),
+                (lambda: self.set_session(B, last_prompt_at=bus.now()), 'a prompt came in the last 10 minutes'),
+                (lambda: self.set_session(B, stage=json.dumps(dict(self.stage, seen=minutes_ago(40)))),
+                 'newer than its last stage'),
+                (lambda: self.box.update({'w4:p2': self.BOX.format('a draft')}), 'a text not sent'),
+                (lambda: self.box.update({'w4:p2': 'Do you want to proceed?'}), 'no input box'),
+                (lambda: self.checks.update({B: 'it used files in ~/Downloads'}), 'it used files in ~/Downloads')):
+            with self.subTest(why):
+                self.agents[B].update(agent_status='idle', focused=False)
+                self.procs[B] = {'status': 'idle', 'prompted': 0, 'mb': 900}
+                self.set_session(B, last_prompt_at=minutes_ago(30), stage=json.dumps(self.stage))
+                self.box.clear()
+                self.checks = {A: '~/demo: not a git repo'}
+                change()
+                out = self.ticks(3)
+                self.assertEqual(out[-1], 'no move: no session may move')
+                skips = [x for x in out if x.startswith('skip ')]
+                self.assertEqual(len(skips), 2, out)
+                self.assertIn(why, next(x for x in skips if B[:8] in x))
+        self.assertNoMove()
+
+    def test_a_prompt_during_the_stage_keeps_it_on_the_laptop(self):
+        stage = self.fake_stage
+
+        def used(c, sid, *a, **kw):
+            self.procs[sid]['prompted'] = self.clock
+            return stage(c, sid, *a, **kw)
+        with mock.patch.object(bus, 'stage_session', used):
+            self.assertIn('it was used during its stage', self.ticks(3)[-1])
+        self.assertNoMove()
+
+    def test_the_owner_at_the_tab_during_the_stage_keeps_it_on_the_laptop(self):
+        stage = self.fake_stage
+        for change, why in ((lambda: self.box.update({'w4:p2': self.BOX.format('a draft')}), 'a text not sent'),
+                            (lambda: self.agents[B].update(focused=True), "its tab is the one on the owner's screen"),
+                            (lambda: self.agents[B].update(agent_status='working'), 'it is working'),
+                            (lambda: self.agents.pop(B), 'its tab is not open any more')):
+            with self.subTest(why):
+                self.agents[B] = dict(self.agents[A], agent_session={'value': B}, pane_id='w4:p2')
+                self.box.clear()
+                self.checks = {A: '~/demo: not a git repo'}
+
+                def during(c, sid, *a, **kw):
+                    change()
+                    return stage(c, sid, *a, **kw)
+                with mock.patch.object(bus, 'stage_session', during):
+                    self.assertIn(f'after its stage: {why}', self.ticks(3)[-1])
+                self.assertNoMove()
+                self.clock += 7 * 3600
+
+    def test_no_answer_is_not_a_failure_and_a_late_success_counts(self):
+        calls = []
+        with mock.patch.object(bus, 'ssh', lambda cmd, timeout=40: (
+                self.fake_ssh(cmd, timeout) if cmd == bus.room_cmd() else calls.append(cmd) or (1, ''))):
+            self.assertIn('result unknown', self.ticks(3)[-1])
+            self.set_session(B, stage=json.dumps(dict(self.stage, taking='x')))
+            for _ in range(4):  # it runs on the server still: no try for any session
+                self.tick()
+        self.assertEqual((len(calls), self.s()['host']), (1, 'local'))
+        self.assertNotIn(B, bus.overload_state().get('failed') or {})
+        self.set_session(B, host=bus.SERVER_LABEL, stage=json.dumps(self.stage))
+        del self.agents[B]
+        out = self.tick() + self.tick()
+        self.assertIn(f'moved {B[:8]} to task-w{B[:8]} (its result came late)', out)
+        self.assertEqual(self.asked, [A])  # then the next one goes
+        self.assertNotIn('unknown', bus.overload_state())
+
+    def test_no_answer_then_a_failure_or_nothing(self):
+        def lost():
+            bus.overload_state(lambda st: st.update(unknown={'sid': B, 'at': minutes_ago(5), 't': self.clock}))
+        lost()
+        self.assertEqual(bus.overload_unknown(self.c), ([f'the move of {B[:8]} did not happen: it may be tried again'], True))
+        self.assertNotIn(B, bus.overload_state().get('failed') or {})
+        lost()
+        self.set_session(B, stage=json.dumps(dict(self.stage, taking='x')))
+        self.clock += bus.OVERLOAD_UNKNOWN_S + 1
+        line, go = bus.overload_unknown(self.c)
+        self.assertIn('no result for the move', line[0])
+        self.assertTrue(go)
+        lost()
+        self.set_session(B, stage=json.dumps(self.stage))
+        with self.c:
+            bus.event(self.c, B, 'lost-takeover-failed', {})
+        self.assertIn(f'failed on {bus.SERVER_LABEL}', bus.overload_unknown(self.c)[0][0])
+        self.assertIn(B, bus.overload_state()['failed'])
+
+    def test_move_all_says_that_a_result_is_unknown(self):
+        with mock.patch.object(bus, 'ssh', lambda cmd, timeout=40: (1, '')):
+            self.assertEqual(bus.move_one(self.c, A), (False, bus.NO_ANSWER))
+        self.assertIn('run move-all again', bus.move_fix(bus.NO_ANSWER))
+
+    def test_the_server_refuses_a_prompt_newer_than_the_stage(self):
+        self.set_session(B, last_prompt_at=bus.now())
+        self.assertEqual(bus.take_over_now(self.c, B, idle=True), (False, 'it got a prompt after its stage'))
+        self.assertTrue(bus.take_over_now(self.c, B)[0])  # move-all: the owner asked
+
+    def test_a_failed_move_goes_to_the_next_session(self):
+        self.refuse[B] = 'the snapshot copy failed'
+        self.assertIn(f'{B[:8]} stays on the laptop: the snapshot copy failed', self.ticks(3)[-1])
+        self.assertNoMove()
+        out = self.ticks(2)
+        self.assertTrue(any(B[:8] in x and 'last automatic move failed' in x for x in out), out)
+        self.assertEqual(self.asked, [A])
+
+    def test_switch_off(self):
+        os.environ['AGENT_BUS_MOVE_OVERLOAD'] = '0'
+        self.assertEqual(self.ticks(4), [])
+        self.assertIsNone(bus.move_overload_cli([]))
+        self.assertFalse(os.path.exists(os.path.join(bus.client_dir(), 'move-overload.json')))
+        del os.environ['AGENT_BUS_MOVE_OVERLOAD']
+        self.assertFalse(bus.move_overload_on())  # the default
+        with mock.patch('builtins.print'):
+            bus.move_overload_cli(['--on'])
+            self.assertTrue(bus.move_overload_on())
+            with mock.patch.dict(os.environ, {'AGENT_BUS_NO_MOVE': '1'}):
+                self.assertFalse(bus.move_overload_on())
+            bus.move_overload_cli(['--off'])
+        self.assertFalse(bus.move_overload_on())
+        self.assertNoMove()
+
+    def test_the_log_file_gets_each_line(self):
+        with mock.patch('builtins.print'):
+            bus.overload_log(['skip x: why', 'no move'])
+        text = Path(bus.client_dir(), 'move-overload.log').read_text().splitlines()
+        self.assertEqual([x.split(' ', 1)[1] for x in text], ['skip x: why', 'no move'])
+
+    def test_reap_of_a_used_copy_sends_the_card(self):
+        # Nobody saw a table of this move, so work after the stage must reach the owner.
+        bus.take_over_now(self.c, B, idle=True)
+        cards = []
+        with mock.patch.object(bus, 'laptop_polar_notice', lambda *a: cards.append(a)), \
+                mock.patch.object(bus, 'transcript_file', lambda sid: self.tfile), \
+                mock.patch.object(bus, 'tab_of_pane', lambda p: None):
+            bus.reap_taken_over(self.c, agents=[dict(self.agents[B], agent_status='working')])
+        self.assertEqual(len(cards), 1)
+        self.assertIn('short of memory', cards[0][1])
+
+    def reap_with_draft(self, idle, draft):
+        self.assertTrue(bus.take_over_now(self.c, B, idle=idle)[0])
+        self.box['w4:p2'] = self.BOX.format(draft)
+        cards, order = [], []
+        with mock.patch.object(bus, 'laptop_polar_notice', lambda *a: cards.append(a)), \
+                mock.patch.object(bus, 'transcript_file', lambda sid: self.tfile), \
+                mock.patch.object(bus, 'stop_screen', lambda h, p: order.append('read') or self.box[p]), \
+                mock.patch.object(bus, 'tab_of_pane', lambda p: 't1'), \
+                mock.patch.object(bus, 'herdr', lambda *a: order.append(a[1])):
+            self.assertEqual(bus.reap_taken_over(self.c, agents=[self.agents[B]]), [B])
+        return cards, order
+
+    def test_reap_puts_a_text_not_sent_in_the_card(self):
+        cards, order = self.reap_with_draft(True, 'mi idea a medias')
+        self.assertEqual((len(cards), order), (1, ['read', 'close']))
+        self.assertIn('«mi idea a medias»', cards[0][1])
+        self.assertNotIn('siguió trabajando', cards[0][1])
+
+    def test_reap_of_an_idle_copy_sends_no_card(self):
+        self.assertEqual(self.reap_with_draft(True, ''), ([], ['read', 'close']))
+
+    def test_reap_after_move_all_does_not_read_the_box(self):
+        self.assertEqual(self.reap_with_draft(False, 'mi idea a medias'), ([], ['close']))
+
+
+for _name in [n for n in dir(MoveAllTest) if n.startswith('test_')]:
+    setattr(MoveOverloadTest, _name, None)  # the base class runs its own tests
+
+
+class ClaudeProcessesTest(unittest.TestCase):
+    def test_tree_memory_and_ended_processes(self):
+        with tempfile.TemporaryDirectory() as home:
+            d = Path(home, '.claude/sessions')
+            d.mkdir(parents=True)
+            for pid, sid in ((10, 'live'), (20, 'reused'), (30, 'gone')):
+                (d / f'{pid}.json').write_text(json.dumps({'pid': pid, 'sessionId': sid, 'status': 'idle',
+                                                           'promptedAt': 5000}))
+            ps = '10 1 1024 claude\n11 10 2048 /bin/zsh\n12 11 1024 node\n20 1 9999 vim\n'
+            with mock.patch.dict(os.environ, {'HOME': home}), mock.patch.object(bus, 'local_out', lambda *a: ps):
+                self.assertEqual(bus.claude_processes(), {'live': {'status': 'idle', 'prompted': 5.0, 'mb': 4}})
 
 
 class TakeoverDeliveryTest(DeliverBase):

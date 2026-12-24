@@ -75,6 +75,10 @@ its full text again to the session or its handoff successor. It refuses a row th
 already be typed, the wait was cancelled, past its 3 days, an agent machine, an unknown session, or a `--if-live`
 row). A handoff successor that starts now has no pane yet: a message for it stays queued for up to 10 minutes
 (`SUCCESSOR_START_S`) and does not go to the inbox.
+`agent-bus move-all` (client role) moves the live laptop sessions to the server. A session moves only when the repos
+it used are on GitHub with an allowed owner, or on the server. `agent-bus move-overload` (macOS) moves one idle
+session when the laptop is short of memory. It is off until `--on`; run it from cron or launchd every 5 minutes.
+
 A pinned session (`pin [label] [--initiative <slug>]`, table `session_pins`) is marked as hand-watched, so a tool that
 tidies idle sessions can skip it. `pin` renames the Herdr tab to «📌 label» (best effort); `unpin` gives the tab its
 number back when the label still starts with the pin emoji; `pins [--ids]` lists the live pins.
@@ -228,6 +232,10 @@ POLAR_BIN=~/polar/bin/polar
 | `AGENT_BUS_LANG` | `en` or `es`: the fixed owner-facing texts (attach line, two-copies and taken-over notices, prod-op card) | `en` |
 | `AGENT_BUS_MODEL_FULL_CMD` | command that exits 0 when the premium model is at its limit (then new sessions start on `opus`) | unset (never full) |
 | `AGENT_BUS_MOVE_NOTE_TOOLS` | sentence about the CLI tools that need no browser, in the note of a session moved to the server | `CLI tools need no browser here.` |
+| `AGENT_BUS_MOVE_OWNERS` | comma list of more GitHub owners (`owner` or `owner=ssh-alias`) whose repos may move to the server, besides `AGENT_BUS_GH_ORG` | none |
+| `AGENT_BUS_LOOSE_ROOT` | folder in `~` that is mostly loose folders; a session that used a file of it that is in no Git repo stays on the laptop | `personal` |
+| `AGENT_BUS_MOVE_OVERLOAD` | `1` or `0`: turns `move-overload` on or off, over the `--on` / `--off` switch | off |
+| `AGENT_BUS_POLAR_PLIST` | launchd plist on the server from which `move-overload` reads `POLAR_TASK_MAX` and `POLAR_TASK_MIN_FREE_GB` | none: 4 sessions, 2.5 GB |
 | `POLAR_NOTIFY_SKIP_EXTRA` | comma list of extra requester prefixes polar-notify skips | none |
 
 ## Not included, and why
