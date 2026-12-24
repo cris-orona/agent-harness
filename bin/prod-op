@@ -23,7 +23,8 @@ Lanes (fixed rules in prod-op; the agent cannot choose one; PROD_OP_LANES=off pu
      on the pinned copy, exits 0 within PROD_OP_DRY_TIMEOUT (300 s). At most S_DAILY_MAX (10) S runs a day
      (PROD_OP_S_DAILY_MAX can only lower it); S_FAIL_MAX (2) failed S runs in a UTC day close lane S until the next
      day. PROD_OP_STANDING=off or PROD_OP_LANES=off, in the environment or in the tmux global environment, turns
-     S off. A failed check gives the lane without S, with the reason in lane_rule (prod-op show / list). A notice
+     S off. A failed check gives the lane without S, with the reason in lane_rule (prod-op show / list; a Go
+     card starts with that reason). A notice
      card offers Undo only when run.sh has a real `undo` case.
   B  one Go card per step, marked "(B)" so the approval app can group them: a plugin kind whose `lane` function says
      B, and a script folder with a CARRIL file that says B and an `undo` mode in run.sh.
@@ -32,7 +33,7 @@ Lanes (fixed rules in prod-op; the agent cannot choose one; PROD_OP_LANES=off pu
 
 Every `request` needs `--explain-file FILE`, a Markdown text for the owner with four headings (any `#` level):
 "What it does", "Who it affects / what it sends", "Real example", "How to undo" (the Spanish set when
-AGENT_BUS_LANG=es). At least 200 characters. The Go card shows this text, the dry run (first 20 lines), the file
+AGENT_BUS_LANG=es). At least 200 characters. The Go card shows the lane reason, this text, the dry run (first 20 lines), the file
 list and `prod-op show ID`: the owner must understand the step from the card alone. Say who gets a message, in
 which channel, with what text.
 
@@ -72,6 +73,7 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -277,7 +279,7 @@ TEXTS = {
     'en': {'title': 'Production: ', 'exact': 'Exact change: ', 'go': 'Run in production', 'no': 'Do not run',
            'why_err': '--why: one plain line for the owner',
            'script_detail': 'Script {name}, files: {names}. Read it first: prod-op show ID',
-           'dry_head': 'Dry run (first 20 lines)', 'no_output': '(no output)', 'files_head': 'Files',
+           'why_head': 'Why it needs your Go', 'dry_head': 'Dry run (first 20 lines)', 'no_output': '(no output)', 'files_head': 'Files',
            'read_first': 'Read first:', 'replaces': 'Replaces the card of rehearsal #{n}, which no longer runs.', 'a_ok_title': 'Production (A, ran): ', 'a_fail_title': 'Production (A, failed): ',
            'a_ok_line': 'Done without a Go by a fixed rule: ', 'a_fail_line': 'Failed; nothing changed, or check it: ',
            'a_section': '## Lane A\nIt ran without a Go because the rule "{rule}" allows it. ',
@@ -303,7 +305,7 @@ TEXTS = {
     'es': {'title': 'Producción: ', 'exact': 'Cambio exacto: ', 'go': 'Correr en producción', 'no': 'No correr',
            'why_err': '--why: one plain line in Spanish for the owner',
            'script_detail': 'Script {name}, archivos: {names}. Ver antes: prod-op show ID',
-           'dry_head': 'Prueba en seco (primeras 20 líneas)', 'no_output': '(sin salida)', 'files_head': 'Archivos',
+           'why_head': 'Por qué pide tu Go', 'dry_head': 'Prueba en seco (primeras 20 líneas)', 'no_output': '(sin salida)', 'files_head': 'Archivos',
            'read_first': 'Ver antes:', 'replaces': 'Reemplaza la tarjeta del ensayo #{n}, que ya no corre.', 'a_ok_title': 'Producción (A, ya corrió): ', 'a_fail_title': 'Producción (A, falló): ',
            'a_ok_line': 'Hecho sin Go por regla fija: ', 'a_fail_line': 'Falló; no cambió nada o revisa: ',
            'a_section': '## Carril A\nCorrió sin Go porque la regla «{rule}» lo permite. ',
@@ -1165,9 +1167,127 @@ def read_explain(path):
     return redact(text.strip())
 
 
-def card_text(explain, dry, files, op_id):
+# The lane reason on the Go card, for the owner. The reasons why a step did not get lane S (standing_checks,
+# content_stop, pr_check, s_guard) are English, for the agent that reads `prod-op show`. With AGENT_BUS_LANG=es each
+# pair turns one of them into Spanish and puts a name that comes from outside (a file, a PR, an argument) in code
+# marks. A reason with no pair goes on the card as it is, so a new English reason needs its pair here (CardReasonTest
+# lists them). This only words the card: it chooses no lane.
+S_NO = 'carril S no: '
+NO_CARD = 'no corre sin tarjeta: '
+PR_STATE_ES = {'open': 'abierto', 'closed': 'cerrado'}
+REASON_ES = [(re.compile(p), r) for p, r in (
+    (r'^' + S_NO, NO_CARD),
+    (r'lane S is off \(PROD_OP_S_ORG is not set\)', 'el carril sin tarjeta está apagado (`PROD_OP_S_ORG` sin valor)'),
+    (r'^(' + NO_CARD + r')gh error(?: \(exit |: ).*', r'\1no se pudo consultar el PR en GitHub'),   # gh_api
+    (r'^(' + NO_CARD + r')(?!--pr |--path )(.+?):(\d+) (?=names |runs |uses |destructive )',
+     r'\1`\2`, línea \3, '),   # content_stop
+    (r'^(' + NO_CARD + r')(.+?) is not in merged PR (\S+) under (.+)',
+     r'\1`\2` no está en el PR fusionado `\3`, bajo `\4`'),
+    (r'^(' + NO_CARD + r')(.+?) differs from (.+?) at the merge commit of (\S+)',
+     r'\1`\2` es distinto de `\3` en el commit de fusión de `\4`'),
+    # _choose_lane_today: «{file} nombra «…»»
+    (r'^(?!' + NO_CARD + r')(.+?) nombra (?=«|un flag \(«)', r'`\1` nombra '),
+    (r'carriles apagados \(PROD_OP_LANES=off\)', 'los carriles están apagados (`PROD_OP_LANES=off`)'),
+    (r'lane S is off \(PROD_OP_STANDING or PROD_OP_LANES\)', 'el carril sin tarjeta está apagado'),
+    (r'not in a merged PR \(no --pr and --path\)',
+     'el script no viene de un PR ya fusionado (se pidió sin `--pr` y `--path`)'),
+    (r"uses prod-op's Doppler token", 'usa el token de Doppler de prod-op'),
+    (r'names a feature flag (\(«.*?»\)): a script that can change a flag needs its card',
+     r'menciona un flag \1: un script que puede cambiar un flag va con su tarjeta'),
+    (r'destructive statement \(UPDATE without WHERE: ', 'tiene una instrucción destructiva (UPDATE sin WHERE: '),
+    (r'destructive statement \(API update without a filter\)',
+     'tiene una instrucción destructiva (actualización por API sin filtro)'),
+    (r'destructive statement \(', 'tiene una instrucción destructiva ('),
+    (r'names money \(', 'menciona dinero ('),
+    (r'names a message to a person \(', 'menciona un mensaje a una persona ('),
+    (r'runs code the content test cannot see \(', 'corre código que la revisión de contenido no puede leer ('),
+    (r'runs code outside its folder, which the content test cannot see',
+     'corre código de fuera de su carpeta, que la revisión de contenido no lee'),
+    (r'names a file or a folder that is not in the script folder, so the content test did not read it',
+     'menciona un archivo o una carpeta que no está en la carpeta del script, y la revisión de contenido no lo leyó'),
+    (r'names a path outside its folder, which the content test cannot follow',
+     'menciona una ruta de fuera de su carpeta, que la revisión de contenido no puede seguir'),
+    (r'--pr (.+?) is not <repo>#<number> or <org>/<repo>#<number>', r'`--pr \1` no tiene la forma `<repo>#<número>`'),
+    (r'PR repo (\S+) is outside the organisation (\S+)', r'el repositorio del PR (`\1`) no es de `\2`'),
+    (r'--path (.+?) is not a plain folder path in the repo', r'`--path \1` no es una carpeta simple del repositorio'),
+    (r'not in a merged PR \((\S+) is (\S+), not merged\)',
+     lambda m: f'el PR `{m[1]}` no está fusionado (está {PR_STATE_ES.get(m[2].lower(), "`" + m[2] + "`")})'),
+    (r'PR (\S+) is merged into (\S+), not staging or main', r'el PR `\1` se fusionó en `\2`, no en staging ni en main'),
+    (r'no script file to compare', 'no hay un archivo de script que comparar con el PR'),
+    (r'daily cap of (\d+) lane S runs reached', r'se llegó al tope de pasos sin tarjeta de hoy (\1)'),
+    (r'(\d+) failed lane S runs today; lane S is off until tomorrow \(UTC\)',
+     r'hoy fallaron pasos sin tarjeta (\1); el carril sin tarjeta queda apagado hasta mañana (UTC)'),
+    (r'dry run could not start: (.*)', r'la prueba en seco no pudo empezar: `\1`'),
+    (r'the snapshot changed during the dry run', 'la copia fijada cambió durante la prueba en seco'),
+    (r'dry run timed out after (\d+) s', r'la prueba en seco tardó más de \1 s y se detuvo'),
+    (r'dry run failed \(exit (\S+); a script needs a "dry" mode that exits 0\)',
+     r'la prueba en seco falló (salida `\1`; un script necesita un modo «dry» que termine en 0)'),
+)]
+MD_MARKS = re.compile(r'([\\*_\[\]<>#~|])')
+
+
+def reason_es(text):
+    for pat, rep in REASON_ES:
+        text = pat.sub(rep, text, count=1)
+    return text
+
+
+def reason_parts(rule, standing=None):
+    """lane_rule as the two parts that choose_lane joined (the lane S reason, then the rule of today), cut only at
+    that joint: a file name or the text quoted from a script may hold « · » too."""
+    first = txt('r_s_no', why=(standing or {}).get('reason', '?'), rule='')
+    return [first[:-len(' · ')], rule[len(first):]] if rule.startswith(first) else [rule]
+
+
+def reason_line(part):
+    """One part of the reason as one line of Markdown, in the language of the card, that shows the text as it is. The line has no
+    line break, no control or direction character and at most 300 characters of the reason. Text in «…» (a key, a
+    word of a description, a line of a script) is not translated and goes in code marks. Outside code marks every
+    Markdown mark is escaped, so text from a script, a file name or an argument cannot add a heading, a link, bold
+    or HTML to the card."""
+    part = ' '.join(redact(part).split()).replace('`', "'")
+    part = ''.join(c for c in part if unicodedata.category(c) not in ('Cc', 'Cf'))
+    if len(part) > 300:
+        part = part[:300] + '…' + ('»' if part[:300].count('«') > part[:300].count('»') else '')
+    quoted = []
+
+    def keep(m):
+        quoted.append(m[1])
+        return f'«\x00{len(quoted) - 1}\x00»'
+
+    part = re.sub(r'«([^«»]*)»', keep, part)
+    if LANG == 'es':
+        part = reason_es(part)
+    # Two pairs can put code marks around the same name. A run of code marks would open another kind of code span,
+    # so a run becomes one mark or none: every mark then opens or closes a span, in order.
+    part = re.sub(r'``+', lambda m: '`' if len(m[0]) % 2 else '', part)
+    if part.count('`') % 2:
+        part = part.replace('`', "'")
+    out = []
+    for i, seg in enumerate(part.split('`')):
+        if i % 2:   # in code marks already
+            out.append(re.sub(r'\x00(\d+)\x00', lambda m: quoted[int(m[1])], seg))
+        else:
+            seg = MD_MARKS.sub(r'\\\1', seg)
+            out.append(re.sub(r'«\x00(\d+)\x00»',
+                              lambda m: '«`' + quoted[int(m[1])] + '`»' if quoted[int(m[1])].strip() else '«»', seg))
+    return '`'.join(out).strip()
+
+
+def card_reason(rule, standing=None):
+    """The first lines of the Go card: why this step asks for the owner's Go and did not run alone. One line for
+    each part of lane_rule (reason_parts), worded for the card (reason_line)."""
+    parts = [line for line in (reason_line(p) for p in reason_parts(rule or '', standing)) if line]
+    if not parts:
+        return ''
+    if len(parts) == 1:
+        return f'**{txt("why_head")}:** {parts[0]}\n\n'
+    return f'**{txt("why_head")}:**\n' + ''.join(f'- {p}\n' for p in parts) + '\n'
+
+
+def card_text(explain, dry, files, op_id, rule='', standing=None):
     lines = redact(dry).rstrip('\n').splitlines()[:20]
-    return (explain + '\n\n## ' + txt('dry_head') + '\n```\n' + ('\n'.join(lines) or txt('no_output'))
+    return (card_reason(rule, standing) + explain + '\n\n## ' + txt('dry_head') + '\n```\n' + ('\n'.join(lines) or txt('no_output'))
             + '\n```\n\n## ' + txt('files_head') + f'\n{files}\n\n' + txt('read_first') + f' prod-op show {op_id}\n')
 
 
@@ -1272,7 +1392,7 @@ def cmd_request(a):
         olds = open_rehearsals(spec, requester)
         if olds:   # one open rehearsal card: this one takes its place, with no second phone notice
             explain += '\n\n' + txt('replaces', n=REHEARSAL.fullmatch(olds[0][1]['spec']['name'])[1])
-        (d / 'card.md').write_text(card_text(explain, dry, files, op_id))
+        (d / 'card.md').write_text(card_text(explain, dry, files, op_id, rule, spec.get('standing')))
         card = polar(['ask', 'decision', '--text-file', str(d / 'card.md'), '--title', title, '--context', context, '--force-context',
                       '--expires-hours', str(GO_HOURS),
                       *(['--replaces', olds[0][1]['polar_id']] if olds else []),

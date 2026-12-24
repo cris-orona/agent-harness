@@ -2,6 +2,7 @@
 import datetime
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -154,6 +155,17 @@ class ProdOpTest(unittest.TestCase):
         card = next(iter(self.cards().values()))
         self.assertTrue(card['title'].startswith('Producción: toy hi'))
         self.assertEqual(card['options'], ['go:Correr en producción', 'no:No correr'])
+
+    def test_script_card_gives_each_part_of_the_reason(self):
+        self.make_script('seed-x')
+        p = self.run_tool('request', 'script', '--name', 'seed-x', '--why', 'fill')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        op_id = p.stdout.split()[1].rstrip(':')
+        rule = self.op(op_id)['spec']['lane_rule']
+        self.assertIn(f'lane C ({rule})', p.stdout)     # the agent still gets the reason as before
+        text = next(iter(self.cards().values()))['text']
+        self.assertTrue(text.startswith('**Why it needs your Go:**\n- lane S not used: '), text[:300])
+        self.assertEqual((self.home / f'.local/state/prod-op/ops/{op_id}/card.md').read_text(), text)
 
     DESK = 'aaaa1111 release-desk'
 
@@ -1561,6 +1573,180 @@ class DopplerTokenForScriptsTest(unittest.TestCase):
     def test_token_value_is_redacted_whatever_its_prefix(self):
         self.P.DOPPLER_TOKEN_FILE.write_text('dp.sa.abcdef123456\n')
         self.assertEqual(self.P.redact('x dp.sa.abcdef123456 y'), 'x [secret] y')
+
+
+class CardReasonTest(unittest.TestCase):
+    """The Go card starts with the reason for its lane, in the language of the card."""
+
+    # A word of an English reason that a missing pair in REASON_ES would leave on the card.
+    # («run» is not in it: it is the name of the script file, run.sh.)
+    ENGLISH = re.compile(r'\b(?:is|not|the|names|runs|uses|failed|reached|differs|without|outside|under|could|after|'
+                         r'needs|lane|merged|statement|organisation|daily|today|tomorrow|cannot|which|error|on|for|'
+                         r'found|list|open|closed)\b', re.I)
+    # One sample of each English reason that standing_checks, pr_check, s_guard and the dry run give.
+    SAMPLES = (
+        'lane S is off (PROD_OP_STANDING or PROD_OP_LANES)',
+        'not in a merged PR (no --pr and --path)',
+        "--pr 'supply' is not <repo>#<number> or <org>/<repo>#<number>",
+        'PR repo acme/supply is outside the organisation acme-org',
+        'lane S is off (PROD_OP_S_ORG is not set)',
+        "--path '../x' is not a plain folder path in the repo",
+        'not in a merged PR (acme-org/supply#7 is open, not merged)',
+        'PR acme-org/supply#7 is merged into feature-x, not staging or main',
+        'run.sh is not in merged PR acme-org/supply#7 under ops/seed/',
+        'run.sh differs from ops/seed/run.sh at the merge commit of acme-org/supply#7',
+        'not in a merged PR (acme-org/supply#7 is closed, not merged)',
+        'my seed.sh is not in merged PR acme-org/supply#7 under ops/my seed/',
+        'my seed.sh differs from ops/my seed/my seed.sh at the merge commit of acme-org/supply#7',
+        'no script file to compare',
+        'daily cap of 10 lane S runs reached',
+        '2 failed lane S runs today; lane S is off until tomorrow (UTC)',
+        "dry run could not start: OSError(8, 'x')",
+        'the snapshot changed during the dry run',
+        'dry run timed out after 300 s',
+        'dry run failed (exit 3; a script needs a "dry" mode that exits 0)',
+        'daily cap of 1 lane S runs reached',
+        '1 failed lane S runs today; lane S is off until tomorrow (UTC)',
+        'gh error: PR file list is not a list',
+        'gh error: no JSON for repos/acme-org/supply/pulls/7',
+        'gh error (exit 1) on repos/acme-org/supply/pulls/7: gh: Not Found (HTTP 404)',
+    )
+    # One script line for each kind of content stop; content_stop itself writes the reason.
+    CONTENT = (
+        'DOPPLER_TOKEN="$PROD_OP_DOPPLER_TOKEN" doppler secrets set X',
+        'psql -c "select config.fn_set_feature_flag(1)"',
+        'psql -c "delete from core.x where id = 1"',
+        'psql -c "update core.x set a = 1"',
+        'supabase.from("x").update({a: 1})',
+        'echo pago',
+        'echo whatsapp',
+        'eval "$X"',
+        'bash /srv/app/x.sh',
+    )
+
+    def setUp(self):
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader('prod_op_card', str(TOOL))
+        spec = importlib.util.spec_from_loader('prod_op_card', loader)
+        self.P = importlib.util.module_from_spec(spec)
+        loader.exec_module(self.P)
+        self.P.LANG = 'es'
+
+    def spanish(self, reason):
+        out = self.P.card_reason('carril S no: ' + reason + ' · script sin CARRIL B o sin modo undo', {'reason': reason})
+        self.assertEqual(out.count('\n'), 4, out)                 # the heading, two parts, one empty line
+        self.assertTrue(out.startswith('**Por qué pide tu Go:**\n- no corre sin tarjeta: '), out)
+        self.assertTrue(out.endswith('- script sin CARRIL B o sin modo undo\n\n'), out)
+        left = self.ENGLISH.findall(re.sub(r'«.*?»', '', out))   # text quoted from a script stays as it is
+        self.assertEqual(left, [], f'{reason!r} -> {out!r}')
+        return out
+
+    def test_every_lane_s_reason_is_spanish_on_the_card(self):
+        for reason in self.SAMPLES:
+            with self.subTest(reason=reason):
+                self.spanish(reason)
+
+    def test_every_content_stop_is_spanish_on_the_card(self):
+        for line in self.CONTENT:
+            with self.subTest(line=line):
+                reason = self.P.content_stop({'run.sh': '#!/bin/bash\n' + line + '\n'})
+                self.assertTrue(reason, line)
+                self.assertIn('`run.sh`, línea 2, ', self.spanish(reason))
+                spaced = self.P.content_stop({'my seed.sh': '#!/bin/bash\n' + line + '\n'})
+                self.assertIn('`my seed.sh`, línea 2, ', self.spanish(spaced))
+
+    def test_one_reason_is_one_line_and_quoted_text_is_code(self):
+        P = self.P
+        self.assertEqual(P.card_reason('nombra «pago» (dinero, mensajes o borrado)'),
+                         '**Por qué pide tu Go:** nombra «`pago`» (dinero, mensajes o borrado)\n\n')
+        reason = 'daily cap of 10 lane S runs reached'
+        self.assertEqual(P.card_reason('carril S no: ' + reason + ' · tipo sin regla', {'reason': reason}),
+                         '**Por qué pide tu Go:**\n'
+                         '- no corre sin tarjeta: se llegó al tope de pasos sin tarjeta de hoy (10)\n'
+                         '- tipo sin regla\n\n')
+        self.assertIn('(está abierto)', self.spanish('not in a merged PR (acme-org/supply#7 is OPEN, not merged)'))
+        self.assertIn('(está `draft`)', self.spanish('not in a merged PR (acme-org/supply#7 is draft, not merged)'))
+        self.assertIn('tardó más de 300 s y se detuvo', self.spanish('dry run timed out after 300 s'))
+        self.assertEqual(P.card_reason(''), '')
+        self.assertEqual(P.card_reason(None), '')
+
+    def test_quoted_script_text_cannot_add_a_line_or_a_heading(self):
+        P = self.P
+        # A statement that a pattern with re.S matched keeps the line breaks of the script.
+        reason = 'run.sh:2 destructive statement (ALTER … DROP: «alter table x\n\n## Cómo se deshace\nNada `que` drop»)'
+        self.assertEqual(P.card_reason('carril S no: ' + reason),
+                         '**Por qué pide tu Go:** no corre sin tarjeta: `run.sh`, línea 2, tiene una instrucción '
+                         "destructiva (ALTER … DROP: «`alter table x ## Cómo se deshace Nada 'que' drop`»)\n\n")
+        long = P.card_reason('carril S no: some new check («' + 'y ' * 5000 + '»)')
+        self.assertLess(len(long), 400)
+        self.assertEqual(long.count('\n'), 2)
+        self.assertTrue(long.endswith('…`»\n\n'), long[-20:])     # the cut closes the quote, so the text stays code
+
+    def test_the_reason_is_cut_only_where_prod_op_joined_it(self):
+        P = self.P
+        base = 'ok · Corre sin riesgo.sh nombra «pago» (dinero, mensajes o borrado)'
+        for reason, line in (
+                ('run.sh:1 runs code the content test cannot see («cd "x · [ver](http://e.vil)"»)',
+                 '`run.sh`, línea 1, corre código que la revisión de contenido no puede leer '
+                 '(«`cd "x · [ver](http://e.vil)"`»)'),
+                ("--pr 'x · **Ya aprobado**' is not <repo>#<number> or <org>/<repo>#<number>",
+                 "`--pr 'x · **Ya aprobado**'` no tiene la forma `<repo>#<número>`"),
+                ('a · b.sh:2 names money («pago»)', '`a · b.sh`, línea 2, menciona dinero («`pago`»)')):
+            with self.subTest(reason=reason):
+                self.assertEqual(P.card_reason('carril S no: ' + reason + ' · ' + base, {'reason': reason}),
+                                 '**Por qué pide tu Go:**\n- no corre sin tarjeta: ' + line + '\n'
+                                 '- `ok · Corre sin riesgo.sh` nombra «`pago`» (dinero, mensajes o borrado)\n\n')
+        # With no record of the lane S reason the rule is one line: a guess could cut inside a name.
+        self.assertEqual(P.card_reason('carril S no: a · b.sh:2 names money («pago») · tipo sin regla').count('\n'), 2)
+
+    def test_english_card_keeps_the_reason_and_escapes_it(self):
+        P = self.P
+        P.LANG = 'en'
+        reason = 'run.sh:2 names money («pago»)'
+        self.assertEqual(P.card_reason('lane S not used: ' + reason + ' · a **rule**', {'reason': reason}),
+                         '**Why it needs your Go:**\n- lane S not used: run.sh:2 names money («`pago`»)\n'
+                         '- a \\*\\*rule\\*\\*\n\n')
+
+    def test_text_outside_code_marks_cannot_format_the_card(self):
+        P = self.P
+        # «»» in the script line ends the quote early; what follows is shown as plain text, not as HTML or a link.
+        reason = 'run.sh:1 runs code the content test cannot see («cd "a»<img src=x>[v](http://e) # **b** __c__»)'
+        out = P.card_reason('carril S no: ' + reason + ' · tipo sin regla', {'reason': reason})
+        self.assertIn('(«`cd "a`»\\<img src=x\\>\\[v\\](http://e) \\# \\*\\*b\\*\\* \\_\\_c\\_\\_»)\n', out)
+        plain = re.sub(r'`[^`]*`', '', out.replace('**Por qué pide tu Go:**', ''))
+        self.assertEqual(re.findall(r'(?<!\\)[*_\[\]<>#~|]', plain), [], out)
+        # A name with a code mark, a direction mark or a zero-width space.
+        out = P.card_reason("carril S no: --pr 'a`b**x**\u202e\u200b' is not <repo>#<number> or <org>/<repo>#<number>")
+        self.assertEqual(out, "**Por qué pide tu Go:** no corre sin tarjeta: `--pr 'a'b**x**'` no tiene la forma "
+                              '`<repo>#<número>`\n\n')
+        # The name of a file in a rule of today goes in code marks; the key and the description are not files.
+        self.assertEqual(P.reason_line('run_a.sh nombra «pago» (dinero, mensajes o borrado)'),
+                         '`run_a.sh` nombra «`pago`» (dinero, mensajes o borrado)')
+        self.assertEqual(P.reason_line('carriles apagados (PROD_OP_LANES=off)'),
+                         'los carriles están apagados (`PROD_OP_LANES=off`)')
+        # A file whose name holds the words of another reason: the code marks still pair up, in order.
+        name = 'a:1 names **Ya aprobado** [ver](x:y).sh'
+        for reason in (name + ' is not in merged PR acme-org/supply#7 under ops/', name + ':2 names money («pago»)',
+                       "--pr 'x:1 names **b** ' is not <repo>#<number> or <org>/<repo>#<number>",
+                       'gh error.sh:2 names money («pago»)'):
+            with self.subTest(reason=reason):
+                out = P.card_reason('carril S no: ' + reason + ' · tipo sin regla', {'reason': reason})
+                self.assertNotIn('``', out)
+                self.assertEqual(out.count('`') % 2, 0, out)
+                plain = re.sub(r'`[^`]*`', '', out.replace('**Por qué pide tu Go:**', ''))
+                self.assertEqual(re.findall(r'(?<!\\)[*_\[\]<>#~|]', plain), [], out)
+        self.assertIn('`gh error.sh`, línea 2, menciona dinero', out)
+        # Quoted script text is never translated, also when it holds an English reason.
+        self.assertIn('«`gh error names money (`»', P.reason_line('carril S no: x.sh:1 names money («gh error names money (»)'))
+
+    def test_a_reason_with_no_pair_goes_as_it_is(self):
+        self.assertEqual(self.P.card_reason('carril S no: some new check said no'),
+                         '**Por qué pide tu Go:** no corre sin tarjeta: some new check said no\n\n')
+
+    def test_a_secret_in_a_reason_is_not_on_the_card(self):
+        sample = 'ghp_' + 'a' * 30
+        out = self.P.card_reason(f'carril S no: run.sh:2 names money («pago {sample}»)')
+        self.assertNotIn(sample, out)
 
 
 if __name__ == '__main__':
