@@ -14438,6 +14438,8 @@ def initiative_deliver(c, slug, text, source=None):
 # look --cards-only|--transcript-only --json` there with ssh(); no new link and nothing is cached.
 LOOK_CHARS = 4000        # --chars: the last assistant message is cut here
 LOOK_PROMPT_CHARS = 300
+LOOK_TITLE_CHARS = 200   # one session: a title of the session, its cards and its report is cut here
+LOOK_SCRUB_CHARS = 10000  # a string is cut here before the secret patterns: some are slow on very long input
 LOOK_MAX_CHARS = 6000    # --max-chars of the picture and of one session
 LOOK_REMOTE_S = 8        # s: one remote read
 LOOK_PR_S = 8            # s: all PR reads together
@@ -14461,6 +14463,14 @@ LOOK_SECRET_NAME = (r"(?i:token|secret|password|passwd|contraseña|credentials?|
                     r"|secret[_-]?key)")
 # the end of a longer name (SERVICE_ROLE_KEY, auth_key, API_TOKENS), and TOKENS or SECRETS alone
 LOOK_SECRET_SUFFIX = r"(?:(?<=[A-Za-z0-9])_(?i:keys?|tokens?|secrets?)|(?i:tokens|secrets))"
+# Ordinary names that end like a secret's name. The look-arounds guard only the name, so a key shape in the value
+# (ghp_, sk-, …) is still hidden.
+LOOK_HARMLESS_NAMES = (("sort", "key"), ("primary", "key"), ("idempotency", "key"), ("next", "token"),
+                       ("total", "tokens"), ("max", "tokens"), ("output", "tokens"), ("input", "tokens"))
+LOOK_HARMLESS = (r"(?!(?i:secrets)[\\\"']*:[ \t\\\"']*(?i:inherit)(?![A-Za-z0-9_\-]))"  # GitHub Actions `secrets: inherit`
+                 + "".join(rf"(?!(?<=(?i:{a}))(?i:_{b})(?![A-Za-z0-9_]))(?!(?<=(?i:{a}_))(?i:{b})(?![A-Za-z0-9_]))"
+                           for a, b in LOOK_HARMLESS_NAMES))
+LOOK_HARMLESS_KEY_RE = re.compile(r"(?i:(?:^|_)(?:" + "|".join(a + "_" + b for a, b in LOOK_HARMLESS_NAMES) + r"))$")
 LOOK_SECRET_RE = re.compile(
     r"-----BEGIN [A-Z ]{0,20}PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z ]{0,20}PRIVATE KEY-----|[A-Za-z0-9+/=\s\\]*)"
     r"|sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:xoxe\.)?xox[a-z]-[A-Za-z0-9%\-]{10,}"
@@ -14475,18 +14485,36 @@ LOOK_SECRET_RE = re.compile(
     # shorter ones only when the word looks like a key: a digit, «=» or an inner capital
     r"|(?i:bearer|basic)\s+(?=[A-Za-z0-9+/]*(?:[0-9=]|[a-z][A-Z]))[A-Za-z0-9+/]{8,}=*"
     # a password: any value of 3 characters or more
-    r"|(?i:password|passwd|contraseña)s?[\\\"']*\s*[:=]\s*(?:\\*[\"'][^\"'\\]+|[^\s\"'\\]{3,})"
-    r"|(?i:contraseña\s+es)\s*:?\s+[\"'«]?[^\s\"'»]{3,}"
+    r"|(?:(?i:password|passwd|contraseña)|(?<![A-Za-z])(?i:pwd|clave)|_(?i:pass))"
+    r"s?[\\\"']*\s*[:=]\s*(?:\\*[\"'][^\"'\\]+|[^\s\"'\\]{3,})"
+    # no «\s*:?\s+»: two runs of spaces side by side are quadratic
+    r"|(?i:contraseña\s+es|(?:password|passwd)\s+is)(?:\s*:)?\s+[\"'«]?[^\s\"'»]{3,}"
     # a name that ends as a key: a quoted value, or a bare one of 6 or more that is not a count
-    r"|" + LOOK_SECRET_SUFFIX + r"[\\\"']*\s*[:=]\s*(?:\\*[\"'][^\"'\\]+"
+    r"|" + LOOK_HARMLESS + LOOK_SECRET_SUFFIX + r"[\\\"']*\s*[:=]\s*(?:\\*[\"'][^\"'\\]+"
     r"|(?![0-9][0-9.,]*[kKmM]?(?![A-Za-z0-9]))[^\s\"'\\,;&}]{6,})"
     # name: value; a quoted value (also in escaped JSON) whatever its length, a bare one when it looks like a key
-    r"|" + LOOK_SECRET_NAME + r"[\\\"']*\s*[:=]\s*(?:\\*[\"'][^\"'\\]+|[^\s\"'\\,;&}]{16,}|(?=[^\s\"'\\,;&}]*[0-9])[^\s\"'\\,;&}]{6,})")
-LOOK_SECRET_KEY_RE = re.compile(r"(?:" + LOOK_SECRET_NAME + r"s?|" + LOOK_SECRET_SUFFIX + r")$")
+    r"|" + LOOK_HARMLESS + LOOK_SECRET_NAME + r"[\\\"']*\s*[:=]\s*(?:\\*[\"'][^\"'\\]+|[^\s\"'\\,;&}]{16,}|(?=[^\s\"'\\,;&}]*[0-9])[^\s\"'\\,;&}]{6,})")
+LOOK_SECRET_KEY_RE = re.compile(r"(?:" + LOOK_SECRET_NAME + r"s?|" + LOOK_SECRET_SUFFIX
+                                + r"|(?:^|_)(?i:pwd|clave)|_(?i:pass))$")
 
 
 def look_scrub(text):
-    return LOOK_SECRET_RE.sub("[hidden]", text or "")
+    """The text with its secrets hidden, cut first when it is very long."""
+    text = text or ""
+    if len(text) > LOOK_SCRUB_CHARS + 100:  # the margin: a second pass does not cut the mark again
+        head = text[:LOOK_SCRUB_CHARS]
+        end = max(head.rfind(" "), head.rfind("\n"))  # drop the last word: half a key no longer looks like one
+        text = (head[:end] if end > LOOK_SCRUB_CHARS - 1000 else head) + " …[cut]"
+    return LOOK_SECRET_RE.sub("[hidden]", text)
+
+
+def look_hidden_key(k, x):
+    """True when the value x under the dict key k is hidden whole."""
+    if not isinstance(k, str) or x in (None, "") or LOOK_HARMLESS_KEY_RE.search(k):
+        return False
+    if k.lower() == "secrets" and x == "inherit":
+        return False
+    return bool(LOOK_SECRET_KEY_RE.search(k))
 
 
 def look_clean(v):
@@ -14497,8 +14525,7 @@ def look_clean(v):
         return look_scrub(v)
     if isinstance(v, dict):
         return {look_scrub(k) if isinstance(k, str) else k:
-                "[hidden]" if isinstance(k, str) and LOOK_SECRET_KEY_RE.search(k) and x not in (None, "")
-                else look_clean(x) for k, x in v.items()}
+                "[hidden]" if look_hidden_key(k, x) else look_clean(x) for k, x in v.items()}
     if isinstance(v, (list, tuple)):
         return [look_clean(x) for x in v]
     return v
@@ -14542,7 +14569,10 @@ def look_parse_line(line):
         text = text.strip()
         if not text or text == "No response requested.":
             return None
-    return t, d.get("timestamp") or "", look_scrub(text)
+    safe = look_scrub(text)
+    if len(text) > LOOK_SCRUB_CHARS and look_ends_with_question(text):
+        safe += " ?"  # the cut took the end: «waiting» still reads the question
+    return t, d.get("timestamp") or "", safe
 
 
 def look_ends_with_question(text):
@@ -14972,6 +15002,9 @@ def look_fit_session(d, js, cap):
         return len(v) if isinstance(v, str) else len(json.dumps(v, ensure_ascii=False))
     s, cards, msgs = d["session"], d["cards"] or {}, d["messages"] or {}
     report, said = cards.get("report") or {}, msgs.get("assistant") or {}
+    for x in [s, report] + list(cards.get("open") or []):  # no part below cuts a title
+        if x.get("title"):
+            x["title"] = clean(x["title"], LOOK_TITLE_CHARS)
     parts = [(name, box, key) for name, box, key in (
         ("report characters", report, "body"), ("message characters", said, "text"), ("links", report, "links"),
         ("claims", d, "claims"), ("open cards", cards, "open"), ("items", s, "items"), ("waits", s, "waits"),

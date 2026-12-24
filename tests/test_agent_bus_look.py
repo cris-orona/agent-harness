@@ -309,6 +309,65 @@ class Look(unittest.TestCase):
             self.assertEqual(self.bus.look_scrub(text), text)
             self.assertEqual(self.bus.look_clean({"title": text}), {"title": text})
 
+    def test_spaces_after_a_password_phrase_are_fast(self):
+        for phrase in ("contraseña es", "password is"):
+            text = phrase + " " * 5000
+            start = time.monotonic()
+            self.assertEqual(self.bus.look_clean(text), text)
+            self.assertLess(time.monotonic() - start, 1)
+
+    def test_long_strings_are_cut_before_the_patterns(self):
+        for unit in ("eyJ", "BEGIN PRIVATE KEY ", "-----BEGIN " + "PRIVATE KEY-----x "):
+            with self.subTest(unit=unit):
+                start = time.monotonic()
+                out = self.bus.look_clean({"t": unit * (50000 // len(unit)), "n": 50000})
+                self.assertLess(time.monotonic() - start, 2)
+                self.assertLess(len(out["t"]), self.bus.LOOK_SCRUB_CHARS + 100)
+                self.assertTrue(out["t"].endswith(" …[cut]"))
+                self.assertEqual(out["n"], 50000)
+                self.assertEqual(self.bus.look_clean(out), out)
+        self.transcript(NEW, [{"type": "assistant", "message": {"content": [{"type": "text", "text": "x " * 9000
+                                                                             + "\n¿Sigo?"}]}}])
+        self.assertTrue(self.bus.look_transcript(NEW, 40)["waiting"])
+
+    def test_more_password_forms_are_hidden(self):
+        word = "falsa" + "123"
+        for text in ("pwd=" + word, "DB_PASS=" + word, "clave: " + word, "the password is " + word):
+            with self.subTest(text=text):
+                self.assertNotIn(word, self.bus.look_clean(text))
+        for key in ("pwd", "DB_PASS", "clave"):
+            self.assertEqual(self.bus.look_clean({key: word}), {key: "[hidden]"})
+
+    def test_ordinary_names_are_kept_and_real_secrets_are_not(self):
+        for text in ("sort_key=created_at_desc", "primary_key: user_id_1", "idempotency_key: order-2026-12",
+                     "next_token: page2token99", "total_tokens=abcdefgh", "secrets: inherit", '"max_tokens": "200000"',
+                     "OLDPWD=/tmp/x"):
+            with self.subTest(text=text):
+                self.assertEqual(self.bus.look_clean(text), text)
+        data = {"sort_key": "created_at", "primary_key": "user_id_1", "idempotency_key": "order-1",
+                "next_token": "page2", "total_tokens": 10, "max_tokens": 200000, "output_tokens": 5,
+                "secrets": "inherit"}
+        self.assertEqual(self.bus.look_clean(data), data)
+        value = "falso" + "123"
+        for name in ("api_" + "key=", "secret_" + "key: ", "access_" + "token=", "tok" + "en: ", "pass" + "word=",
+                     "secr" + "ets: "):
+            with self.subTest(name=name):
+                self.assertNotIn(value, self.bus.look_clean(name + value))
+        for name in ("next_token=", "max_tokens: ", "secrets: inherit "):
+            with self.subTest(name=name):
+                self.assertNotIn("x" * 30, self.bus.look_clean(name + FAKE_TOKEN))
+
+    def test_one_session_cuts_long_titles(self):
+        long = "t" * 30000
+        with self.c:
+            self.c.execute("UPDATE sessions SET title=? WHERE session_id=?", (long, NEW))
+        self.polar_db([{"id": "r1", "kind": "report", "requester": NEW, "title": long},
+                       {"id": "o1", "kind": "reply", "status": "shown", "requester": NEW, "title": long}])
+        d = json.loads(self.look(NEW, "--json", "--max-chars", "1000000"))
+        for title in (d["session"]["title"], d["cards"]["report"]["title"], d["cards"]["open"][0]["title"]):
+            self.assertEqual(len(title), self.bus.LOOK_TITLE_CHARS)
+        self.assertLessEqual(len(self.look(NEW).rstrip("\n")), self.bus.LOOK_MAX_CHARS)
+
     def test_every_value_under_a_secret_name_is_hidden(self):
         data = {"password": 12345678, "tokens": ["uno", "dos"], "auth_key": {"a": "tres"}, "SECRETS": 0, "pr": 7,
                 "token": None}
