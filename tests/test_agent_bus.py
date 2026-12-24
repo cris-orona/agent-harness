@@ -448,7 +448,7 @@ class ParkTest(BusBase):
         self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='wait-met'").fetchone()[0], 1)
         bus.wake(self.c)
         run = [a for a in calls if a[:2] == ('pane', 'run')]
-        self.assertIn('Polar chosen: go', shlex.split(run[0][3])[3])
+        self.assertIn('Polar chosen: go', shlex.split(run[0][3])[-1])
 
     def screen(self, calls, fn):
         orig = bus.herdr
@@ -1006,7 +1006,7 @@ class ParkTest(BusBase):
         run = [c for c in calls if c[:2] == ('pane', 'run')][0]
         self.assertTrue(run[3].startswith(f'claude --resume {A} '))
         self.assertEqual([c for c in calls if c[:2] == ('pane', 'send-text')], [])
-        sent = shlex.split(run[3])[3]
+        sent = shlex.split(run[3])[-1]
         self.assertIn('Alex wrote in DM', sent)
         self.assertIn('approved', sent)
         self.assertLessEqual(len(sent), 600)
@@ -2312,6 +2312,19 @@ class WakeRemoteLimitTest(DeliverBase):
         news = [c for c in self.ssh_calls if 'new-session' in c]
         self.assertEqual(len(news), 1, self.ssh_calls)
         self.assertIn('.local/bin/claude" --no-chrome --resume ' + A, news[0].replace("'\\''", "'"))
+
+    def test_new_mac_server_resume_names_the_permission_mode(self):
+        bus.place_screen = lambda host, place: LIMIT_MENU_GONE
+        bus.ssh = lambda cmd, timeout=40: self.ssh_calls.append(cmd) or (1 if 'has-session' in cmd else 0, '')
+        for model, tail in (('', ''), ('sonnet', ' --model sonnet')):
+            with self.subTest(model=model), mock.patch.dict(os.environ, {'AGENT_TASK_MODEL': model}):
+                self.ssh_calls.clear()
+                ok, line = bus.wake_remote(self.c, A, self.s, self.w, poll=0)
+                self.assertTrue(ok, line)
+                inner = shlex.split([c for c in self.ssh_calls if 'new-session' in c][0])[-1]
+                # no prompt argument: the command ends with the flags, with no double or trailing space
+                self.assertTrue(inner.endswith(f'claude" --no-chrome --resume {A} --permission-mode auto{tail}'), inner)
+                self.assertEqual(inner.count('--permission-mode auto'), 1)
 
     def test_model_menu_on_wake_gets_enter_on_opus_then_text_goes(self):
         screens = [MODEL_LIMIT_MENU, MODEL_LIMIT_MENU, LIMIT_MENU_GONE]  # the look, the second look before the key, then gone
@@ -8713,6 +8726,8 @@ class FreshWakeTest(BusBase):
         bus._FULL.clear(); bus._FULL['fable'] = False
         bus.wake(self.c, 2)
         run = self.runs()[0]
+        self.assertTrue(run.startswith(f"claude --resume {A} --permission-mode auto '"), run)
+        self.assertEqual(run.count('--permission-mode auto'), 1)
         self.assertNotIn('--model', run)
         self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='fresh_wake'").fetchone()[0], 0)
 
@@ -8721,7 +8736,9 @@ class FreshWakeTest(BusBase):
         self.cli('register', '--session', A, '--model', 'claude-fable-5-2')
         bus._FULL.clear(); bus._FULL['fable'] = True
         bus.wake(self.c, 2)
-        self.assertTrue(self.runs()[0].startswith(f'claude --resume {A} --model opus '), self.runs()[0])
+        run = self.runs()[0]
+        self.assertTrue(run.startswith(f"claude --resume {A} --permission-mode auto --model opus '"), run)
+        self.assertEqual(run.count('--permission-mode auto'), 1)
 
     def test_remote_plain_resume_has_no_model_flag(self):
         self.remote(10)

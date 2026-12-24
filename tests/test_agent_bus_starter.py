@@ -815,6 +815,16 @@ class SpawnTest(Base):
         self.assertIn('has-session -t =task-wdddddddd', self.cmds[2])
         self.assertEqual(self.sleeps, [bus.STARTER_SETTLE_S])
 
+    def test_spawn_names_the_permission_mode_after_the_session_id(self):
+        for model, flag in (('', ''), ('sonnet', '--model sonnet ')):
+            with self.subTest(model=model), mock.patch.dict(os.environ, {'AGENT_TASK_MODEL': model}):
+                self.cmds.clear()
+                ok, name = self.spawn('do it')
+                self.assertTrue(ok, name)
+                inner = shlex.split([x for x in self.cmds if 'new-session' in x][0])[-1]
+                self.assertTrue(inner.endswith(f"--session-id {sid('d')} --permission-mode auto {flag}'do it'"), inner)
+                self.assertEqual(inner.count('--permission-mode auto'), 1)
+
     def test_spawn_worst_case_fits_in_the_tick_timeout(self):
         ok, name = self.spawn()
         self.assertTrue(ok, name)

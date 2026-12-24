@@ -86,6 +86,10 @@ Wait kinds: `person`, `thread`, `time`, `prod`, `ci`, `polar`. Read `agent-bus -
 Roles: `local` (default, one machine), or `server` + `client` (the bus lives on a server and the laptop reaches it
 over ssh). Set `AGENT_BUS_ROLE` or `~/.config/agent-bus/role`.
 
+Every `claude` the bus starts or resumes (starter, handoff, wake; laptop and server) passes `--permission-mode auto`
+right after the session id (`PERMISSION_FLAG`): nobody watches these sessions, so they do not depend on Claude Code's
+default mode. A resumed session takes this mode too, also when its mode was changed by hand before.
+
 ### prod-op
 A production step is pinned (a copy of its script folder plus file hashes), sent as an approval card, and run
 exactly once after the owner chooses Go. The card title carries the hash. Changing the pinned files after the card

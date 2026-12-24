@@ -255,6 +255,13 @@ def open_model(m):
     return m
 
 
+# Every `claude` that the bus starts or resumes names its permission mode. Nobody watches these sessions, so they must
+# not depend on Claude Code's default: a release that changes the default would leave them at a permission question.
+# The mode is the one server-tasks and Polar (POLAR_CLAUDE_ARGS) pass. Put it after the session id, so that
+# `--session-id <id>` and `--resume <id>` stay in one piece for the screen checks.
+PERMISSION_FLAG = "--permission-mode auto "
+
+
 def flag_of(m):
     """`--model <m> ` for a shell command line, or "" for no model. Fable at its limit gives opus (open_model)."""
     m = open_model(m)
@@ -4706,7 +4713,8 @@ def starter_spawn(c, new, text, cwd, tier=None):
         cdir = server_start_dir(cwd)[0]
     mflag = start_flag(c, new, text, tier)
     inner = ('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin" POLAR_SESSION_ID=%s '
-             '"$HOME/.local/bin/claude" --no-chrome --session-id %s %s%s') % (new, new, mflag, shlex.quote(text))
+             '"$HOME/.local/bin/claude" --no-chrome --session-id %s %s%s%s') % (new, new, PERMISSION_FLAG, mflag,
+                                                                               shlex.quote(text))
     cmd = f"{SERVER_TMUX} new-session -d -s {name} -c {cdir} {shlex.quote(inner)}"
     if os.environ.get("AGENT_BUS_STARTER_DRY") == "1":
         log_line("starter dry run: " + cmd)
@@ -5221,7 +5229,7 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
     if not pane:
         herdr("tab", "close", tab)  # a certain failure: do not leave the empty tab
         return False, "no pane in new tab"
-    got = start_in_pane(pane, f"cd {shlex_quote(cwd)} && POLAR_SESSION_ID={new} claude --session-id {new} {flag_of(model)}{shlex_quote(text)}",
+    got = start_in_pane(pane, f"cd {shlex_quote(cwd)} && POLAR_SESSION_ID={new} claude --session-id {new} {PERMISSION_FLAG}{flag_of(model)}{shlex_quote(text)}",
                         f"--session-id {new}", ready_timeout, poll)
     if got == "trust":  # recorded: a delivery that finds the same question sends no second card
         card_sent(c, new, "trust-question-card", polar_trust_card(tab_position(tab) or "0", s["title"] or old[:8]))
@@ -5345,7 +5353,8 @@ def handoff_spawn_remote(c, old, new, s, text, ready_timeout=60, poll=2, model_t
     mflag = flag_of(model) if model is not None else model_flag(model_text or text)
     text = folder_note(s["cwd"], how) + text  # as in wake_remote: the new session must know what its folder is
     inner = ('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin" POLAR_SESSION_ID=%s '
-             '"$HOME/.local/bin/claude" --no-chrome --session-id %s %s%s') % (new, new, mflag, shlex.quote(text))
+             '"$HOME/.local/bin/claude" --no-chrome --session-id %s %s%s%s') % (new, new, PERMISSION_FLAG, mflag,
+                                                                               shlex.quote(text))
     rc, _ = ssh(f"{SERVER_TMUX} new-session -d -s {name} -c {cdir} {shlex.quote(inner)}")
     if rc != 0:
         return False, f"ssh/tmux failed on {SERVER_LABEL}"
@@ -6772,7 +6781,7 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
     name = "task-w" + sid[:8]
     cwd = s["cwd"] if s["cwd"] and s["cwd"].startswith("/") else None
     inner = ('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin" POLAR_SESSION_ID=%s '
-             '"$HOME/.local/bin/claude" --no-chrome --resume %s%s') % (sid, sid, (" " + resume_flag(c, sid).strip()).rstrip())
+             '"$HOME/.local/bin/claude" --no-chrome --resume %s %s') % (sid, sid, (PERMISSION_FLAG + resume_flag(c, sid)).strip())
     rc, _ = ssh(f"{SERVER_TMUX} has-session -t '={name}' 2>/dev/null")
     existed = rc == 0
     if not existed:  # a folder that is not trusted would stop at the trust question: no text could be typed
@@ -10416,7 +10425,7 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
     text = with_date_tail(c, sid, folder_gone + text, WAKE_PROMPT_CAP)
     # The wake text is the initial prompt argument. Do not type it later: a trust question
     # would take the Enter key and exit Claude. Never answer that question here.
-    got = start_in_pane(pane, f"{prefix}claude --resume {sid} {resume_flag(c, sid)}{shlex_quote(text)}", f"--resume {sid}",
+    got = start_in_pane(pane, f"{prefix}claude --resume {sid} {PERMISSION_FLAG}{resume_flag(c, sid)}{shlex_quote(text)}", f"--resume {sid}",
                         ready_timeout, poll)
     told = None  # one card per wake: each wake starts a new Claude, so its question is a new one
     if got == "trust":
