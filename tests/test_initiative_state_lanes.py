@@ -217,6 +217,7 @@ class StartTest(LaneBase):
         self.assertEqual(len(self.spawns), 1)
 
     def test_failed_spawn_frees_the_lane(self):
+        self.kills()
         for self.result in ((False, 'tmux\nfailed'), OSError('no ssh')):
             self.assertEqual(self.start('page', '--json', code=1), '')
             self.assertEqual(self.err.getvalue().count('\n'), 1)
@@ -242,6 +243,11 @@ class StartTest(LaneBase):
     def register(self, sid):
         self.sql("INSERT INTO events VALUES(?, ?, 'start', '{}')", bus.now(), sid)
 
+    def tab_sync(self, sid):
+        """What server-tasks sync_bus_tabs runs on the laptop for each live server row: it touches the row."""
+        self.cli('register', '--session', sid, '--host', 'server', '--pane', 'w1:p1')
+        self.assertGreater(self.row(sid)['last_seen'], self.row(sid)['started_at'])
+
     def row(self, sid):
         return self.c.execute('SELECT * FROM sessions WHERE session_id=?', (sid,)).fetchone()
 
@@ -254,12 +260,14 @@ class StartTest(LaneBase):
         self.addCleanup(p.stop)
 
     def kills(self, error=None):
-        out = []
+        out, self.ended_at_kill = [], []
 
         def kill(name, sid):
             out.append((name, sid))
+            self.ended_at_kill.append(self.row(sid)['ended_at'])
             if error:
                 raise error
+            return True
         self.patch('starter_kill_tmux', kill)
         return out
 
@@ -314,6 +322,7 @@ class StartTest(LaneBase):
         self.no_tmux()
         new = self.new()
         self.age(new, bus.LANE_SPAWN_S + 5)
+        self.tab_sync(new)
         self.assert_to_router(new, bus.deliver(self.c, new, 'the request'))
 
     def test_message_to_a_registered_session_with_a_dead_tmux_resumes_it(self):
@@ -332,6 +341,8 @@ class StartTest(LaneBase):
             self.start('page', '--json', code=1)
             new = self.spawns[-1][0]
             self.assertEqual(kills, [('task-w' + new[:8], new)])
+            self.assertEqual(self.ended_at_kill, [None])  # the kill comes before the lane is free
+            self.assertEqual('not killed (OSError: no tmux)' in self.err.getvalue(), bool(error))
             self.assertTrue(self.row(new)['ended_at'])
             self.assertEqual(self.open_claims(new), 0)
             self.assertIsNone(self.holder())
@@ -352,9 +363,48 @@ class StartTest(LaneBase):
             self.assertIsNone(self.row(old)['parked_at'])
             self.assertEqual(self.open_claims(old), 0)
             self.assertEqual(self.holder()['session_id'], new)
+            self.assertNotIn(old, dict(self.pins()))
+            self.assertEqual(dict(self.pins())[new], 'boss')
             self.assertEqual(self.c.execute("SELECT COUNT(*) FROM events WHERE session_id=? AND type='lane-start-lost'",
                                             (old,)).fetchone()[0], 1)
             self.sql('UPDATE claims SET released_at=? WHERE released_at IS NULL', bus.now())  # the next round starts free
+
+    def test_the_tab_sync_does_not_register_a_stuck_holder(self):
+        kills = self.kills()
+        old = self.new()
+        self.age(old, bus.STARTER_REGISTER_S + 60)
+        self.tab_sync(old)
+        self.assertEqual(self.js('lane', 'who', 'page', '--json', code=3)['holder'], None)
+        self.assertNotEqual(self.new(), old)
+        self.assertEqual(kills, [('task-w' + old[:8], old)])
+
+    def test_a_start_event_or_a_prompt_alone_registers_the_holder(self):
+        def prompt(sid):
+            self.sql('UPDATE sessions SET last_prompt_at=? WHERE session_id=?', bus.now(), sid)
+        for mark in (self.register, prompt):
+            new = self.new()
+            self.age(new, bus.STARTER_REGISTER_S + 60)
+            self.assertIsNone(self.holder())
+            mark(new)
+            self.assertEqual(self.holder()['session_id'], new)
+            self.sql('UPDATE claims SET released_at=? WHERE released_at IS NULL', bus.now())  # the next round starts free
+
+    def test_a_holder_that_lane_start_did_not_open_is_never_stuck(self):
+        self.cli('lane', 'take', 'page', '--session', A)
+        t = bus.ago_s(bus.STARTER_REGISTER_S + 60)
+        self.sql('UPDATE sessions SET started_at=?, last_seen=? WHERE session_id=?', t, t, A)
+        self.assertEqual(self.js('lane', 'who', 'page', '--json')['holder'], A)
+
+    def test_lane_take_closes_a_stuck_holder(self):
+        kills = self.kills()
+        old = self.new()
+        self.age(old, bus.STARTER_REGISTER_S + 60)
+        code, _, tell = bus.lane_take(self.c, 'page', A)
+        self.assertEqual((code, tell), (0, None))
+        self.assertEqual(self.holder()['session_id'], A)
+        self.assertEqual(kills, [('task-w' + old[:8], old)])
+        self.assertTrue(self.row(old)['ended_at'])
+        self.assertEqual((self.open_claims(old), self.pins()), (0, []))
 
     def test_a_young_holder_that_did_not_register_yet_keeps_the_lane(self):
         kills = self.kills()
@@ -392,13 +442,30 @@ class StartTest(LaneBase):
         self.assertNotEqual(d['session'], old)
         self.assertEqual(self.holder()['session_id'], d['session'])
 
-    def test_a_second_connection_gets_the_session_of_the_first(self):
-        committed, go, got = threading.Event(), threading.Event(), []
+    def test_a_quiet_holder_that_tmux_does_not_answer_for_stops_the_start(self):
+        old = self.quiet_holder(None)
+        self.assertEqual(self.start('page', '--json', code=1), '')
+        self.assertIn(f'cannot tell whether {old[:8]} still runs', self.err.getvalue())
+        self.assertEqual((len(self.spawns), self.open_claims(old), self.row(old)['ended_at']), (1, 1, None))
 
-        def during():
-            committed.set()
-            go.wait(10)
-        self.during = during
+    def test_a_second_connection_waits_for_the_write_lock_of_the_first(self):
+        """Both see a free lane; the second one comes to the lock while the first one's transaction is open."""
+        inside, near, got, event = threading.Event(), threading.Event(), [], bus.event
+        self.c.execute('PRAGMA busy_timeout=10000')
+
+        def slow_event(c, sid, typ, data=None):
+            event(c, sid, typ, data)
+            if typ == 'lane-start' and not inside.is_set():  # the first one, not committed yet
+                inside.set()
+                near.wait(10)
+                time.sleep(0.2)  # the second one is at the lock now
+
+        def quiet(c, name):  # the last step before the lock
+            if inside.is_set():
+                near.set()
+            return '', False
+        self.patch('event', slow_event)
+        self.patch('lane_quiet', quiet)
 
         def first():
             c1 = bus.connect()
@@ -409,10 +476,10 @@ class StartTest(LaneBase):
         th = threading.Thread(target=first)
         th.start()
         try:
-            self.assertTrue(committed.wait(10))
-            second = bus.lane_start(self.c, 'page', self.START)  # the first one still spawns
+            self.assertTrue(inside.wait(10))
+            second = bus.lane_start(self.c, 'page', self.START)
         finally:
-            go.set()
+            near.set()
             th.join(10)
         self.assertEqual(got, [(self.spawns[0][0], True, '')])
         self.assertEqual(second, (self.spawns[0][0], False, ''))

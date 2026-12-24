@@ -3056,12 +3056,15 @@ LANE_SPAWN_S = 60  # s: the spawn of `lane start` ends well inside this; until t
 
 
 def lane_unregistered(c, s):
-    """True when session row `s` was opened by `lane start` and never ran its SessionStart hook: no `start` event and no
-    sign of life since its insert. It has no transcript, so it can never be resumed."""
-    if not s or (s["last_seen"] or "") > (s["started_at"] or ""):  # first: this answers for nearly every session
+    """True when session row `s` was opened by `lane start` and no hook of it ever ran: no prompt and no `start` event. It
+    has no transcript, so it can never be resumed. last_seen proves nothing: the laptop's tab sync runs `register`."""
+    if not s or s["last_prompt_at"]:  # first: this answers for nearly every session
         return False
-    return {r[0] for r in c.execute("SELECT DISTINCT type FROM events WHERE session_id=? AND type IN ('start', 'lane-start')",
-                                    (s["session_id"],))} == {"lane-start"}
+    # The IN term repeats the WHERE of index events_restart: without it SQLite scans all events.
+    if c.execute("SELECT 1 FROM events WHERE session_id=? AND type IN ('refused-restart', 'start') AND type='start' LIMIT 1",
+                 (s["session_id"],)).fetchone():
+        return False
+    return bool(c.execute("SELECT 1 FROM events WHERE session_id=? AND type='lane-start' LIMIT 1", (s["session_id"],)).fetchone())
 
 
 def lane_stuck(c, s):
@@ -3070,11 +3073,34 @@ def lane_stuck(c, s):
 
 
 def lane_drop(c, sid):
-    """End a session that never registered (not parked: nothing can resume it) and free its claims. In the caller's
-    transaction."""
+    """End a session that never registered (not parked: nothing can resume it), free its claims and drop its pin. In the
+    caller's transaction."""
     t = now()
     c.execute("UPDATE sessions SET ended_at=COALESCE(ended_at, ?), parked_at=NULL WHERE session_id=?", (t, sid))
     c.execute("UPDATE claims SET released_at=? WHERE session_id=? AND released_at IS NULL", (t, sid))
+    c.execute("DELETE FROM session_pins WHERE session_id=?", (sid,))
+
+
+def lane_drop_stuck(c, name, by):
+    """End the lane's stuck sessions (lane_stuck) for the new holder `by`. In the caller's transaction; the caller gives
+    the returned ids to lane_kill after its commit."""
+    lost = [s["session_id"] for _, s in lane_sessions(c, name)
+            if s and s["session_id"] != by and (s["parked_at"] or not s["ended_at"]) and lane_stuck(c, s)]
+    for old in lost:
+        lane_drop(c, old)
+        event(c, old, "lane-start-lost", {"lane": name, "by": by})
+    return lost
+
+
+def lane_kill(name, sids):
+    """Kill the tmux of sessions that `lane start` opened. Never raises. Outside a transaction: it asks tmux."""
+    for sid in sids:
+        try:
+            why = "" if starter_kill_tmux(starter_tmux_name(sid), sid) is True else "gone already, or tmux did not answer"
+        except Exception as e:  # noqa: BLE001 - the lane goes on
+            why = f"{type(e).__name__}: {e}"
+        if why:
+            log_line(f"lane {name}: {starter_tmux_name(sid)} not killed ({why})")
 
 
 def lane_sessions(c, name):
@@ -3083,8 +3109,8 @@ def lane_sessions(c, name):
     for cl in c.execute("SELECT session_id, at FROM claims WHERE kind='lane' AND key=? AND released_at IS NULL "
                         "ORDER BY (role='primary') DESC, at DESC", (name,)).fetchall():
         for sid in dict.fromkeys((cl["session_id"], pin_successor(c, cl["session_id"], compact=False))):
-            yield cl, c.execute("SELECT session_id, title, host, tmux, started_at, parked_at, ended_at, last_seen "
-                                "FROM sessions WHERE session_id=?", (sid,)).fetchone()
+            yield cl, c.execute("SELECT session_id, title, host, tmux, started_at, parked_at, ended_at, last_seen, "
+                                "last_prompt_at FROM sessions WHERE session_id=?", (sid,)).fetchone()
 
 
 def lane_holder(c, name):
@@ -3099,13 +3125,19 @@ def lane_holder(c, name):
 
 
 def lane_quiet(c, name):
-    """The id of a holder that runs but was silent for more than LIVE_DAYS (a leader after a long weekend): registered,
-    not ended, its tmux on the server is open. "" when none. Not in a transaction: it asks tmux."""
+    """(id, True) of a holder that runs but was silent for more than LIVE_DAYS (a leader after a long weekend): registered,
+    not ended, its tmux on the server is open. (id, None) when tmux did not answer for it. ("", False) when none. Not in
+    a transaction: it asks tmux."""
+    unknown = ""
     for _, s in lane_sessions(c, name):
         if (s and not s["ended_at"] and not s["parked_at"] and s["host"] == SERVER_LABEL and s["tmux"]
-                and not lane_unregistered(c, s) and tmux_live(s["tmux"]) is True):
-            return s["session_id"]
-    return ""
+                and not lane_unregistered(c, s)):
+            live = tmux_live(s["tmux"])
+            if live:
+                return s["session_id"], True
+            if live is None:
+                unknown = unknown or s["session_id"]
+    return (unknown, None) if unknown else ("", False)
 
 
 def lane_holder_text(h):
@@ -3122,12 +3154,14 @@ def lane_take(c, name, sid, force=False, why=""):
         other = h if h and h["session_id"] != sid else None
         if other and not force:
             return 3, f"agent-bus: lane {name} is held by {lane_holder_text(h)}. Not taken.", None
+        lost = lane_drop_stuck(c, name, sid)
         touch(c, sid)
         c.execute("UPDATE claims SET released_at=? WHERE kind='lane' AND key=? AND session_id!=? AND released_at IS NULL",
                   (now(), name, sid))
         claim(c, "lane", name, sid)
         if other:
             event(c, sid, "lane-forced", {"lane": name, "from": other["session_id"], "why": why})
+    lane_kill(name, lost)
     return 0, f"ok: you hold lane {name}", other
 
 
@@ -3147,43 +3181,36 @@ def lane_start(c, name, start):
     """The session that holds the lane, or a new one started from the lane's `start` {prompt, tier, pin}. Returns
     (session id or None, started, error). The row and the claim are written before the spawn, under the write lock:
     a second call meanwhile gets the same id. A failed spawn ends the row and frees the lane. A holder that never
-    registered (lane_stuck) is closed first; a quiet one that still runs (lane_quiet) keeps the lane."""
+    registered (lane_stuck) is closed first; a quiet one that still runs (lane_quiet) keeps the lane. When tmux does not
+    say if it runs, nothing starts: a second holder is worse than an error."""
     label = str(start.get("pin") or "").strip()[:60]
-    new, t, cwd = str(uuid.uuid4()), now(), starter_dir(c, "")
-    quiet = "" if lane_holder(c, name) else lane_quiet(c, name)
+    new, cwd = str(uuid.uuid4()), starter_dir(c, "")
+    quiet, live = ("", False) if lane_holder(c, name) else lane_quiet(c, name)
     with c:
         c.execute("UPDATE claims SET at=at WHERE kind='lane' AND key=?", (name,))  # the write lock, as in lane_take
         h = lane_holder(c, name)
         if h:
             return h["session_id"], False, ""
-        rows = [s for _, s in lane_sessions(c, name) if s]
-        if quiet and any(s["session_id"] == quiet and not s["ended_at"] for s in rows):  # it did not end meanwhile
+        if quiet and any(s and s["session_id"] == quiet and not s["ended_at"] for _, s in lane_sessions(c, name)):
+            if not live:
+                return None, False, f"cannot tell whether {quiet[:8]} still runs: tmux did not answer"
             touch(c, quiet)
             return quiet, False, ""
-        lost = [s["session_id"] for s in rows if (s["parked_at"] or not s["ended_at"]) and lane_stuck(c, s)]
-        for old in lost:
-            lane_drop(c, old)
-            event(c, old, "lane-start-lost", {"lane": name, "by": new})
+        lost = lane_drop_stuck(c, name, new)
+        t = now()  # here, not before the tmux check: LANE_SPAWN_S counts from it
         c.execute("INSERT INTO sessions(session_id, pane, cwd, branch, repo, title, started_at, last_seen, host, tmux) "
                   "VALUES(?,?,?,?,?,?,?,?,?,?)", (new, "", cwd, "", "", ("Arranque: " + (label or name))[:80], t, t,
                                                     SERVER_LABEL, starter_tmux_name(new)))
         c.execute("UPDATE claims SET released_at=? WHERE kind='lane' AND key=? AND released_at IS NULL", (t, name))
         claim(c, "lane", name, new)
         event(c, new, "lane-start", {"lane": name, "tmux": starter_tmux_name(new)})
-
-    def kill(sid):
-        try:
-            starter_kill_tmux(starter_tmux_name(sid), sid)
-        except Exception:  # noqa: BLE001 - the tmux may be gone already; `lane start` prints one error line at most
-            pass
-    for old in lost:
-        kill(old)
+    lane_kill(name, lost)
     try:
         ok, msg = starter_spawn(c, new, start["prompt"], cwd, start["tier"])
     except Exception as e:  # noqa: BLE001 - a broken spawn must free the lane
         ok, msg = False, f"{type(e).__name__}: {e}"
     if not ok:
-        kill(new)  # a timeout counts as a failure, but the tmux may run: its first step would be to take the lane
+        lane_kill(name, [new])  # a timeout counts as a failure, but the tmux may run: its first step would be to take the lane
         def undo(cc):
             t2 = now()
             cc.execute("UPDATE sessions SET ended_at=? WHERE session_id=?", (t2, new))
