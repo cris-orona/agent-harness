@@ -24,7 +24,14 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       --dry-run unparks nothing; pull runs it on server)
   agent-bus sync-polar
   agent-bus initiatives [--json] [--all]   (the owner's top-level goals; --all: also the done ones)
-  agent-bus initiative join <slug> | show <slug>
+  agent-bus initiative join <slug> | show <slug>   (join also prints the state page)
+  agent-bus initiative state <slug> [--json] [--max-chars 6000] | state --session ID   (one page: lanes, sessions, items,
+                                   notes and the project text; --session: the page of each open initiative of that
+                                   session. Bus offline: the last copy of this machine, or exit 4)
+  agent-bus initiative state <slug> --set-file <path|-> [--source T]   (store the project text, at most 8000 characters)
+  agent-bus lane take <name> [--force --why T] | who <name> [--json] | release <name> | list [--json]   (a job for one
+                                   session at a time, from lanes.json. take: exit 3 = another live or parked session
+                                   holds it; --force tells it. who: exit 3 = nobody, 4 = the bus cannot be read)
   agent-bus initiative note <slug> --text "<done, left, who has the next step>" [--state active|waiting|paused|done]
                                    [--next "<next step>"] [--waits "<who or what>"] [--progress <done>/<total> [--doing <n>]]
                                    (also joins; park needs a fresh one; --progress = the PMO subtask count, 0/0 = none;
@@ -118,6 +125,8 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       `notmine` writes a «no es mío» line itself.
   agent-bus pull [--max 5] [--budget 60]   (retry the queued deliveries of this machine's sessions)
   agent-bus deliveries [--open] [--max 30] [--session ID] [--json]
+  agent-bus deliveries cancel <id> [--force --why T]   (close a message that is not delivered yet; only its sender
+      may, without --force; exit 3 = done already, being typed now, or not yours)
   agent-bus machines [--json]   (each machine: harness commit, installed agent-bus, same or different from the server)
   agent-bus full-text wait|delivery <id>   (the whole text of a met wait or a delivery; a cut text names this command)
   agent-bus limit-log [--since 24h|7d|ISO] [--session ID|NAME] [--json] [--all] [-n 200]   (what the limit sweeps did
@@ -176,7 +185,7 @@ def _load_settings_file():
 
 _load_settings_file()
 
-KINDS = ("pr", "thread", "topic", "branch", "initiative")
+KINDS = ("pr", "thread", "topic", "branch", "initiative", "lane")
 LIVE_DAYS = 3
 ENDED_DAYS = 1
 # A session parked longer than this (seconds) returns as a NEW session from its park note (see fresh_wake): a resume
@@ -435,6 +444,7 @@ CREATE TABLE IF NOT EXISTS initiatives(slug TEXT PRIMARY KEY, title TEXT, pmo TE
   progress_total INTEGER, progress_at TEXT, progress_by TEXT);
 CREATE TABLE IF NOT EXISTS initiative_notes(id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT, at TEXT, session_id TEXT,
   text TEXT);
+CREATE TABLE IF NOT EXISTS initiative_state(slug TEXT PRIMARY KEY, text TEXT, source TEXT, set_at TEXT, set_by TEXT);
 CREATE TABLE IF NOT EXISTS followups(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, kind TEXT, key TEXT,
   label TEXT, phrase TEXT, text TEXT, card TEXT, title TEXT, by TEXT, created_at TEXT, met_at TEXT,
   delivered_at TEXT, delivered_to TEXT, delivery_id INTEGER, cancelled_at TEXT, cancelled_by TEXT);
@@ -568,6 +578,7 @@ def connect():
                        ("deliveries", "channel TEXT"), ("deliveries", "kind TEXT"),
                        ("deliveries", "retargeted_at TEXT"), ("deliveries", "now_card TEXT"),
                        ("deliveries", "now_at TEXT"), ("deliveries", "now_tried_at TEXT"),
+                       ("deliveries", "sender_sid TEXT"),
                        ("sessions", "stage TEXT"),
                        ("sessions", "last_prompt_at TEXT"),
                        ("initiatives", "progress_done INTEGER"), ("initiatives", "progress_doing INTEGER"),
@@ -1130,7 +1141,7 @@ def client_cli(argv):
     if cmd == "dbd":
         sys.exit(f"agent-bus: dbd runs on {SERVER_LABEL} only (this machine is a bus client).")
     try:
-        if outbox_size():
+        if outbox_size() and not reads_state(argv) and argv[:2] != ["lane", "who"]:  # those two run in hooks with a 5 s limit
             flush(wait=1, budget=3)  # keeps the order; a long backlog goes on in the background
             if outbox_size():
                 kick_flush()
@@ -1138,6 +1149,7 @@ def client_cli(argv):
         return
     except BusOffline as e:
         why = str(e)
+    offline_answer(argv, why)
     if cmd == "move-overload" and "--dry-run" not in args:
         overload_log([f"no move: the link to the server failed ({why})"])
     if _CONNECTED and cmd not in QUEUE_CMDS:
@@ -2175,6 +2187,7 @@ def move_cleared(c, sid, p, host, place, t):
                   (sid, o)).rowcount
     overlap_move(c, o, sid)
     item_holder_move(c, o, sid)
+    c.execute("UPDATE claims SET session_id=? WHERE session_id=? AND kind IN ('lane', 'initiative') AND released_at IS NULL", (sid, o))
     pin_follow(c, o, sid)  # no tab rename: a /clear keeps the Herdr tab and its label (same pane)
     c.execute("UPDATE sessions SET ended_at=COALESCE(ended_at, ?), parked_at=NULL WHERE session_id=?", (t, o))
     event(c, o, "cleared-into", {"to": sid, "place": place, "waits": w, "deliveries": d, "followups": f,
@@ -2999,6 +3012,335 @@ def initiative_note_due(c, sid):
            WHERE cl.kind='initiative' AND cl.session_id=? AND cl.released_at IS NULL AND i.state!='done'
              AND NOT EXISTS(SELECT 1 FROM initiative_notes n WHERE n.slug=cl.key AND n.session_id=? AND n.at>=?)
            ORDER BY cl.key""", (sid, sid, fresh))]
+
+
+# ---- lanes ------------------------------------------------------------------------------------------------------
+# A lane is one job that only one session does at a time (upload one artifact, merge one file). The lanes are named in
+# lanes.json (in the config folder); the holder is an open claim of kind `lane`, so a handoff, a fresh wake and a /clear move it.
+# A hook or a script reads the holder with `lane who`. Exit codes: 3 = another session holds it
+# (take) or nobody does (who); 4 = the bus cannot be read, never an empty answer.
+def lanes_config():
+    """{name: lane} of lanes.json; {} when the file is missing or broken."""
+    try:
+        with open(os.path.join(config_dir(), "lanes.json")) as fh:
+            d = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
+
+
+def lane_holder(c, name):
+    """{session_id, title, host, since, parked} of the lane's holder, or None. Live and parked sessions count; an ended
+    one gives the lane to its living successor, and with none it does not count (its claim stays: a resume has it again)."""
+    for cl in c.execute("SELECT session_id, at FROM claims WHERE kind='lane' AND key=? AND released_at IS NULL "
+                        "ORDER BY (role='primary') DESC, at DESC", (name,)).fetchall():
+        for sid in dict.fromkeys((cl["session_id"], pin_successor(c, cl["session_id"]))):
+            s = c.execute("SELECT session_id, title, host, parked_at, ended_at, last_seen FROM sessions WHERE session_id=?",
+                          (sid,)).fetchone()
+            if session_alive(s):
+                return {"session_id": sid, "title": s["title"] or "", "host": s["host"] or "local", "since": cl["at"],
+                        "parked": bool(s["parked_at"])}
+    return None
+
+
+def lane_holder_text(h):
+    return (f"{h['session_id'][:8]} «{clip_text(h['title'] or 'no title', 70)}» on {h['host']}"
+            f"{' (parked)' if h['parked'] else ''}, since {h['since']}")
+
+
+def lane_take(c, name, sid, force=False, why=""):
+    """Returns (exit code, message, old holder to tell or None)."""
+    with c:
+        # A write first: it takes the write lock, so two sessions that take the lane at once are served one by one.
+        c.execute("UPDATE claims SET at=at WHERE kind='lane' AND key=?", (name,))
+        h = lane_holder(c, name)
+        other = h if h and h["session_id"] != sid else None
+        if other and not force:
+            return 3, f"agent-bus: lane {name} is held by {lane_holder_text(h)}. Not taken.", None
+        touch(c, sid)
+        c.execute("UPDATE claims SET released_at=? WHERE kind='lane' AND key=? AND session_id!=? AND released_at IS NULL",
+                  (now(), name, sid))
+        claim(c, "lane", name, sid)
+        if other:
+            event(c, sid, "lane-forced", {"lane": name, "from": other["session_id"], "why": why})
+    return 0, f"ok: you hold lane {name}", other
+
+
+def lane_cli(c, args, pos):
+    sub, name = (pos + ["", ""])[:2]
+    lanes = lanes_config()
+    if sub == "list":
+        rows = [{"lane": n, "initiative": l.get("initiative") or "", "what": l.get("what") or "", "holder": lane_holder(c, n)}
+                for n, l in sorted(lanes.items())]
+        if "--json" in args:
+            print(json.dumps(rows, ensure_ascii=False))
+        else:
+            print("\n".join(f"{r['lane']}: {lane_holder_text(r['holder']) if r['holder'] else 'nobody holds it'}. {r['what']}"
+                            for r in rows) or "no lanes")
+        return 0
+    if sub not in ("take", "who", "release"):
+        die2("usage: agent-bus lane take <name> [--force --why T] | who <name> [--json] | release <name> | list [--json]")
+    if name not in lanes:
+        die2(f"agent-bus: no lane `{name}`. Known lanes: {', '.join(sorted(lanes)) or 'none'}.")
+    if sub == "who":
+        h = lane_holder(c, name)
+        if "--json" in args:
+            # A contract: hooks and the lanes' own scripts read these keys.
+            print(json.dumps({"lane": name, "holder": h["session_id"], "title": h["title"], "host": h["host"], "since": h["since"]}
+                             if h else {"lane": name, "holder": None}, ensure_ascii=False))
+        else:
+            print(f"lane {name}: " + (lane_holder_text(h) if h else "nobody holds it"))
+        return 0 if h else 3
+    sid = flag(args, "--session") or caller_session(c)
+    if not sid:
+        die2("agent-bus: no session id (use --session or CLAUDE_SESSION_ID)")
+    if sub == "release":
+        h = lane_holder(c, name)
+        if not h or h["session_id"] != sid:
+            die2(f"agent-bus: you do not hold lane {name}. " + (f"Holder: {lane_holder_text(h)}." if h else "Nobody holds it."))
+        with c:
+            c.execute("UPDATE claims SET released_at=? WHERE kind='lane' AND key=? AND released_at IS NULL", (now(), name))
+        print("ok")
+        return 0
+    why = (flag(args, "--why") or "").strip()
+    if "--force" in args and not why:
+        die2("agent-bus: lane take --force needs --why \"<reason>\"; the old holder reads it.")
+    code, msg, old = lane_take(c, name, sid, "--force" in args, why)
+    print(msg, file=sys.stderr if code else sys.stdout)
+    if old:
+        text = (f"Session {sid[:8]} took lane {name} from you: {why}. You are no longer {lanes[name].get('what') or 'its holder'}. "
+                f"Do not do that work now. Send your changes to {sid[:8]}.")
+        try:
+            print(f"told {old['session_id'][:8]}: {deliver(c, old['session_id'], text, source='lane', sender=sid)}")
+        except (BusOffline, sqlite3.Error) as e:  # the lane moved already
+            print(f"agent-bus: the lane is yours, but the message to {old['session_id'][:8]} failed ({e}).", file=sys.stderr)
+    return code
+
+
+# ---- state page of an initiative ----------------------------------------------------------------------------------
+# `initiative state <slug>`: one page a session reads at its start in place of the project's pages and notes. The bus part
+# is computed at each read. The project part is text that a tool or a session stored (--set-file). Each read keeps a
+# copy in client_dir()/state-cache, for the laptop with the server away.
+STATE_CAP = 6000
+STATE_PROJECT_MAX = 8000
+STATE_STALE_S = 86400
+SLUG_RE = r"[a-z0-9][a-z0-9-]{1,40}"
+
+
+def state_data(c, slug):
+    """The page of `slug` as a dict, or None when the initiative does not exist."""
+    ini = c.execute("SELECT slug, title FROM initiatives WHERE slug=?", (slug,)).fetchone()
+    if not ini:
+        return None
+    d = {"slug": slug, "title": ini["title"] or slug, "at": now()}
+    d["lanes"] = [{"lane": n, "what": l.get("what") or "", "holder": lane_holder(c, n)}
+                  for n, l in sorted(lanes_config().items()) if l.get("initiative") == slug]
+    ss = [r for r in c.execute("""SELECT DISTINCT s.session_id, s.title, s.host, s.parked_at, s.ended_at, s.last_seen FROM claims cl
+                                  JOIN sessions s ON s.session_id=cl.session_id WHERE cl.kind='initiative' AND cl.key=?
+                                  AND cl.released_at IS NULL ORDER BY s.last_seen DESC""", (slug,)).fetchall() if session_alive(r)]
+    waits = {}
+    parked = [r["session_id"] for r in ss if r["parked_at"]]
+    if parked:
+        for w in c.execute("SELECT session_id, kind, key, about FROM waits WHERE met_at IS NULL AND cancelled_at IS NULL AND "
+                           f"session_id IN ({','.join('?' * len(parked))}) ORDER BY id", parked):
+            waits.setdefault(w["session_id"], []).append(f"{w['kind']}:{w['key']}" + (f" ({flat(w['about'], 80)})" if w["about"] else ""))
+    d["sessions"] = [{"session_id": r["session_id"], "title": r["title"] or "", "host": r["host"] or "local",
+                      "parked": bool(r["parked_at"]), "waits": waits.get(r["session_id"], [])} for r in ss]
+    try:
+        items = item_rows(c, slug, all_=False)
+    except sqlite3.Error:  # an older server has no items
+        items = []
+    own = [x for x in items if x["source"] != "github"]
+    pick = lambda who, *keys: [{k: x[k] for k in ("id", "title") + keys} for x in own if x["who"] == who]  # noqa: E731
+    d["owner"], d["doing"], d["free"] = pick("owner", "waits_on"), pick("agent", "holder"), pick("free")
+    d["counts"] = {k: sum(1 for x in own if x["who"] == k) for k in ("person", "date", "release", "deferred")}
+    d["counts"]["github"] = len(items) - len(own)
+    d["notes"] = [dict(n) for n in c.execute("SELECT at, session_id, text FROM initiative_notes WHERE slug=? "
+                                             "ORDER BY id DESC LIMIT 3", (slug,))]
+    try:
+        p = c.execute("SELECT text, source, set_at, set_by FROM initiative_state WHERE slug=?", (slug,)).fetchone()
+    except sqlite3.Error:  # an older server has no state table
+        p = None
+    d["project"] = dict(p, stale=older_than(p["set_at"], STATE_STALE_S)) if p else None
+    return d
+
+
+def state_render(d, note_chars=300, free=None, project=None, lines_max=None):
+    """The page text. note_chars 0: no notes. free: how many free items. project: characters of the project text.
+    lines_max: how many rows of each other list."""
+    def rows(items, fmt, n=None):
+        shown = items if n is None else items[:n]
+        return [fmt(x) for x in shown] + ([f"- … {len(items) - len(shown)} more"] if len(shown) < len(items) else [])
+    cmd = f"agent-bus initiative state {d['slug']}"
+    out = [f"State of {flat(d['title'], 120)} ({d['slug']}), {d['at'][:16].replace('T', ' ')} UTC",
+           f"Read this before you read the project's pages or notes again. Refresh: {cmd}"]
+    if d["lanes"]:
+        out += ["", "LANES"] + rows(d["lanes"], lambda x: f"- {x['lane']}: " + (
+            lane_holder_text(x["holder"]) if x["holder"] else "nobody holds it") + f". {flat(x['what'], 160)}", lines_max)
+    out += ["", "SESSIONS"] + (rows(d["sessions"], lambda x: f"- {x['session_id'][:8]} {x['host']} «{flat(x['title'], 90)}»" + (
+        f" parked, waits on {flat('; '.join(x['waits']) or 'nothing', 200)}" if x["parked"] else ""), lines_max) or ["- none"])
+    out += ["", "ITEMS"]
+    out += rows(d["owner"], lambda x: f"- waits on the owner: {x['id']} {flat(x['title'], 120)} ({flat(x['waits_on'], 120)})", lines_max)
+    out += rows(d["doing"], lambda x: f"- doing: {x['id']} {flat(x['title'], 120)} [{(x['holder'] or '')[:8]}]", lines_max)
+    out += rows(d["free"], lambda x: f"- free: {x['id']} {flat(x['title'], 120)}", free)
+    k = d["counts"]
+    out.append(f"- waiting: {k['date']} on a date, {k['release']} on a release, {k['person']} on a person; {k['deferred']} deferred; "
+               f"{k['github']} GitHub rows not listed")
+    if d["notes"] and note_chars:
+        out += ["", "NOTES"] + [f"- {n['at'][:16].replace('T', ' ')} {(n['session_id'] or '')[:8]}: {clip_text(n['text'] or '', note_chars)}"
+                                for n in d["notes"]]
+    p = d["project"]
+    if p:
+        text = p["text"]
+        if project is not None and len(text) > project:
+            text = text[:project].rstrip() + f"\n… (cut; the whole text: {cmd} --max-chars 16000)"
+        out += ["", f"From the project ({flat(p['source'], 80) or 'no source'}, set {p['set_at'][:16].replace('T', ' ')} UTC by "
+                    f"{(p['set_by'] or 'unknown')[:8]})" + (" (older than 24 h, may be stale)" if p["stale"] else ""), text]
+    return "\n".join(out)
+
+
+def state_text(d, cap=STATE_CAP):
+    """The page in at most `cap` characters: shorter notes first, then fewer free items, then a cut project text."""
+    steps = [{}] + [{"note_chars": n} for n in (150, 80, 0)] + [{"note_chars": 0, "free": n} for n in (20, 10, 5, 0)]
+    for kw in steps:
+        t = state_render(d, **kw)
+        if len(t) <= cap:
+            return t
+    for kw in ({"note_chars": 0, "free": 0}, {"note_chars": 0, "free": 0, "lines_max": 5}):
+        if d["project"]:
+            room = cap - len(state_render(d, project=0, **kw))
+            if room >= min(500, len(d["project"]["text"])):
+                return state_render(d, project=room, **kw)[:cap]
+    return state_render(d, project=0, **kw)[:cap]
+
+
+def state_cache(slug):
+    return os.path.join(client_dir(), "state-cache", slug + ".md")
+
+
+def state_cache_write(d):
+    """Keep the default page for an offline read. A full disk or a read-only folder never fails the read."""
+    try:
+        p = state_cache(d["slug"])
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        tmp = f"{p}.{os.getpid()}.tmp"
+        with open(tmp, "w") as fh:
+            fh.write(state_text(d) + "\n")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def state_slugs(c, sid):
+    """The open initiatives of a session that starts. A fresh wake moves the claims only after the start is confirmed:
+    until then the new id has none, and those of the parked session count."""
+    q = ("SELECT cl.key FROM claims cl JOIN initiatives i ON i.slug=cl.key WHERE cl.kind='initiative' AND cl.session_id=? "
+         "AND cl.released_at IS NULL AND i.state!='done' GROUP BY cl.key ORDER BY MAX(cl.at) DESC")
+    out = [r["key"] for r in c.execute(q, (sid,))]
+    if not out:
+        for r in c.execute("SELECT session_id, data FROM events WHERE type='fresh-pending' AND at>=?", (ago_s(3600),)).fetchall():
+            if sid in (r["data"] or ""):
+                out = [x["key"] for x in c.execute(q, (r["session_id"],))]
+    return out
+
+
+def state_set(c, slug, path, source, sid):
+    try:
+        text = (sys.stdin.read() if path == "-" else open(os.path.expanduser(path)).read()).strip()
+    except (OSError, UnicodeDecodeError) as e:
+        die2(f"agent-bus: cannot read {path}: {e}")
+    if not text:
+        die2("agent-bus: the state text is empty.")
+    if len(text) > STATE_PROJECT_MAX:
+        die2(f"agent-bus: the state text has {len(text)} characters; the limit is {STATE_PROJECT_MAX}. Make it shorter.")
+    if not c.execute("SELECT 1 FROM initiatives WHERE slug=?", (slug,)).fetchone():
+        die2(f"agent-bus: no initiative `{slug}`. List them with `agent-bus initiatives`.")
+    with c:
+        c.execute("INSERT INTO initiative_state(slug, text, source, set_at, set_by) VALUES(?,?,?,?,?) ON CONFLICT(slug) DO UPDATE "
+                  "SET text=excluded.text, source=excluded.source, set_at=excluded.set_at, set_by=excluded.set_by",
+                  (slug, text, (source or "").strip()[:200], now(), sid or ""))
+
+
+def state_cli(c, args, slug):
+    path = flag(args, "--set-file")
+    if "--set-file" in args or path is not None:
+        if not path:
+            die2("agent-bus: --set-file needs <path|->.")
+        state_set(c, slug, path, flag(args, "--source") or ("" if path == "-" else os.path.basename(path)), my_session(flag(args, "--session")))
+        print("ok")
+        return
+    raw = flag(args, "--max-chars")
+    if raw is not None and not (raw.isdigit() and int(raw) >= 500):
+        die2("agent-bus: --max-chars takes a number, 500 or more.")
+    cap = int(raw or STATE_CAP)
+    slugs = [slug] if slug else state_slugs(c, need_session(args))
+    pages = [d for d in (state_data(c, s) for s in slugs) if d]
+    if slug and not pages:
+        die2(f"agent-bus: no initiative `{slug}`. List them with `agent-bus initiatives`.")
+    for d in pages:
+        state_cache_write(d)
+    if "--json" in args:
+        print(json.dumps(pages[0] if slug else pages, ensure_ascii=False, indent=1))
+    elif pages:  # several initiatives share the cap
+        print("\n\n".join(state_text(d, max(500, cap // len(pages) - 2)) for d in pages) if len(pages) > 1 else state_text(pages[0], cap))
+
+
+def reads_state(argv):
+    return (argv[:1] == ["initiative"] and positional(argv[1:])[:1] == ["state"]
+            and not any(a.split("=", 1)[0] == "--set-file" for a in argv))
+
+
+def offline_answer(argv, why):
+    """The bus cannot be read. A lane command exits 4; a state page gives its last copy, or exits 4 with no copy.
+    Any other command returns here."""
+    if argv[:1] == ["lane"]:
+        print(f"agent-bus: the bus cannot be read ({why}); nobody knows who holds the lane. Try again in a minute.", file=sys.stderr)
+        sys.exit(4)
+    if not reads_state(argv):
+        return
+    slug = (positional(argv[1:]) + [""])[1:2][0]
+    try:
+        if not re.fullmatch(SLUG_RE, slug):
+            raise OSError
+        with open(state_cache(slug)) as fh:
+            text = fh.read().rstrip("\n")
+        at = datetime.fromtimestamp(os.path.getmtime(state_cache(slug)), timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except OSError:
+        print(f"agent-bus: the bus cannot be read ({why}) and this machine has no copy of the state page.", file=sys.stderr)
+        sys.exit(4)
+    print(json.dumps({"slug": slug, "cached_at": at, "bus": "offline", "text": text}, ensure_ascii=False) if "--json" in argv
+          else f"cached {at}, bus offline\n{text}")
+    sys.exit(0)
+
+
+def cancel_delivery(c, did, me, force=False, why=""):
+    """Close a delivery that is not done. Only its sender (or the session that goes on from it) may, without `force`.
+    Returns (exit code, message)."""
+    with c:
+        c.execute("UPDATE deliveries SET tries=tries WHERE id=?", (did,))  # the write lock: no try starts between read and write
+        r = c.execute("SELECT * FROM deliveries WHERE id=?", (did,)).fetchone()
+        if not r:
+            return 2, f"agent-bus: no delivery {did}."
+        if r["done_at"]:
+            return 3, f"agent-bus: delivery {did} is done already: {(r['outcome'] or '')[:120]}"
+        sender = r["sender_sid"] or ""
+        mine = bool(me and sender) and me in (sender, pin_successor(c, sender))
+        if not mine and not force:
+            return 3, (f"agent-bus: delivery {did} was sent by {sender[:8] or 'an unknown session'}, not by you. "
+                       "Its sender cancels it, or use --force --why \"<reason>\".")
+        w = own_wait(c, did)
+        if (r["lease_at"] and not older_than(r["lease_at"], DELIVERY_LEASE)) or (
+                w and w["waking_at"] and not w["woken_at"] and not older_than(w["waking_at"], DELIVERY_LEASE)):
+            return 3, f"agent-bus: delivery {did} is being delivered now. Look at `agent-bus deliveries` in a minute."
+        outcome = f"cancelled by its sender {me[:8]}" if mine else f"cancelled by {(me or 'unknown')[:8]} (forced): {why}"
+        c.execute("UPDATE deliveries SET done_at=?, lease_at=NULL, outcome=? WHERE id=?", (now(), outcome[:500], did))
+        if w and not w["woken_at"] and not w["cancelled_at"]:
+            if w["kind"] == "task" and w["key"] == f"deliver-{did}":  # made for this message
+                c.execute("UPDATE waits SET cancelled_at=? WHERE id=?", (now(), w["id"]))
+            else:  # a wait of the session that this message met: it waits again
+                c.execute("UPDATE waits SET met_at=NULL, met_by=NULL, delivery_id=NULL, waking_at=NULL WHERE id=?", (w["id"],))
+        event(c, me or "", "delivery-cancelled", {"delivery": did, "outcome": outcome[:200]})
+    return 0, f"{did}: {outcome}"
 
 
 # ---- initiative items -----------------------------------------------------------------------------------------
@@ -11898,15 +12240,16 @@ def router_log_add(c, channel, who, outcome, text):
                   (now(), (channel or "")[:80], (who or "")[:80], outcome, " ".join((text or "").split())[:200]))
 
 
-def delivery_add(c, sid, text, ref=None, wait=None, source=None, place=None, live_only=False, channel=None, kind=None):
+def delivery_add(c, sid, text, ref=None, wait=None, source=None, place=None, live_only=False, channel=None, kind=None,
+                 sender=None):
     """Queue one message for session `sid`. Returns (row id, new); new False: (sid, ref) is queued already."""
     s = c.execute("SELECT host FROM sessions WHERE session_id=?", (successor(c, sid),)).fetchone()
     host = (s["host"] if s else None) or "local"
     with c:
         cur = c.execute("INSERT OR IGNORE INTO deliveries(session_id, host, text, ref, wait, source, created_at, place, "
-                        "live_only, channel, kind) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        "live_only, channel, kind, sender_sid) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                         (sid, host, text, ref, wait, source, now(), place, 1 if live_only else 0,
-                         (channel or None) and channel[:80], delivery_kind(source, ref, kind)))
+                         (channel or None) and channel[:80], delivery_kind(source, ref, kind), sender or None))
         if cur.rowcount == 1:
             return cur.lastrowid, True
         row = c.execute("SELECT id FROM deliveries WHERE session_id=? AND ref=?", (sid, ref)).fetchone()
@@ -12233,16 +12576,18 @@ def _delivery_try(c, d, again=False):
     return True, delivery_to_router(c, d, f"no live input box for {sid[:8]} in {place}")
 
 
-def deliver(c, sid, text, ref=None, wait=None, source=None, place=None, live_only=False, channel=None, kind=None):
+def deliver(c, sid, text, ref=None, wait=None, source=None, place=None, live_only=False, channel=None, kind=None,
+            sender=None):
     """Queue a message for a session (or the router: sid '') and try it now. Returns the outcome line.
     Older open rows of the same session go first, so one session gets its messages in order.
+    sender: the session that sends it (it may cancel the row: `deliveries cancel`).
     live_only: type it into a live session only; a parked or closed session is not resumed for it."""
     text = text.rstrip("\n")
     if wait:
         parse_wait(wait)  # a bad spec fails before anything is queued
     if not sid:
         return router_note(c, text)
-    did, new = delivery_add(c, sid, text, ref, wait, source, place, live_only, channel, kind)
+    did, new = delivery_add(c, sid, text, ref, wait, source, place, live_only, channel, kind, sender)
     if not new:
         row = c.execute("SELECT outcome FROM deliveries WHERE id=?", (did,)).fetchone()
         return f"duplicate of {did}: " + ((row["outcome"] if row else None) or "queued")
@@ -13934,7 +14279,7 @@ def positional(args):
                    "--tmux", "--new-session", "--text-file", "--text", "--ref", "--from", "--budget", "--summary", "--place",
                    "--days", "--pmo", "--state", "--next", "--waits", "--progress", "--doing", "--source", "--channel", "--kind", "--who", "--outcome",
                    "--sender", "--thread", "--ts", "--name", "--lane", "--tier", "--source-ref", "--wait-kind", "--on", "--why",
-                   "--before", "--by", "--skip-items", "--initiative"):
+                   "--before", "--by", "--skip-items", "--initiative", "--max-chars", "--set-file"):
             skip = True
         elif not a.startswith("--"):
             out.append(a)
@@ -14131,6 +14476,8 @@ def cli(argv):
                 sys.exit(2)
             print(txt if obj is None else json.dumps(obj, ensure_ascii=False))
             sys.exit(code)
+        elif sub == "state":
+            state_cli(c, args, slug)
         elif sub in ("set", "join", "note"):
             text = flag(args, "--text")
             if sub == "note" and text is None:
@@ -14155,6 +14502,13 @@ def cli(argv):
                 reminder = progress_reminder(c, slug)
                 if reminder:
                     print(reminder)
+            if sub == "join" and code == 0:
+                try:
+                    d = state_data(c, slug)
+                    state_cache_write(d)
+                    print("\n" + state_text(d))
+                except Exception as e:  # the join is done: a page problem must not fail it
+                    print(f"agent-bus: joined, but the state page failed ({e}).", file=sys.stderr)
             sys.exit(code)
         elif sub == "deliver":
             tf = flag(args, "--text-file")
@@ -14168,7 +14522,9 @@ def cli(argv):
             print(json.dumps(res), file=sys.stderr if code == 2 else sys.stdout)
             sys.exit(code)
         else:
-            sys.exit("usage: agent-bus initiative set|join|note|show|deliver <slug> …; initiative item add|take|wait|unblock|release|done|drop|reopen|edit|move …; initiative items <slug>")
+            sys.exit("usage: agent-bus initiative set|join|note|show|state|deliver <slug> …; initiative item add|take|wait|unblock|release|done|drop|reopen|edit|move …; initiative items <slug>")
+    elif cmd == "lane":
+        sys.exit(lane_cli(c, args, pos))
     elif cmd == "starter":
         sub = pos[0] if pos else "status"
         if sub == "tick":
@@ -14440,7 +14796,8 @@ def cli(argv):
             sys.exit("agent-bus: deliver needs a message")
         target = "" if pos[0] == "router" else resolve_session(c, pos[0])
         out = deliver(c, target, text, flag(args, "--ref"), flag(args, "--wait"), flag(args, "--from"),
-                      flag(args, "--place"), "--if-live" in args, flag(args, "--channel"), flag(args, "--kind"))
+                      flag(args, "--place"), "--if-live" in args, flag(args, "--channel"), flag(args, "--kind"),
+                      sender=caller_session(c))
         print(out)
         if not str(out).startswith(("not delivered", "router inbox")):  # --sender/--thread: the same-person memory
             route_remember(c, successor(c, target) if target else "", flag(args, "--ref"), flag(args, "--sender"),
@@ -14470,6 +14827,15 @@ def cli(argv):
         if not r or not r["t"]:
             sys.exit(f"agent-bus: no text for {pos[0]} {pos[1]}")
         print(json.loads(r["t"]).get("summary") or "" if pos[0] == "wait" else r["t"])
+    elif cmd == "deliveries" and pos[:1] == ["cancel"]:
+        if len(pos) != 2 or not pos[1].isdigit():
+            die2("usage: agent-bus deliveries cancel <id> [--force --why T]")
+        why = (flag(args, "--why") or "").strip()
+        if "--force" in args and not why:
+            die2("agent-bus: deliveries cancel --force needs --why \"<reason>\".")
+        code, msg = cancel_delivery(c, int(pos[1]), flag(args, "--session") or caller_session(c), "--force" in args, why)
+        print(msg, file=sys.stderr if code else sys.stdout)
+        sys.exit(code)
     elif cmd == "deliveries":
         only = flag(args, "--session")
         only = resolve_session(c, only) if only else only
@@ -14585,11 +14951,16 @@ def main():
             return
         if sub in (["on"], ["off"], ["status"], []):
             sys.exit(starter_remote_cli(sys.argv[1:]))
+    if sys.argv[1] in ("claim", "release", "settle", "notmine") and positional(sys.argv[2:])[:1] == ["lane"]:
+        die2("agent-bus: a lane has its own commands: agent-bus lane take|who|release <name>")  # one holder, never `also`
     try:
         if bus_role() == "client":
             client_cli(sys.argv[1:])
         else:
             cli(sys.argv[1:])
+    except sqlite3.Error as e:  # a locked or broken bus
+        offline_answer(sys.argv[1:], str(e))
+        raise
     except (IndexError, ValueError) as e:
         sys.exit(f"agent-bus: bad arguments ({e})\n{__doc__}")
 
