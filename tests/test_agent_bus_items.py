@@ -477,6 +477,9 @@ class ParkTest(Base):
         code, msg = self.park()
         self.assertEqual(code, 2)
         self.assertIn('--state waiting --waits', msg)  # no items: old advice
+        self.assertNotIn('also holds', msg)
+        with mock.patch.object(bus, 'initiative_note_due', lambda c, sid: ['demo', 'otra']):
+            self.assertIn('also holds otra', self.park()[1])  # all the missing notes in one refusal
         self.add('o', '--waits', 'Cris', '--wait-kind', 'owner')
         code, msg = self.park()
         self.assertEqual(code, 2)

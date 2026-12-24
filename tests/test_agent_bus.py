@@ -1576,6 +1576,13 @@ class ServerRoleTest(unittest.TestCase):
         self.assertIn('uncommitted', msg)
         self.assertEqual(self.ended, [])
 
+    def test_tool_leftovers_do_not_refuse_a_park(self):
+        left = '?? .test-build/\n?? .worktrees/\n?? supabase/.temp/linked-project.json'
+        for status, dirty in ((left, False), ('?? supabase/.temp/', False), (left + '\n?? src/new.ts', True),
+                              ('M supabase/.temp/x', True), ('(git status timed out)', True)):
+            with mock.patch.object(bus, 'git_status', lambda d, s=status: s):
+                self.assertEqual(bus.dirty_dir(self.tmp.name) is not None, dirty, status)
+
     def test_ssh_runs_locally(self):
         calls = []
         orig = bus.subprocess.run

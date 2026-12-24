@@ -1509,13 +1509,22 @@ def git_status(cwd):
         return ""
 
 
+# Untracked files that our tools leave in a work copy: nobody commits them, so they never refuse a park.
+TOOL_LEFTOVERS = ("supabase/.temp/", ".test-build/", ".worktrees/")
+
+
+def is_leftover(line):
+    """True for a `git status --porcelain` line of an untracked tool file."""
+    return line.startswith("?? ") and line[3:].strip('"').startswith(TOOL_LEFTOVERS)
+
+
 def dirty_dir(*dirs):
     """The first of `dirs` (folders on this machine) with uncommitted changes, or None."""
     seen = set()
     for d in dirs:
         if d and d not in seen and os.path.isdir(d):
             seen.add(d)
-            if git_status(d):
+            if any(not is_leftover(x) for x in git_status(d).splitlines()):
                 return d
     return None
 
@@ -4366,6 +4375,7 @@ def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=Fals
         return 2, f"agent-bus: refused. {bad} has uncommitted changes. Commit and push first, or use --allow-dirty."
     due = [] if auto else initiative_note_due(c, sid)
     if due:
+        also = f" This session also holds {', '.join(due[1:])}: write a note there too." if due[1:] else ""
         try:
             has_items = initiative_item_stats(c, due[0]) is not None
         except sqlite3.Error:
@@ -4374,10 +4384,10 @@ def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=Fals
             return 2, ("agent-bus: refused. Say where the initiative stands before you park: "
                        f"agent-bus initiative note {due[0]} --text \"<done, left, who has the next step>\". "
                        "Put a wait on the item: agent-bus initiative item wait <id> --on \"<who or what>\" "
-                       "--wait-kind owner|person|date|release|deferred")
+                       "--wait-kind owner|person|date|release|deferred." + also)
         return 2, ("agent-bus: refused. Say where the initiative stands before you park: "
                    f"agent-bus initiative note {due[0]} --text \"<done, left, who has the next step>\" "
-                   "--state waiting --waits \"<who or what>\"")
+                   "--state waiting --waits \"<who or what>\"." + also)
     free = [] if auto else free_items_of_session(c, sid)
     if free and not (skip_items or "").strip():
         lines = "\n".join(f"  {i}: {title} ({slug})" for slug, i, title in free)
