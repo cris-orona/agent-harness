@@ -136,7 +136,7 @@ Roles (~/.config/agent-bus/role, or env AGENT_BUS_ROLE):
   one goes to the router inbox at once, a wake cancels its waits, and park/handoff/wake/pull refuse there.
   agent-bus flush [--quiet]   (client: send the queued lines now)
 """
-import hashlib, json, os, random, re, shlex, shutil, sqlite3, subprocess, sys, time, uuid
+import glob, hashlib, json, os, random, re, shlex, shutil, sqlite3, subprocess, sys, time, uuid
 from datetime import datetime, timezone, timedelta
 
 
@@ -1524,8 +1524,15 @@ def dirty_dir(*dirs):
     for d in dirs:
         if d and d not in seen and os.path.isdir(d):
             seen.add(d)
-            if any(not is_leftover(x) for x in git_status(d).splitlines()):
+            lines = git_status(d).splitlines()
+            if any(not is_leftover(x) for x in lines):
                 return d
+            if any(x.startswith("?? .worktrees/") for x in lines):  # git hides the work inside these work copies
+                top = git(d, "rev-parse", "--show-toplevel") or d
+                for w in sorted(glob.glob(os.path.join(top, ".worktrees", "*"))):
+                    if os.path.exists(os.path.join(w, ".git")) and any(
+                            not is_leftover(x) for x in git_status(w).splitlines()):
+                        return w
     return None
 
 

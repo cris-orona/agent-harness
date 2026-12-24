@@ -1583,6 +1583,16 @@ class ServerRoleTest(unittest.TestCase):
             with mock.patch.object(bus, 'git_status', lambda d, s=status: s):
                 self.assertEqual(bus.dirty_dir(self.tmp.name) is not None, dirty, status)
 
+    def test_uncommitted_work_in_a_nested_worktree_refuses_a_park(self):
+        with tempfile.TemporaryDirectory() as top:
+            top = os.path.realpath(top)
+            inner = os.path.join(top, '.worktrees', 'x')
+            os.makedirs(os.path.join(inner, '.git'))
+            for inside, want in (('', None), ('?? .test-build/', None), ('?? new.txt', inner)):
+                with mock.patch.object(bus, 'git_status', lambda d, s=inside: s if d == inner else '?? .worktrees/'), \
+                        mock.patch.object(bus, 'git', lambda d, *a: top):
+                    self.assertEqual(bus.dirty_dir(top), want, inside)
+
     def test_ssh_runs_locally(self):
         calls = []
         orig = bus.subprocess.run
