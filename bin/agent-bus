@@ -3052,18 +3052,60 @@ def lanes_config():
     return {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
 
 
-def lane_holder(c, name):
-    """{session_id, title, host, since, parked, claim_sid} of the lane's holder, or None (claim_sid: the id on the claim). Live and parked sessions count; an ended
-    one gives the lane to its living successor, and with none it does not count (its claim stays: a resume has it again)."""
+LANE_SPAWN_S = 60  # s: the spawn of `lane start` ends well inside this; until then its tmux may not exist
+
+
+def lane_unregistered(c, s):
+    """True when session row `s` was opened by `lane start` and never ran its SessionStart hook: no `start` event and no
+    sign of life since its insert. It has no transcript, so it can never be resumed."""
+    if not s or (s["last_seen"] or "") > (s["started_at"] or ""):  # first: this answers for nearly every session
+        return False
+    return {r[0] for r in c.execute("SELECT DISTINCT type FROM events WHERE session_id=? AND type IN ('start', 'lane-start')",
+                                    (s["session_id"],))} == {"lane-start"}
+
+
+def lane_stuck(c, s):
+    """True when `s` had STARTER_REGISTER_S to register and did not (a start screen holds it, or its start was killed)."""
+    return older_than(s["started_at"], STARTER_REGISTER_S) and lane_unregistered(c, s)
+
+
+def lane_drop(c, sid):
+    """End a session that never registered (not parked: nothing can resume it) and free its claims. In the caller's
+    transaction."""
+    t = now()
+    c.execute("UPDATE sessions SET ended_at=COALESCE(ended_at, ?), parked_at=NULL WHERE session_id=?", (t, sid))
+    c.execute("UPDATE claims SET released_at=? WHERE session_id=? AND released_at IS NULL", (t, sid))
+
+
+def lane_sessions(c, name):
+    """(claim, session row or None) for each open claim on the lane, primary and newest first; after each claim's own
+    session its last successor, when it has one."""
     for cl in c.execute("SELECT session_id, at FROM claims WHERE kind='lane' AND key=? AND released_at IS NULL "
                         "ORDER BY (role='primary') DESC, at DESC", (name,)).fetchall():
         for sid in dict.fromkeys((cl["session_id"], pin_successor(c, cl["session_id"], compact=False))):
-            s = c.execute("SELECT session_id, title, host, parked_at, ended_at, last_seen FROM sessions WHERE session_id=?",
-                          (sid,)).fetchone()
-            if session_alive(s):
-                return {"session_id": sid, "title": s["title"] or "", "host": s["host"] or "local", "since": cl["at"],
-                        "parked": bool(s["parked_at"]), "claim_sid": cl["session_id"]}
+            yield cl, c.execute("SELECT session_id, title, host, tmux, started_at, parked_at, ended_at, last_seen "
+                                "FROM sessions WHERE session_id=?", (sid,)).fetchone()
+
+
+def lane_holder(c, name):
+    """{session_id, title, host, since, parked, claim_sid} of the lane's holder, or None (claim_sid: the id on the claim). Live and parked sessions count; an ended
+    one gives the lane to its living successor, and with none it does not count (its claim stays: a resume has it again).
+    A started session that never registered (lane_stuck) does not count."""
+    for cl, s in lane_sessions(c, name):
+        if session_alive(s) and not lane_stuck(c, s):
+            return {"session_id": s["session_id"], "title": s["title"] or "", "host": s["host"] or "local", "since": cl["at"],
+                    "parked": bool(s["parked_at"]), "claim_sid": cl["session_id"]}
     return None
+
+
+def lane_quiet(c, name):
+    """The id of a holder that runs but was silent for more than LIVE_DAYS (a leader after a long weekend): registered,
+    not ended, its tmux on the server is open. "" when none. Not in a transaction: it asks tmux."""
+    for _, s in lane_sessions(c, name):
+        if (s and not s["ended_at"] and not s["parked_at"] and s["host"] == SERVER_LABEL and s["tmux"]
+                and not lane_unregistered(c, s) and tmux_live(s["tmux"]) is True):
+            return s["session_id"]
+    return ""
 
 
 def lane_holder_text(h):
@@ -3104,25 +3146,44 @@ def lane_release(c, name, sid):
 def lane_start(c, name, start):
     """The session that holds the lane, or a new one started from the lane's `start` {prompt, tier, pin}. Returns
     (session id or None, started, error). The row and the claim are written before the spawn, under the write lock:
-    a second call meanwhile gets the same id. A failed spawn ends the row and frees the lane."""
+    a second call meanwhile gets the same id. A failed spawn ends the row and frees the lane. A holder that never
+    registered (lane_stuck) is closed first; a quiet one that still runs (lane_quiet) keeps the lane."""
     label = str(start.get("pin") or "").strip()[:60]
     new, t, cwd = str(uuid.uuid4()), now(), starter_dir(c, "")
+    quiet = "" if lane_holder(c, name) else lane_quiet(c, name)
     with c:
         c.execute("UPDATE claims SET at=at WHERE kind='lane' AND key=?", (name,))  # the write lock, as in lane_take
         h = lane_holder(c, name)
         if h:
             return h["session_id"], False, ""
+        rows = [s for _, s in lane_sessions(c, name) if s]
+        if quiet and any(s["session_id"] == quiet and not s["ended_at"] for s in rows):  # it did not end meanwhile
+            touch(c, quiet)
+            return quiet, False, ""
+        lost = [s["session_id"] for s in rows if (s["parked_at"] or not s["ended_at"]) and lane_stuck(c, s)]
+        for old in lost:
+            lane_drop(c, old)
+            event(c, old, "lane-start-lost", {"lane": name, "by": new})
         c.execute("INSERT INTO sessions(session_id, pane, cwd, branch, repo, title, started_at, last_seen, host, tmux) "
                   "VALUES(?,?,?,?,?,?,?,?,?,?)", (new, "", cwd, "", "", ("Arranque: " + (label or name))[:80], t, t,
                                                     SERVER_LABEL, starter_tmux_name(new)))
         c.execute("UPDATE claims SET released_at=? WHERE kind='lane' AND key=? AND released_at IS NULL", (t, name))
         claim(c, "lane", name, new)
         event(c, new, "lane-start", {"lane": name, "tmux": starter_tmux_name(new)})
+
+    def kill(sid):
+        try:
+            starter_kill_tmux(starter_tmux_name(sid), sid)
+        except Exception:  # noqa: BLE001 - the tmux may be gone already; `lane start` prints one error line at most
+            pass
+    for old in lost:
+        kill(old)
     try:
         ok, msg = starter_spawn(c, new, start["prompt"], cwd, start["tier"])
     except Exception as e:  # noqa: BLE001 - a broken spawn must free the lane
         ok, msg = False, f"{type(e).__name__}: {e}"
     if not ok:
+        kill(new)  # a timeout counts as a failure, but the tmux may run: its first step would be to take the lane
         def undo(cc):
             t2 = now()
             cc.execute("UPDATE sessions SET ended_at=? WHERE session_id=?", (t2, new))
@@ -12368,7 +12429,7 @@ ROUTER_WHY_ES = (("timed out", "la entrega tardó demasiado; puede que el texto 
 # cannot type or resume on that machine, or the session is not known or has nothing to resume. `redeliver` refuses
 # these rows.
 NO_REDELIVER = ("timed out", "was cancelled", "not delivered in", "agent machine", "unknown session",
-                "no session to wake")
+                "no session to wake", "never started")
 
 
 def owner_answer_lost(d, why):
@@ -12666,6 +12727,10 @@ def _delivery_try(c, d, again=False):
     if s["parked_at"] and not s["ended_at"] and not older_than(s["parked_at"], DELIVERY_PARK_SETTLE):
         return False, f"queued {did}: {sid[:8]} parked just now; its tab or tmux may still close"
     if s["ended_at"] or s["parked_at"]:
+        if lane_unregistered(c, s):  # `lane start` failed or was killed: no transcript, so no wake (it blocks minutes)
+            with c:
+                lane_drop(c, sid)
+            return True, delivery_to_router(c, d, f"{sid[:8]} never started")
         if w:  # met by an earlier try: no second met wait, only make sure wake sees the session
             with c:
                 t = now()
@@ -12780,6 +12845,8 @@ def _delivery_try(c, d, again=False):
             with c:
                 event(c, sid, "delivery-no-box", {"delivery": did})
         return False, f"queued {did}: no free input box in {place} for {DELIVERY_NO_BOX_MIN} min; the router knows"
+    if not alive and not older_than(s["started_at"], LANE_SPAWN_S) and lane_unregistered(c, s):  # the spawn runs now
+        return False, f"queued {did}: {sid[:8]} starts now; next try soon"
     if not alive and host == SERVER_LABEL and place == s["tmux"] and not again:
         # Its tmux is gone, but the bus never saw the session end (server restart, crash): it is closed. Mark it
         # ended and try once more: a closed session is resumed with this text (--if-live: not delivered).

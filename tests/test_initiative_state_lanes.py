@@ -2,7 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _isolate  # noqa: F401,E402
-import contextlib, io, json, subprocess, tempfile, time, unittest
+import contextlib, io, json, subprocess, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest import mock
 from test_agent_bus_items import A, B, C, PATH, Base, bus
@@ -228,6 +228,195 @@ class StartTest(LaneBase):
         self.assertEqual(self.pins(), [])
         self.result = (True, 'tmux')
         self.assertTrue(json.loads(self.start('page', '--json'))['started'])
+
+    def new(self):
+        """The id of a session that `lane start` opened now. It did not register: the spawn is a stub."""
+        return json.loads(self.start('page', '--json'))['session']
+
+    def age(self, sid, seconds, seen=None):
+        """`lane start` opened `sid` this long ago; `seen`: its last sign of life."""
+        t = bus.ago_s(seconds)
+        self.sql('UPDATE sessions SET started_at=?, last_seen=? WHERE session_id=?', t, seen or t, sid)
+        self.sql("UPDATE events SET at=? WHERE session_id=? AND type='lane-start'", t, sid)
+
+    def register(self, sid):
+        self.sql("INSERT INTO events VALUES(?, ?, 'start', '{}')", bus.now(), sid)
+
+    def row(self, sid):
+        return self.c.execute('SELECT * FROM sessions WHERE session_id=?', (sid,)).fetchone()
+
+    def open_claims(self, sid):
+        return self.c.execute('SELECT COUNT(*) FROM claims WHERE session_id=? AND released_at IS NULL', (sid,)).fetchone()[0]
+
+    def patch(self, name, fn):
+        p = mock.patch.object(bus, name, fn)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def kills(self, error=None):
+        out = []
+
+        def kill(name, sid):
+            out.append((name, sid))
+            if error:
+                raise error
+        self.patch('starter_kill_tmux', kill)
+        return out
+
+    def no_tmux(self):
+        """deliver() with no tmux to type into: the router inbox and the wakes are lists."""
+        self.inbox, self.wakes, self.rc = [], [], 5
+        self.patch('deliver_tmux', lambda name, text, stash=False: self.rc)
+        self.patch('place_alive', lambda host, place: False)
+        self.patch('append_inbox', self.inbox.append)
+        self.patch('wake', lambda c, n=2, only=None, **kw: self.wakes.append(only) or [])
+        self.patch('note_question_after_deliver', lambda *a: None)
+
+    def assert_to_router(self, sid, out):
+        self.assertTrue(out.startswith('router inbox'), out)
+        self.assertIn('never started', out)
+        self.assertEqual((len(self.inbox), self.wakes), (1, []))
+        self.assertIn('the request', self.inbox[0])
+        self.assertEqual(self.c.execute('SELECT COUNT(*) FROM waits').fetchone()[0], 0)
+        self.assertTrue(self.row(sid)['ended_at'])
+        self.assertIsNone(self.row(sid)['parked_at'])
+        self.assertEqual(self.open_claims(sid), 0)
+        self.assertIsNone(self.holder())
+        did = self.c.execute('SELECT id FROM deliveries').fetchone()[0]
+        self.assertIn('not needed', bus.redeliver(self.c, did)[1])  # the router does not send it again
+
+    def test_message_during_the_spawn_waits_and_is_typed_later(self):
+        self.no_tmux()
+        out = []
+        self.during = lambda: out.append(bus.deliver(self.c, self.spawns[-1][0], 'the request'))
+        new = self.new()
+        self.assertEqual(len(out), 1)
+        self.assertIn('starts now', out[0])
+        self.assertTrue(out[0].startswith('queued'), out)
+        self.assertIsNone(self.row(new)['ended_at'])
+        self.assertEqual((self.inbox, self.wakes), ([], []))
+        self.rc = 0  # the session is up
+        bus.pull(self.c)
+        d = self.c.execute('SELECT * FROM deliveries').fetchone()
+        self.assertTrue(d['done_at'])
+        self.assertIn('delivered to ' + new[:8], d['outcome'])
+        self.assertEqual((self.inbox, self.wakes), ([], []))
+
+    def test_message_to_a_failed_start_goes_to_the_router(self):
+        self.no_tmux()
+        self.kills()
+        self.result = (False, 'tmux failed')
+        self.start('page', '--json', code=1)
+        new = self.spawns[-1][0]
+        self.assert_to_router(new, bus.deliver(self.c, new, 'the request'))
+
+    def test_message_to_a_start_that_was_killed_goes_to_the_router(self):
+        self.no_tmux()
+        new = self.new()
+        self.age(new, bus.LANE_SPAWN_S + 5)
+        self.assert_to_router(new, bus.deliver(self.c, new, 'the request'))
+
+    def test_message_to_a_registered_session_with_a_dead_tmux_resumes_it(self):
+        self.no_tmux()
+        new = self.new()
+        self.register(new)
+        out = bus.deliver(self.c, new, 'the request')
+        self.assertIn('met task:deliver-', out)
+        self.assertEqual((self.wakes, self.inbox), ([new], []))
+        self.assertTrue(self.row(new)['ended_at'])
+
+    def test_failed_spawn_kills_its_tmux(self):
+        self.result = (False, 'timeout')
+        for error in (None, OSError('no tmux')):
+            kills = self.kills(error)
+            self.start('page', '--json', code=1)
+            new = self.spawns[-1][0]
+            self.assertEqual(kills, [('task-w' + new[:8], new)])
+            self.assertTrue(self.row(new)['ended_at'])
+            self.assertEqual(self.open_claims(new), 0)
+            self.assertIsNone(self.holder())
+
+    def test_a_holder_that_never_registered_is_replaced(self):
+        kills = self.kills()
+        for parked in (None, bus.now()):
+            kills.clear()
+            old = self.new()
+            self.sql("INSERT INTO claims(kind, key, session_id, role, at) VALUES('branch', 'r:b', ?, 'primary', ?)", old, bus.now())
+            self.sql('UPDATE sessions SET parked_at=? WHERE session_id=?', parked, old)
+            self.age(old, bus.STARTER_REGISTER_S + 60)
+            self.assertEqual(self.js('lane', 'who', 'page', '--json', code=3), {'lane': 'page', 'holder': None})
+            new = self.new()
+            self.assertNotEqual(new, old)
+            self.assertEqual(kills, [('task-w' + old[:8], old)])
+            self.assertTrue(self.row(old)['ended_at'])
+            self.assertIsNone(self.row(old)['parked_at'])
+            self.assertEqual(self.open_claims(old), 0)
+            self.assertEqual(self.holder()['session_id'], new)
+            self.assertEqual(self.c.execute("SELECT COUNT(*) FROM events WHERE session_id=? AND type='lane-start-lost'",
+                                            (old,)).fetchone()[0], 1)
+            self.sql('UPDATE claims SET released_at=? WHERE released_at IS NULL', bus.now())  # the next round starts free
+
+    def test_a_young_holder_that_did_not_register_yet_keeps_the_lane(self):
+        kills = self.kills()
+        new = self.new()
+        self.age(new, bus.STARTER_REGISTER_S - 60)
+        self.assertEqual(self.js('lane', 'who', 'page', '--json')['holder'], new)
+        self.assertEqual(json.loads(self.start('page', '--json')), {'session': new, 'started': False})
+        self.assertEqual((len(self.spawns), kills), (1, []))
+
+    def quiet_holder(self, live):
+        new = self.new()
+        self.register(new)
+        self.age(new, (bus.LIVE_DAYS + 2) * 86400, seen=bus.ago(bus.LIVE_DAYS + 1))
+        self.assertIsNone(self.holder())
+
+        def tmux(name):
+            self.assertEqual(name, 'task-w' + new[:8])
+            self.sql('UPDATE sessions SET title=title')  # fails when lane_start holds the write lock during the tmux call
+            return live
+        self.patch('tmux_live', tmux)
+        return new
+
+    def test_a_quiet_holder_that_runs_keeps_the_lane(self):
+        kills = self.kills()
+        old = self.quiet_holder(True)
+        self.assertEqual(json.loads(self.start('page', '--json')), {'session': old, 'started': False})
+        self.assertTrue(bus.session_alive(self.row(old)))
+        self.assertEqual(self.holder()['session_id'], old)
+        self.assertEqual((len(self.spawns), kills), (1, []))
+
+    def test_a_quiet_holder_with_a_dead_tmux_is_replaced(self):
+        old = self.quiet_holder(False)
+        d = json.loads(self.start('page', '--json'))
+        self.assertTrue(d['started'])
+        self.assertNotEqual(d['session'], old)
+        self.assertEqual(self.holder()['session_id'], d['session'])
+
+    def test_a_second_connection_gets_the_session_of_the_first(self):
+        committed, go, got = threading.Event(), threading.Event(), []
+
+        def during():
+            committed.set()
+            go.wait(10)
+        self.during = during
+
+        def first():
+            c1 = bus.connect()
+            try:
+                got.append(bus.lane_start(c1, 'page', self.START))
+            finally:
+                c1.close()
+        th = threading.Thread(target=first)
+        th.start()
+        try:
+            self.assertTrue(committed.wait(10))
+            second = bus.lane_start(self.c, 'page', self.START)  # the first one still spawns
+        finally:
+            go.set()
+            th.join(10)
+        self.assertEqual(got, [(self.spawns[0][0], True, '')])
+        self.assertEqual(second, (self.spawns[0][0], False, ''))
+        self.assertEqual(len(self.spawns), 1)
 
     def test_no_start_or_no_lane_is_exit_2(self):
         self.start('plain', code=2)
