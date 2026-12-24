@@ -122,7 +122,7 @@ until `PROD_OP_S_ORG` names a GitHub organisation. A script runs in lane S only 
 these: `--pr <repo>#<n> --path <folder>` names a PR merged into `staging` or `main` of a repo of that organisation,
 and every script file (all but `explain.md`) is a changed file of that PR and byte-identical (git blob hash) at its
 merge commit; no feature flag named (such a script is never lane B either), no destructive statement (DELETE, TRUNCATE, DROP, ALTER ... DROP, UPDATE with no WHERE, recursive
-rm, API or CLI delete), no money word, no message word and no hidden code (a file outside the folder, `curl | sh`,
+rm, API or CLI delete), no money word, no message word and no hidden code (a file outside the folder or one that is not in the snapshot, a path under another variable or a home folder, a `cd` to another folder, any call of `npm`, `pnpm`, `yarn` or `bun`, `curl | sh`,
 `eval`, `npx`) in the script files; and `bash run.sh dry`, run by prod-op on a copy of the pinned folder, exits 0
 within 300 s. A failed check gives the card lane of today, and `prod-op show` / `list` print the first reason. At
 most 10 S runs a day; after 2 failed S runs in a UTC day lane S is closed until the next day. Kill switch:

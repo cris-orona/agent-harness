@@ -16,7 +16,10 @@ Lanes (fixed rules in prod-op; the agent cannot choose one; PROD_OP_LANES=off pu
      ALL of: --pr names a PR merged into staging or main of a repo of that organisation, and every script file (all
      but explain.md) is in that PR under --path and byte-identical at its merge commit; no feature flag named (a
      script that names one is lane C, never B; PROD_OP_FLAG_EXTRA adds names), no destructive statement,
-     money word, message word or hidden code in the script files (content_stop); `bash run.sh dry`, run by prod-op
+     money word, message word or hidden code in the script files (content_stop; hidden code is also a word that names
+     a code file outside the script's folder or one that is not in the snapshot, a path under another variable
+     or a home folder, a cd to another folder, «-C <folder>» and any call of npm, pnpm, yarn or bun; the
+     allowed forms are listed above S_OWN_DIR); `bash run.sh dry`, run by prod-op
      on the pinned copy, exits 0 within PROD_OP_DRY_TIMEOUT (300 s). At most S_DAILY_MAX (10) S runs a day
      (PROD_OP_S_DAILY_MAX can only lower it); S_FAIL_MAX (2) failed S runs in a UTC day close lane S until the next
      day. PROD_OP_STANDING=off or PROD_OP_LANES=off, in the environment or in the tmux global environment, turns
@@ -58,7 +61,9 @@ Plugins: PROD_OP_PLUGINS=<dir>. prod-op imports each <dir>/*.py in name order an
 `--why`, `--requester` and `--requester-label` exist for every kind.
 """
 import argparse
+import bisect
 import fcntl
+import fnmatch
 import hashlib
 import json
 import os
@@ -123,6 +128,9 @@ S_FAIL_MAX = 2            # failed S runs in one UTC day: lane S is off until th
 S_DRY_TIMEOUT = 300       # seconds; PROD_OP_DRY_TIMEOUT, clamped to 1..1800
 S_BASES = ('staging', 'main')
 S_EXPLAIN = 'explain.md'  # the owner's text in the folder; exempt from the PR match and the content test
+S_NAMES_EXPLAIN = re.compile(   # {0,300}: a bound keeps the search linear on a long line with many «for x in»
+    r'explain[.*]|\*\.md\b|\*\.\*|(?<=[\w"\'}.)])/\*(?=["\']?(?:[\s;|)&]|$))|\bfind\b[^\n]{0,300}-exec\b|'
+    r'\$\(\s*ls\b|`\s*ls\b|\bfor[ \t]+\w+[ \t]+in[ \t]+[^\n;]{0,300}\*["\']?[ \t]*(?:;|$)', re.I | re.M)
 PR_RE = re.compile(r'^(?:([A-Za-z0-9][A-Za-z0-9-]{0,38})/)?([A-Za-z0-9_.-]{1,100})#([1-9][0-9]{0,6})$')
 PATH_RE = re.compile(r'^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$')
 
@@ -160,11 +168,84 @@ S_MESSAGE = re.compile(
     r'\bpush\b|\bfcm\b|exp\.host|expo_push|onesignal|apns|telegram|discord|webhook|polar\s+(?:ask|reply|report|'
     r'notify|send)|polar-notify|chat\.postmessage|chat_postmessage|send_?message|sendmessage|notif|outbox|'
     r'broadcast|blast|reoffer|mensaje|message|envia|enviar|reenv)', re.I)
-# A script that runs code the content test cannot see (a file outside its folder, code from the network, eval).
+# A script that runs code the content test cannot see (a file outside its folder, code from the network, eval, a
+# package script).
+_CODE_EXT = r'\.(?:sql|psql|sh|bash|zsh|py|js|mjs|cjs|jsx|ts|mts|cts|tsx|rb|pl)\b'
+_NO_CURL = r'(?:(?!\b(?:curl|wget)\b)[^\n])*'      # up to the next curl: the search stays linear on a long line
+_OUT = r'(?:~|\$HOME|\$\{HOME\}|/Users/|/private/|/tmp/|/var/|/opt/)'
+# {0,300} keeps the search linear on a long line. A path of more than 300 characters after one of these roots is a
+# stop by itself ({301}). A package manager is a stop also when the script calls it by its path; only a letter, «.»
+# or «-» before the name makes it another word (yarn.lock, bun-types). A download is a stop when its line pipes to a
+# shell or a program, names a code file (curl -o x.sh), or is the text that a shell runs. A change of folder that is
+# not a «cd» is a stop in any form: -C, --chdir, os.chdir(, --directory, --git-dir, --work-tree, --cwd, cwd=, GIT_DIR.
 S_HIDDEN = re.compile(
-    r'((?:~|\$HOME|\$\{HOME\}|/Users/|/private/|/tmp/|/var/|/opt/)[^\s"\']*\.(?:sql|sh|bash|py|js|mjs|cjs|ts|rb)\b|'
-    r'\b(?:curl|wget)\b[^\n]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|\b(?:curl|wget)\b[^\n]*\|\s*(?:psql|python3?|node)\b|'
-    r'\beval\b|\bnpx\b|\bpnpm\s+dlx\b|\bbunx\b)', re.I)
+    r'(' + _OUT + r'[^\s"\']{0,300}' + _CODE_EXT + r'|' + _OUT + r'[^\s"\']{301}|'
+    r'\b(?:curl|wget)\b' + _NO_CURL + r'\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|'
+    r'\b(?:curl|wget)\b' + _NO_CURL + r'\|\s*(?:psql|python3?|node)\b|'
+    r'\b(?:curl|wget)\b' + _NO_CURL + r'(?<=[\w*])' + _CODE_EXT + r'|<\(\s*(?:curl|wget)\b|'
+    r'\b(?:(?:ba|z)?sh|python3?|node|psql)\b[^\n]{0,80}\$\(\s*(?:curl|wget)\b|'
+    r'\beval\b|\bnpx\b|\bpnpm\s+dlx\b|\bbunx\b|(?<![\w.-])(?:npm|pnpm|yarn|bun)(?![\w./-])|\bCDPATH\b|'
+    r'\bchdir\b|--(?:directory|git-dir|work-tree|cwd)\b|\bcwd\s*[:=]|\bGIT_(?:DIR|WORK_TREE)\b|'
+    r'(?<![\w-])(?-i:-C)(?![\w-]))', re.I)
+# The same through a variable: REPO=/srv/work/repo, then bash "$REPO/deploy/run.sh". S_HIDDEN sees no code file in
+# the first line and no outside path in the second, and the PR match reads only the files of the folder. The test is
+# a list of what is allowed, because a list of the forbidden forms misses the plain ones. Every word of a script
+# file that names a code file and has a «/», a «$», a «`» or a «~» must be
+#   - a plain relative path with no «..» (sql/check.sql, ./step.sh), or
+#   - that path after the script's own folder: $(dirname "$0"), $(cd "$(dirname "$0")" && pwd) (also with
+#     BASH_SOURCE), or a variable whose every assignment, in every script file, is one of those two (with a plain
+#     sub-folder after it) and that no other line writes (for, read, printf -v, +=, a second name on the line).
+# Any other word is a stop. A cd, pushd or popd anywhere in the text is fine only to the own folder or a plain
+# sub-folder. A word without «/» or «$» is a file of the working folder or an SQL name (e.ts) and passes. Also:
+#   - The file must be in the snapshot, and a cd must go to a folder that has files in it (the same path, or one
+#     that ends with it). So a folder that the script makes when it runs holds no code that passes. A whole-line
+#     comment is free of this rule only, because real scripts cite files of the repo there.
+#   - In the files that bash can run, a word with a «/» whose last part has a «$» or a «`» must start from the own
+#     folder; with a «*» there, it must not start from another place. A URL (scheme://) is left out.
+#   - A path under another variable or under a home folder, with or without a code file, and «..» as a path part in
+#     any file. Two home paths pass (S_HOME_OK): $HOME/.supabase/ and $HOME/.local/state/prod-op/, also through a
+#     variable whose only value is one of them (S_STATE_DIR); a code file under them still stops.
+# Not seen: a program with no code extension under a fixed path that is not a home folder, a path that the script
+# computes when it runs, a file that the script writes in its own top folder and then runs with no «/» in the word,
+# Python and JavaScript that build a path in pieces, ssh and docker, and «cat *» for explain.md. A text test of bash
+# has no complete list; the dry run and the merged PR are the other nets.
+_START = r'(?:^|[;&|({]|\b(?:then|do|else)\b)[ \t]*'
+_SELF = r'(?:--\s+)?"?\$\{?(?:0|BASH_SOURCE(?:\[0\])?)\}?"?'
+_OWN_EXPR = (r'\$\(\s*(?:cd\s+(?:--\s+)?"?\$\(\s*dirname\s+' + _SELF + r'\s*\)"?\s*(?:&?>\s*/dev/null\s*(?:2>&1\s*)?)?'
+             r'&&\s*pwd(?:\s+-P)?|dirname\s+' + _SELF + r')\s*\)')
+_SEG = r'[A-Za-z0-9_*?][A-Za-z0-9_.*?+@%-]*'      # one path part: never «.», «..» or a hidden name
+_REL = _SEG + r'(?:/' + _SEG + r')*'
+S_OWN_EXPR = re.compile(_OWN_EXPR)
+S_ASSIGN = re.compile(_START + r'(?:(?:export|readonly|local|declare)[ \t]+(?:-[A-Za-z]+[ \t]+)*)?'
+                      r'([A-Za-z_][A-Za-z0-9_]*)=([^\n;]*)', re.M)
+S_OWN_DIR = re.compile(r'"?' + _OWN_EXPR + r'(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*"?'
+                       r'(?:\s*\|\|\s*exit(?:\s+\d+)?)?(?:\s+#.*)?')
+S_WORD = re.compile(r'[^\s;|&<>]+')
+S_CODE_EXT = re.compile(_CODE_EXT, re.I)
+S_WORD_HEAD = re.compile(   # what may stand before the path in a word: «(», open(, NAME=, --file=
+    r'(?:(?:[A-Za-z_][A-Za-z0-9_.]*)?[(\[{`])*(?:-{0,2}[A-Za-z_][A-Za-z0-9_-]*\+?=)?')
+S_NOT_SHELL = re.compile(   # no file that a script sources
+    r'\.(?:sql|psql|py|js|mjs|cjs|jsx|ts|mts|cts|tsx|rb|pl|md|json|csv)\Z', re.I)
+S_PLAIN_PATH = re.compile(r'(?:\./)?' + _REL)
+S_OWN_PATH = re.compile(r'\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))(?:/(' + _REL + r'))?')
+S_CD = re.compile(r'(?<![\w./$-])(?:cd|pushd|popd)(?![\w./=-])[ \t]*([^\n;&|)]*)')
+S_VAR_DIR = re.compile(   # groups 1, 2: the name of a plain variable; no group in the other forms
+    r'\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*)|\{[^}\n]{0,200}\}|[0-9])"?/'
+    r'|(?<![\w$./~-])~/|(?<![\w.])/(?:Users|home)/')
+S_HOME_OK = ('.supabase/', '.local/state/prod-op/')   # after $HOME/ or ~/: the Supabase profile, prod-op's workdirs
+S_STATE_DIR = re.compile(   # the value of a variable that holds one of them: WD="$HOME/.local/state/prod-op/app-prod"
+    r'"?(?:\$HOME|\$\{HOME\}|~)/(?:\.supabase|\.local/state/prod-op)(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*"?(?:\s+#.*)?')
+S_UP = re.compile(   # «..» as a path part: ../x, x/.., '..'; not 1..10, «1 .. 10», {a..z} or «...»
+    r'(?<![\w.])\.\.(?=/)|(?<=/)\.\.(?![\w.])|(?<=[\'"])\.\.(?=[\'"])')
+S_OUTSIDE_DIR = re.compile(r'\A[/~]|[$`]|(?:\A|/)\.\.(?:/|\Z)')
+S_SQL_FILE = re.compile(r'\.p?sql\Z', re.I)
+S_JS_FILE = re.compile(r'\.(?:js|mjs|cjs|jsx|ts|mts|cts|tsx)\Z', re.I)
+OUTSIDE_WHY = {
+    'outside': 'runs code outside its folder, which the content test cannot see',
+    'missing': 'names a file or a folder that is not in the script folder, so the content test did not read it',
+    'variable': 'names a path outside its folder, which the content test cannot follow',
+}
+OUTSIDE_KINDS = tuple(OUTSIDE_WHY)
 C_WORDS = re.compile(
     r'(pay|pago|payout|invoice|factur|settle|liquid|transfer|cobro|cargo|charge|refund|deduc|penal|retenc|hold|'
     r'balance|saldo|whatsapp|twilio|sms|e-?mail|correo|chat\.postmessage|chat_postmessage|slack_send|send_message|'
@@ -179,11 +260,14 @@ SECRET_RE = re.compile(_SECRET)
 # A script that changes a feature flag can turn on a flag that writes to people or changes what an outside system
 # does, and the content test of its statements does not see that. So a script file that names a feature flag never
 # runs in lane S, and its card lane is C. The name is enough, a read too: a text test cannot tell a read of a flag
-# table from a write that another line builds, and one card too many is the cheap error. «feature flag» (with «_»,
-# «-», a space or nothing between the words) covers flag tables, functions, settings and API paths. PROD_OP_FLAG_EXTRA
+# table from a write that another line builds, and one card too many is the cheap error. «feature flag» (also «features», with
+# nothing or up to 40 signs between the words: «_», «-», «.», «/», spaces, quotes, «%20», a line continuation)
+# covers flag tables, functions, settings and API paths. PROD_OP_FLAG_EXTRA
 # adds one regex for names of your own that write a flag and do not say so.
-# Not seen: a name built in pieces at run time. The merged PR (rule 2) is the net for that.
-_FLAG = r'feature[\s_-]?flag'
+# Not seen: a name built in pieces at run time, an API path with no «feature» in it, and a packed file of the folder.
+# The merged PR (rule 2) is the net for those. Code outside the folder is not in the PR; S_HIDDEN and outside_code
+# stop what they can see of it.
+_FLAG = r'features?(?:[\W_]|%[0-9a-f]{2}){0,40}flag'
 if os.environ.get('PROD_OP_FLAG_EXTRA'):
     _FLAG += '|' + os.environ['PROD_OP_FLAG_EXTRA']
 S_FLAG = re.compile('(' + _FLAG + ')', re.I)
@@ -251,7 +335,7 @@ def txt(key, **kw):
     return TEXTS[LANG][key].format(**kw) if kw else TEXTS[LANG][key]
 
 OUTSIDE_RE = re.compile(r'agent-tasks/|(^|[;&|\s])(source|\.)\s+[~/$]', re.M)
-NAME_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,99}$')
+NAME_RE = re.compile(r'^[a-z0-9][a-z0-9_.-]{0,99}\Z')   # \Z: «$» would take a key with a newline at its end
 
 
 class Refuse(Exception):
@@ -546,10 +630,12 @@ def gh_api(path):
 
 def is_script_file(rel, texts):
     """Every snapshot file is a script file, except a root explain.md that no other file names (a file that is
-    named by the script could be run or read by it)."""
+    named by the script could be run or read by it). A glob that takes it counts as its name: «*.md», «*.*»,
+    «explain.*», a path that ends in «/*» ("$HERE"/*, ./*), a for loop over a glob that ends in «*», and a list of
+    the folder (find … -exec, $(ls)). Not seen: a bare «*» outside a for loop (cat *), which is also the «*» of SQL."""
     if rel.lower() != S_EXPLAIN:
         return True
-    return any(re.search(r'explain\.md', t, re.I) for r2, t in texts.items() if r2 != rel)
+    return any(S_NAMES_EXPLAIN.search(t) for r2, t in texts.items() if r2 != rel)
 
 
 def _line_of(text, pos):
@@ -620,10 +706,169 @@ def flag_named(texts):
     return None
 
 
+def own_dir_names(script, form=S_OWN_DIR):
+    """The variables that hold the script's own folder: every assignment, in every script file, is S_OWN_DIR, and
+    the name stands nowhere else outside «$NAME» and «${NAME}» in the files that bash could source (a for, a
+    read, «+=», a second name on a line, a «${NAME:=…}» or a comment with the name all make it a variable like any
+    other). A .py or .sql file has its own names (HERE = Path(__file__).parent) and cannot set a shell variable.
+    With form=S_STATE_DIR: the variables that hold one of the two allowed home paths, by the same rule."""
+    values, in_shell = {}, {}
+    shell = {rel: t for rel, t in script.items() if not S_NOT_SHELL.search(rel)}
+    for rel, t in script.items():
+        for m in S_ASSIGN.finditer(t):
+            values.setdefault(m.group(1), []).append(m.group(2))
+            if rel in shell:
+                in_shell[m.group(1)] = in_shell.get(m.group(1), 0) + 1
+    own = set()
+    for name, vals in values.items():
+        if name not in in_shell or not all(form.fullmatch(v.strip()) for v in vals):
+            continue
+        bare = re.compile(r'(?<![\w$])(?<!\$\{)' + re.escape(name) + r'(?!\w)')
+        changed = re.compile(r'\$\{' + re.escape(name) + r'[^}\w]')
+        if sum(len(bare.findall(t)) for t in shell.values()) == in_shell[name] \
+                and not any(changed.search(t) for t in shell.values()):
+            own.add(name)
+    return own
+
+
+def _inside(word, own):
+    """The path of a word inside the script's folder ('' is the folder itself), or None when the word is no such
+    path: it must be plain and relative, or stand after an own-folder variable. «.» is the own folder
+    (outside_code writes it in place of $(dirname "$0"))."""
+    if word.count('"') % 2 or word.count("'") % 2:
+        return None
+    s = word.replace('"', '').replace("'", '')
+    m = S_OWN_PATH.fullmatch(s)
+    if m:
+        return (m.group(3) or '') if (m.group(1) or m.group(2)) in own else None
+    if s == '.':
+        return ''
+    if not S_PLAIN_PATH.fullmatch(s):
+        return None
+    return s[2:] if s.startswith('./') else s
+
+
+def _in_snapshot(path, known):
+    """True when a path inside the folder is one of `known` (the files of the snapshot, or its folders, as tuples
+    of path parts) or the end of one: the script may stand in a sub-folder, and an own-folder variable may hold
+    one. «*» and «?» match inside one part."""
+    want = tuple(path.split('/'))
+    n = len(want)
+    return any(len(k) >= n and all(fnmatch.fnmatchcase(a, b) for a, b in zip(k[-n:], want)) for k in known)
+
+
+def _comment_spans(rel, text):
+    """(starts, ends) of the whole-line comments of a file, in its language: «--» in a .sql file, «//» in a
+    JavaScript or TypeScript file, «#» in any other."""
+    mark = '--' if S_SQL_FILE.search(rel) else '//' if S_JS_FILE.search(rel) else '#'
+    starts, ends = [], []
+    for m in re.finditer(r'^[ \t]*' + re.escape(mark) + r'[^\n]*', text, re.M):
+        starts.append(m.start())
+        ends.append(m.end())
+    return starts, ends
+
+
+def _word_stop(w, own, files, dirs, shell):
+    """Why a word names code that the content test did not read: 'outside' (the path leaves the folder),
+    'missing' (an allowed path that is not in the snapshot), or None. The rules are listed above S_OWN_DIR."""
+    end = None
+    for e in S_CODE_EXT.finditer(w):
+        end = e.end()
+    if end is not None:
+        if w[end:end + 1] in ('"', "'"):
+            end += 1
+        path, rest = w[S_WORD_HEAD.match(w).end():end], w[end:]
+        if '/' in rest:
+            return 'outside'
+        if not re.search(r'[/$`~]', path):
+            return None
+        inside = _inside(path, own)
+        if inside is None:
+            return 'outside'
+        return None if _in_snapshot(inside, files) else 'missing'
+    if not shell or '/' not in w or '://' in w:
+        return None
+    # no code extension: the file name may be in a variable ("$REPO/$f") or a glob ("$REPO"/*). «:» parts a list
+    # of paths (PATH="/opt/homebrew/bin:$PATH"): each part is read alone.
+    for part in w[S_WORD_HEAD.match(w).end():].replace('"', '').replace("'", '').split(':'):
+        folder, slash, last = part.rpartition('/')
+        in_var = '$' in last or '`' in last
+        if not slash or not (in_var or '*' in last):
+            continue
+        inside = _inside(folder, own) if folder else None
+        if inside is not None:
+            if in_var and inside and not _in_snapshot(inside, dirs):
+                return 'missing'
+        elif in_var or S_OUTSIDE_DIR.search(folder):
+            return 'outside'
+    return None
+
+
+def _word_at(text, pos):
+    """The word around a position, at most 40 characters to each side."""
+    a = b = pos
+    while a > 0 and pos - a < 40 and not text[a - 1].isspace():
+        a -= 1
+    while b < len(text) and b - pos < 40 and not text[b].isspace():
+        b += 1
+    return text[a:b]
+
+
+def outside_code(texts):
+    """(file, line, text, kind) of the first script file that names code the content test did not read, else
+    None. kind is a key of OUTSIDE_WHY: 'outside' (a word that names a code file outside the script's folder, or
+    a cd, pushd or popd to another folder), 'missing' (an allowed path or cd whose file or folder is not in the
+    snapshot; a whole-line comment is free of this one), 'variable' (a path under another variable or under a
+    home folder). The allowed forms are listed above S_OWN_DIR."""
+    script = {rel: t for rel, t in texts.items() if is_script_file(rel, texts)}
+    own = own_dir_names(script)
+    state = own_dir_names(script, S_STATE_DIR)
+    files = [tuple(rel.split('/')) for rel in texts]
+    dirs = sorted({f[:i] for f in files for i in range(1, len(f))})
+    for rel in sorted(script):
+        # the own folder, written as «.»: the same number of lines, so the line of a hit stays right
+        t = S_OWN_EXPR.sub(lambda m: '.' + '\n' * m.group(0).count('\n'), script[rel])
+        shell = not S_NOT_SHELL.search(rel)
+        starts, ends = _comment_spans(rel, t)
+
+        def commented(pos):
+            i = bisect.bisect_right(starts, pos) - 1
+            return i >= 0 and pos < ends[i]
+
+        hits = []
+        for m in S_WORD.finditer(t):
+            kind = _word_stop(m.group(0), own, files, dirs, shell)
+            if kind and not (kind == 'missing' and commented(m.start())):
+                hits.append((m.start(), 0, m.group(0).replace('"', ''), kind))
+                break
+        for m in S_CD.finditer(t):
+            target = re.sub(r'^--\s+|\s*\d*>.*$|\s+#.*$', '', m.group(1).strip())   # no «--», redirect or comment
+            inside = _inside(target, own)
+            if inside is None or (inside and not _in_snapshot(inside, dirs) and not commented(m.start())):
+                hits.append((m.start(), 1, ' '.join(m.group(0).split()), 'outside' if inside is None else 'missing'))
+                break
+        for m in S_VAR_DIR.finditer(t):
+            name = m.group(1) or m.group(2)
+            if m.group(0)[0] == '$' and (not shell or name in own or name in state):
+                continue
+            if (name == 'HOME' or m.group(0) == '~/') and t.startswith(S_HOME_OK, m.end()):
+                continue
+            hits.append((m.start(), 2, m.group(0).replace('"', ''), 'variable'))
+            break
+        m = S_UP.search(t)
+        if m:
+            hits.append((m.start(), 3, _word_at(t, m.start()).replace('"', ''), 'outside'))
+        if hits:   # the surest kind first (the order of OUTSIDE_WHY), then the first in the file
+            pos, _, what, kind = min(hits, key=lambda h: (OUTSIDE_KINDS.index(h[3]), h[0], h[1]))
+            return rel, _line_of(t, pos), what, kind
+    return None
+
+
 def content_stop(texts):
     """The content rule of lane S on the script files only: '' when no file names a feature flag or has a
-    destructive statement, a money word, a message to a person, or code the test cannot see; else the first reason,
-    with file and line."""
+    destructive statement, a money word, a message to a person, or code the test cannot see (S_HIDDEN in one file,
+    then outside_code over all of them, which also reads the names of the other snapshot files); else the first
+    reason, with file and line."""
     for rel in sorted(texts):   # a secret write with prod-op's own Doppler token always needs a Go card
         if 'PROD_OP_DOPPLER_TOKEN' in texts[rel]:
             return f'{rel}:{_line_of(texts[rel], texts[rel].index("PROD_OP_DOPPLER_TOKEN"))} uses prod-op\'s Doppler token'
@@ -653,6 +898,9 @@ def content_stop(texts):
         m = S_HIDDEN.search(t)
         if m:
             return f'{rel}:{_line_of(t, m.start())} runs code the content test cannot see («{m.group(0)[:40]}»)'
+    hit = outside_code(texts)
+    if hit:
+        return f'{hit[0]}:{hit[1]} {OUTSIDE_WHY[hit[3]]} («{hit[2][:60]}»)'
     return ''
 
 

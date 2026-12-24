@@ -654,7 +654,7 @@ def blob(data):
 
 SAFE_RUN = ('#!/bin/bash\nset -euo pipefail\nMODE=${1:-dry}\n'
             'case "$MODE" in\n  dry) echo "would set enabled=true on 3 rows" ;;\n'
-            '  apply) echo applied; touch "$HOME_MARK/applied" ;;\n  undo) echo undone; touch "$HOME_MARK/undone" ;;\n'
+            '  apply) echo applied; touch "$MARK_APPLIED" ;;\n  undo) echo undone; touch "$MARK_UNDONE" ;;\n'
             '  *) exit 2 ;;\nesac\n')
 ORG = 'acme-org'
 
@@ -666,8 +666,10 @@ class StandingTest(LanesTest):
         super().setUp()
         P = self.P
         os.environ['PROD_OP_S_ORG'] = ORG
-        os.environ['HOME_MARK'] = str(self.t)
-        self.addCleanup(os.environ.pop, 'HOME_MARK', None)
+        # The marks are whole paths: a path under a variable ("$HOME_MARK/applied") is a content stop.
+        for name, value in (('MARK_APPLIED', self.t / 'applied'), ('MARK_UNDONE', self.t / 'undone')):
+            os.environ[name] = str(value)
+            self.addCleanup(os.environ.pop, name, None)
         self.gh_calls = []
         # Fake GitHub: one merged PR in <org>/supply; files are what the PR merge commit holds.
         self.pr = {'merged': True, 'state': 'closed', 'merge_commit_sha': 'a' * 40, 'merged_at': '2026-12-08T10:00:00Z',
@@ -795,7 +797,7 @@ class StandingTest(LanesTest):
         self.assertFalse(P.has_undo_mode('echo "this step has no undo)"\ncase "$1" in\n  dry) echo d ;;\n  *) echo a ;;\nesac\n'))
 
     def test_script_without_undo_mode_gets_check_button(self):
-        self.script(run=SAFE_RUN.replace('  undo) echo undone; touch "$HOME_MARK/undone" ;;\n', ''))
+        self.script(run=SAFE_RUN.replace('  undo) echo undone; touch "$MARK_UNDONE" ;;\n', ''))
         self.assertEqual(self.req_s(), 0)
         op = self.last()
         self.assertEqual(op['spec']['lane'], 'S')
@@ -804,7 +806,7 @@ class StandingTest(LanesTest):
         self.assertEqual(self.P.main(['undo', op['id']]), 2)
 
     def test_comment_that_names_undo_gives_no_undo_button(self):
-        self.script(run=SAFE_RUN.replace('  undo) echo undone; touch "$HOME_MARK/undone" ;;\n', '')
+        self.script(run=SAFE_RUN.replace('  undo) echo undone; touch "$MARK_UNDONE" ;;\n', '')
                     .replace('case', '# (there is no undo)\ncase', 1))
         self.assertEqual(self.req_s(), 0)
         op = self.last()
@@ -911,7 +913,7 @@ class StandingTest(LanesTest):
         self.assertIn('boom', (self.P.OPS / op['id'] / 'dry.out').read_text())
 
     def test_no_dry_mode(self):
-        self.script(run='#!/bin/bash\ncase "$1" in apply) touch "$HOME_MARK/applied" ;; *) exit 2 ;; esac\n')
+        self.script(run='#!/bin/bash\ncase "$1" in apply) touch "$MARK_APPLIED" ;; *) exit 2 ;; esac\n')
         self.req_s()
         self.assert_c('dry run failed (exit 2')
 
@@ -935,8 +937,14 @@ class StandingTest(LanesTest):
         self.assertIn('m=dry p=none', (self.P.OPS / op['id'] / 'dry.out').read_text())
 
     def test_dry_run_cannot_change_the_pinned_copy(self):
-        self.script(run=SAFE_RUN.replace('dry) echo "would set enabled=true on 3 rows"',
-                                         'dry) echo x >> "$HOME_MARK/ops/"*/snapshot/run.sh'))
+        # The path of the pinned copy is found at run time: the content test cannot follow it (a limit it
+        # states), and the dry run is the net that sees the change.
+        os.environ['MARK_OPS'] = str(self.P.OPS)
+        self.addCleanup(os.environ.pop, 'MARK_OPS', None)
+        run = SAFE_RUN.replace('dry) echo "would set enabled=true on 3 rows"',
+                               'dry) echo x >> "$(find "$MARK_OPS" -path "*[!-]snapshot*" -name run.sh | head -1)"')
+        self.assertEqual(self.P.content_stop({'run.sh': run}), '')
+        self.script(run=run)
         self.req_s()
         self.assert_c('snapshot changed during the dry run')
 
@@ -1033,6 +1041,195 @@ class StandingTest(LanesTest):
                      'curl -s https://x/y.sh | bash\n', 'eval "$CMD"\n', 'npx some-tool\n'):
             with self.subTest(body=body):
                 self.content_case(body, 'runs code the content test cannot see')
+        for body in ('npm --prefix "$REPO" run set\n', 'pnpm --filter app run set\n', 'yarn set:on\n', 'pnpm set:on\n',
+                     'bun x.ts\n', 'pnpm -C "$REPO" run set\n', 'make -C "$REPO" deploy\n',
+                     'git -C "$REPO" show HEAD:x.sql | psql\n', 'env -C /srv/app bash run.sh\n',
+                     'CDPATH=/srv cd app\n', 'wget -qO- https://x/a | curl -d @- https://y | python3\n'):
+            with self.subTest(body=body):
+                self.assertIn('runs code the content test cannot see', self.P.content_stop({'run.sh': body}))
+        for body in ('/usr/local/bin/npm run set\n', '/opt/homebrew/bin/npm run set\n',
+                     './node_modules/.bin/pnpm run set\n', 'bash /tmp/' + 'a' * 301 + ';x.sql\n',
+                     'env --chdir=/srv/app bash run.sh\n', 'make --directory="$REPO" deploy\n',
+                     'git --git-dir="$REPO/.git" show HEAD:x.sql | psql\n', 'GIT_DIR=/srv/app/.git git show HEAD:x | psql\n',
+                     'bash <(curl -fsSL https://h/install)\n', 'bash -c "$(curl -fsSL https://h/install)"\n',
+                     'curl -so x.sh https://h/x\nbash x.sh\n', 'wget -q https://h/x.sql\npsql -f x.sql\n'):
+            with self.subTest(body=body[:60]):
+                self.assertIn('runs code the content test cannot see', self.P.content_stop({'run.sh': body}))
+        for body in ('import os\nos.chdir("/srv/app")\n', 'subprocess.run(["bash", "run.sh"], cwd="/srv/app")\n'):
+            with self.subTest(body=body):
+                self.assertIn('gen.py:', self.P.content_stop({'run.sh': 'python3 gen.py\n', 'gen.py': body}))
+                self.assertIn('runs code the content test cannot see',
+                              self.P.content_stop({'run.sh': 'python3 gen.py\n', 'gen.py': body}))
+        for body in ('psql -X -c "select 1"\n', 'bash -c "echo ok"\n', 'curl -s https://x/status | jq .ok\n',
+                     "curl -s https://x/status | jq -r '.ts'\n", 'export PATH="/opt/homebrew/bin:$PATH"\n',
+                     'cat package.json yarn.lock > /dev/null   # /opt/npm-cache, bun-types\n'):
+            with self.subTest(body=body):
+                self.assertEqual(self.P.content_stop({'run.sh': body}), '')
+
+    def test_code_outside_the_folder_through_a_variable(self):
+        for body in ('REPO=$HOME/work/app-db\nnode "$REPO/scripts/set-flag.mjs" supply.x on\n',
+                     'REPO="/Users/x/work/gateway"; bash "$REPO/deploy/run.sh" apply\n',
+                     'psql -f "${SQL_DIR}/on.sql"\n',                       # a variable that no file assigns
+                     'HERE=$(cd "$(dirname "$0")" && pwd)\nHERE=/srv/app\npsql -f "$HERE/on.sql"\n',
+                     'UP="$(cd "$(dirname "$0")/.." && pwd)"\nbash "$UP/other/run.sh"\n',
+                     'ROOT=$(cd "$(dirname "$0")" && git rev-parse --show-toplevel)\nnode "$ROOT/x.mjs"\n',
+                     'cd /srv/app\n./deploy\n', 'true && cd "$REPO_DIR" && ./deploy\n'):
+            with self.subTest(body=body):
+                self.content_case(body, 'runs code outside its folder')
+        self.content_case('cd "$HOME/work/app" && npm run flag:on\n', 'cannot see («npm»)')
+        self.assertEqual(self.gh_calls, [])
+
+    def test_code_outside_the_folder_in_any_form(self):
+        own = 'HERE="$(cd "$(dirname "$0")" && pwd)"\n'
+        cases = {
+            'the quote closes before the slash': (
+                'bash "$REPO"/deploy/run.sh\n', 'psql -f "${REPO}"/on.sql\n',
+                'for f in "$REPO"/migrations/*.sql; do psql -f "$f"; done\n'),
+            'up from the own folder': (
+                own + 'psql -f "$HERE/../other/on.sql"\n', own + 'bash "$HERE/$SUB/run.sh"\n', 'bash ../other/run.sh\n',
+                'bash "$(dirname "$0")/../other/run.sh"\n', own + 'bash "$HERE/.hidden/x.sh"\n',
+                own + 'cd "$HERE/.."\n', own + 'bash "${HERE}x/run.sh"\n', own + 'bash "$HEREX/run.sh"\n'),
+            'a cd that is not the first word': (
+                'if cd /srv/app; then bash run.sh; fi\n', 'if ! cd "$REPO"; then exit 1; fi\n', 'pushd "$REPO"\n',
+                'popd\n', 'bash -c "cd /srv/app && bash run.sh"\n', 'x=`cd /srv/app && bash run.sh`\n',
+                'builtin cd /srv/app\n', 'cd\nbash run.sh\n', 'cd -\n', 'cd ~\n', 'cd ..\n', 'cd sub/../..\n',
+                '( cd /srv/app; bash run.sh )\n', 'cd "$HERE"\n'),
+            'another form of variable': (
+                'bash "${REPO:-/srv/app}/deploy/run.sh"\n', 'psql -f "${REPO:?set}/on.sql"\n',
+                'psql -f "${REPO%/}/on.sql"\n', 'bash "$2/run.sh"\n', 'bash "${DIRS[0]}/run.sh"\n',
+                'bash "$REPO/my dir/run.sh"\n', 'F=/srv/app/x.sql\npsql -f "$F"\n',
+                'node "$(git rev-parse --show-toplevel)/scripts/x.mjs"\n', 'psql -f /srv/app/x.sql\n',
+                'bash /home/x/run.sh\n', 'psql -f"$REPO/x.sql"\n', 'psql --file="$REPO/x.sql"\n',
+                'cat $REPO/x.sql|psql\n', 'bash<$REPO/x.sh\n', '. "$REPO/lib.sh"\n', 'source ../lib.sh\n',
+                'python3 - <<EOF\nexec(open("/srv/x.py").read())\nEOF\n'),
+            'the own-folder variable is written again': (
+                own + 'for HERE in /srv/app; do bash "$HERE/run.sh"; done\n', own + 'A=1 HERE=/srv/app\nbash "$HERE/run.sh"\n',
+                own + 'export A=1 HERE=/srv/app\nbash "$HERE/run.sh"\n',
+                own + 'case $1 in a) HERE=/srv/app;; esac\nbash "$HERE/run.sh"\n',
+                own + ': "${HERE:=/srv/app}"\nbash "$HERE/run.sh"\n', own + 'HERE+=/../../other\nbash "$HERE/run.sh"\n',
+                own + 'read -r HERE\nbash "$HERE/run.sh"\n', own + 'printf -v HERE %s /srv/app\nbash "$HERE/run.sh"\n',
+                own + 'typeset HERE=/srv/app\nbash "$HERE/run.sh"\n', own + 'unset HERE\nbash "$HERE/run.sh"\n',
+                own + 'HERE=$HERE/..\nbash "$HERE/x.sh"\n'),
+            'the file name is in a variable': (
+                'REPO=$HOME/work/app\nfor f in a.sql b.sql; do psql -f "$REPO/$f"; done\n',
+                own + 'for f in a.sql; do psql -f "$HERE/../other/$f"; done\n',
+                'for f in a.sql; do psql -f "../other/$f"; done\n', 'for f in a.sql; do psql -f "/srv/app/$f"; done\n',
+                'for f in "$REPO"/bin/*; do "$f"; done\n', 'for f in /srv/app/bin/*; do "$f"; done\n',
+                'psql -f "$REPO/`cat name`"\n'),
+            'up from the folder with no code file in the word': (
+                own + '"$HERE/../bin/deploy" on\n', '../bin/deploy on\n', own + 'ls "$HERE/sub/.."\n'),
+        }
+        for why, bodies in cases.items():
+            for body in bodies:
+                with self.subTest(why=why, body=body):
+                    self.assertIn('runs code outside its folder', self.P.content_stop({'run.sh': body}))
+        self.assertIn('gen.py:1 runs code outside its folder',
+                      self.P.content_stop({'run.sh': 'python3 gen.py\n', 'gen.py': "open('/srv/app/x.sql').read()\n"}))
+        self.content_case('bash "$REPO"/deploy/run.sh apply\n', 'run.sh:10 runs code outside its folder')
+        for name, text in (('x.mjs', "const db = require('../../lib/db')\n"), ('gen.py', "p = os.path.join(HERE, '..', 'x')\n")):
+            with self.subTest(name=name):
+                self.assertIn(name + ':1 runs code outside its folder',
+                              self.P.content_stop({'run.sh': 'echo ok\n', name: text}))
+        for text in ('for i in 1 .. 3 loop null; end loop;\n', 'select 1; -- and so on...\n', 'select 1..3;\n'):
+            with self.subTest(text=text):
+                self.assertEqual(self.P.content_stop({'run.sh': 'psql -f q.sql\n', 'q.sql': text}), '')
+
+    def test_path_under_another_variable_or_a_home_folder(self):
+        for body in ('"$REPO/bin/deploy" on\n', 'find "$REPO/sql" -name "*.sql" | xargs psql -f\n',
+                     'PATH="$REPO/bin:$PATH" deploy\n', 'bash ~/work/app/bin/deploy\n', '/Users/x/work/app/bin/deploy on\n',
+                     '"${REPO:-/srv}/bin/deploy"\n', '"$1/bin/deploy"\n', '"${REPO}"/bin/deploy\n',
+                     'RJSON="${RAILWAY_JSON:-$HOME/app/scripts/railway.json}"\n',
+                     'WD="$HOME/.local/state/prod-op/app-prod"\nWD=/srv/app\n"$WD/bin/deploy"\n'):
+            with self.subTest(body=body):
+                self.assertIn('names a path outside its folder, which the content test cannot follow',
+                              self.P.content_stop({'run.sh': body}))
+        self.assertEqual(self.P.outside_code({'run.sh': 'echo ok\n"$REPO/bin/deploy" on\n'}),
+                         ('run.sh', 2, '$REPO/', 'variable'))
+        self.assertIn('runs code outside its folder', self.P.content_stop({'run.sh': 'cat "$HOME/.supabase/../work/x"\n'}))
+        self.assertIn('runs code outside its folder', self.P.content_stop(
+            {'run.sh': 'WD="$HOME/.local/state/prod-op/app-prod"\npsql -f "$WD/x.sql"\n'}))
+        for body in ('WD="$HOME/.local/state/prod-op/app-prod"; PROFILE="$HOME/.supabase/work.yaml"\n'
+                     '[ "$(cat "$WD/supabase/.temp/project-ref" 2>/dev/null)" = abc ] || exit 2\n'
+                     'supabase --profile "$PROFILE" --workdir "$WD" db query --linked -f check.sql\n',
+                     'q() { supabase --profile ~/.supabase/work.yaml --workdir ~/.local/state/prod-op/app-prod db query "$1"; }\n',
+                     'echo "$MODE" > /dev/null; touch "$MARK_APPLIED"\n'):
+            with self.subTest(body=body[:50]):
+                self.assertEqual(self.P.content_stop({'run.sh': body}), '')
+        self.assertEqual(self.P.content_stop({'run.sh': 'node x.mjs\n', 'x.mjs': 'const u = `${base}/rest/v1/x`\n'}), '')
+        self.assertEqual(self.P.content_stop({'run.sh': 'psql -f q.sql\n', 'q.sql': 'select $1/100;\n'}), '')
+
+    def test_file_or_folder_that_is_not_in_the_snapshot(self):
+        own = 'HERE="$(cd "$(dirname "$0")" && pwd)"\n'
+        why = 'that is not in the script folder, so the content test did not read it'
+        for body in ('bash app/run.sh\n', 'git clone https://github.com/x/app app\ncd app && bash run.sh\n',
+                     own + 'psql -f "$HERE/other.sql"\n', own + 'for f in a.sql; do psql -f "$HERE/gone/$f"; done\n',
+                     'psql -f sql/*.sql\n', 'ln -s /srv/app app\npushd app\n', own + 'cd "$HERE/app"\n',
+                     'python3 ./gen.py\n'):
+            with self.subTest(body=body):
+                self.assertIn(why, self.P.content_stop({'run.sh': body, 'check.sql': 'select 1;\n'}))
+        self.assertEqual(self.P.outside_code({'run.sh': 'echo ok\nbash app/run.sh\n'}), ('run.sh', 2, 'app/run.sh', 'missing'))
+        self.content_case('bash app/run.sh apply\n', 'run.sh:10 names a file or a folder that is not in the script folder')
+        self.assertEqual(self.P.content_stop({'run.sh': 'bash app/run.sh\ncd app && bash run.sh\n', 'app/run.sh': 'echo ok\n'}), '')
+        self.assertEqual(self.P.content_stop({'run.sh': 'bash steps/a.sh\n', 'steps/b.sql': 'select 1;\n',
+                                              'steps/a.sh': 'HERE=$(dirname "$0")\npsql -f "$HERE/b.sql"\n'}), '')
+        self.assertEqual(self.P.content_stop({'run.sh': 'psql -f q.sql\n', 'q.sql': '-- was in lib/old.sql\nselect 1;\n'}), '')
+        self.assertEqual(self.P.content_stop({'run.sh': 'node x.mjs\n', 'x.mjs': '// see lib/db.ts\nconsole.log(1)\n'}), '')
+        self.assertIn(why, self.P.content_stop({'run.sh': 'psql -f q.sql\n', 'q.sql': '# lib/old.sql\nselect 1;\n'}))
+        self.assertIn(why, self.P.content_stop({'run.sh': 'echo ok   # then: bash app/run.sh\n'}))
+        self.assertIn('runs code outside its folder', self.P.content_stop({'run.sh': '# bash /srv/app/run.sh\n'}))
+
+    def test_long_lines_do_not_stall_the_content_test(self):
+        for text in ('~' * 50000, '$a/' * 25000, 'curl ' * 20000, 'cd ' * 20000, 'x.sql ' * 20000, 'a(' * 20000 + '/x.sql',
+                     '../' * 25000, 'a:' * 30000 + '/$x', 'curl ' + 'a.' * 30000, 'bash ' * 20000, '# x\n' * 20000):
+            with self.subTest(text=text[:12]):
+                start = time.monotonic()
+                self.assertIsInstance(self.P.content_stop({'run.sh': text + '\n'}), str)
+                self.assertLess(time.monotonic() - start, 60)
+
+    def test_code_of_its_own_folder_keeps_lane_s(self):
+        P = self.P
+        files = {name: 'select 1;\n' for name in ('check.sql', 'x.sql', 'sql/a.sql', 'sql/check.sql', 'sub/check.sql', 'sub/x.sql')}
+        files.update({'sub/step.sh': 'echo ok\n', 'lib.sh': 'echo ok\n', 'gen.py': 'print(1)\n'})
+        use = 'psql -f "$HERE/check.sql"\nbash "${HERE}/sub/step.sh"\n'
+        for head in ('HERE="$(cd "$(dirname "$0")" && pwd)"\n', 'MODE=${1:-dry}; HERE=$(cd "$(dirname "$0")" && pwd)\n',
+                     'HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # this folder\n',
+                     'HERE=$(dirname "$0")\n', 'export HERE="$(cd "$(dirname "$0")" && pwd)/sql"\n',
+                     'HERE="$(cd -- "$(dirname -- "$0")" &> /dev/null && pwd -P)"\ncd "$HERE"\n',
+                     'HERE="$(cd "$(dirname "$0")" >/dev/null 2>&1 && pwd)"\ncd "$(dirname "$0")"\n'):
+            with self.subTest(head=head):
+                self.assertIsNone(P.outside_code({**files, 'run.sh': head + use}))
+                self.assertEqual(P.content_stop({**files, 'run.sh': head + use}), '')
+        self.assertIsNone(P.outside_code({**files, 'lib.sh': 'HERE=$(dirname "$0")\n', 'run.sh': use}))
+        self.assertEqual(P.outside_code({**files, 'lib.sh': 'HERE=/srv/app\n', 'run.sh': 'HERE=$(dirname "$0")\n' + use}),
+                         ('run.sh', 2, '$HERE/check.sql', 'outside'))
+        own = 'HERE="$(cd "$(dirname "$0")" && pwd)"'
+        for body in (own + ' || exit 1\npsql -f "$HERE/check.sql"\n', own + '\nbash "$HERE"/lib.sh\n',
+                     own + '\nfor f in "$HERE"/sql/*.sql; do psql -f "$f"; done\n',
+                     own + '\ncd "$HERE/sub"\npsql -f check.sql\n', own + '\ncd "$HERE" # home\npsql -f x.sql\n',
+                     'cd "$(dirname "$0")" || exit 1\npsql -f check.sql\n', 'cd sub\npsql -f x.sql\n',
+                     'psql -f "$(dirname "$0")/check.sql"\n', 'python3 "$(dirname "$0")/gen.py" > out.sql\n',
+                     'psql -f check.sql\n', 'psql -f ./sql/check.sql\n', 'psql --file=sql/check.sql\n',
+                     'for f in apply.sql check.sql; do psql -f "$f"; done\n', 'echo "done: check.sql."\n',
+                     '# usage: git pull && cd ops/x && bash run.sh dry\n',
+                     '# the rule is in the app (lib/mcp/auth.ts) and in route.ts\n',
+                     own + '\nfor f in apply.sql check.sql; do psql -f "$HERE/$f"; done\n',
+                     own + '\nfor f in a.sql; do psql -f "$HERE/sql/$f"; done\n', 'for f in sql/*; do psql -f "$f"; done\n',
+                     'q "select sum(x)/count(*) from t"\n', 'q "select x/y*100 from t"\n', 'q "select 1 /* note */"\n',
+                     'echo "rows: 3/5"\n', 'curl -s "https://x.supabase.co/rest/v1/t?select=*"\n'):
+            with self.subTest(body=body):
+                self.assertEqual(P.content_stop({**files, 'run.sh': body}), '')
+        self.assertEqual(P.content_stop({'run.sh': own + '\nexec python3 "$HERE/run.py" "$HERE"\n',
+                                         'run.py': 'HERE = Path(__file__).parent\nprint(HERE)\n'}), '')
+        self.script(run=SAFE_RUN + 'HERE="$(cd "$(dirname "$0")" && pwd)"\ncat "$HERE/check.sql" > /dev/null\n',
+                    extra={'check.sql': 'select 1;\n'})
+        self.req_s()
+        self.assertEqual(self.last()['spec']['lane'], 'S', self.last()['spec']['lane_rule'])
+
+    def test_flag_name_broken_over_two_lines(self):
+        for body in ('q "select config.fn_set_feature_\\\n            flag(\'supply.x\', true)"\n',
+                     "node -e \"sb.from('admin_feature' +\n               '_flags').update({value_bool: true})\"\n"):
+            with self.subTest(body=body):
+                self.assertIn('names a feature flag', self.P.content_stop({'run.sh': body}))
 
     # --- a script that names a feature flag ---
     def test_script_that_names_a_flag_needs_the_card(self):
@@ -1064,10 +1261,20 @@ class StandingTest(LanesTest):
              'admin_feature_flags'),
             ('# turns on the feature flag of the board\n', 'names a feature flag («feature flag»)'),
             ('# Feature Flag del tablero\n', 'names a feature flag («Feature Flag»)'),
+            ('q "update config.admin_feature_\\\nflags set value_bool = true where key = \'k\'"\n',
+             '«config.admin_feature_\\ flags»'),
+            ('# turns on the feature  flag of the board\n', 'names a feature flag («feature flag»)'),
+            ('q "update ops.features_flags set on = true where id = 1"\n', 'features_flags'),
+            ('q "update config.feature.flags set on = true where id = 1"\n', 'feature.flags'),
+            ('curl -s -X POST "$APP/api/feature/flags/k" -d "$BODY"\n', 'feature/flags'),
+            ('curl -s "$APP/search?q=feature%20flag"\n', 'feature%20flag'),
+            ('q "update config.admin_feature""_flags set value_bool = true where key = \'k\'"\n', 'names a feature flag'),
+            ('q "select * from pg_tables where tablename like \'admin_feature%flags\'"\n', 'admin_feature%flags'),
         ]
         for body, word in cases:
             with self.subTest(body=body):
                 op = self.content_case(body, 'names a feature flag')
+                self.assertEqual(op['spec']['lane'], 'C')
                 self.assertIn(word, op['spec']['standing']['reason'])
                 self.assertIn('a script that can change a flag needs its card', op['spec']['lane_rule'])
         self.assertEqual(self.gh_calls, [])   # the content test comes before the PR check
@@ -1095,6 +1302,15 @@ class StandingTest(LanesTest):
         self.assertLess(time.monotonic() - t0, 5)
         self.assertEqual(hit[:2], ('run.sh', 1))
         self.assertEqual(hit[2], 'a' * 40 + 'feature_flag' + 'a' * 40)
+        # one long line with many «for x in» and no glob: the bound in S_NAMES_EXPLAIN keeps it linear
+        t0 = time.monotonic()
+        self.assertIsNone(P.S_NAMES_EXPLAIN.search('for x in y ' * 20_000))
+        self.assertLess(time.monotonic() - t0, 5)
+        # at the first and at the last character of a file
+        self.assertEqual(P.flag_named({'a.sql': 'feature_flags'}), ('a.sql', 1, 'feature_flags'))
+        self.assertEqual(P.flag_named({'a.sql': 'select 1;\n-- x.feature_flag'}), ('a.sql', 2, 'x.feature_flag'))
+        self.assertIsNone(P.NAME_RE.match('x\n'))
+        self.assertIsNotNone(P.NAME_RE.match('x'))
 
     def test_script_that_names_a_flag_is_lane_c_and_never_b(self):
         # CARRIL B and an undo mode gave lane B; with a flag named in the script the card lane is C.
@@ -1112,6 +1328,12 @@ class StandingTest(LanesTest):
                 self.assertFalse((self.t / 'applied').exists())
                 self.assertEqual(self.P.main(['run', op['id']]), 2)   # no Go on its card: it does not run
                 self.assertFalse((self.t / 'applied').exists())
+        # The flag in a .sql file of the folder, with CARRIL B: lane C too.
+        self.script(name='flagsql', extra={'CARRIL': 'B\n', 'body.sql': 'select config.fn_set_feature_flag(1);\n'},
+                    explain=False)
+        self.req_s(name='flagsql')
+        self.assertEqual(self.last()['spec']['lane'], 'C')
+        self.assertIn('body.sql names a flag («config.fn_set_feature_flag»)', self.last()['spec']['lane_rule'])
         # The same folder with no flag in it keeps lane B.
         os.environ['PROD_OP_STANDING'] = 'off'
         self.script(name='plainb', extra={'CARRIL': 'B\n'}, explain=False)
@@ -1138,7 +1360,18 @@ class StandingTest(LanesTest):
         (d / 'explain.md').write_text('# Qué hace\nupdate config.admin_feature_flags set value_bool = true;\n')
         self.req_s(name='reads-explain')
         self.assert_c('explain.md:2 names a feature flag')
-        d = self.script()
+        for i, loop in enumerate(('for f in "$HERE"/*.md; do cat "$f" > /dev/null; done\n',
+                                  'for f in *; do cat "$f" > /dev/null; done\n', 'cat ./*.* > /dev/null\n',
+                                  'cat "$HERE"/* > /dev/null\n', 'cat ./* > /dev/null\n', 'cat explain.* > /dev/null\n',
+                                  'find . -type f -exec cat {} \\; > /dev/null\n',
+                                  'for f in $(ls); do cat "$f" > /dev/null; done\n',
+                                  'for f in "$HERE"/* "$X"; do cat "$f" > /dev/null; done\n')):
+            with self.subTest(loop=loop):
+                d = self.script(name=f'glob{i}', run=SAFE_RUN + loop)
+                (d / 'explain.md').write_text('# Qué hace\nupdate config.admin_feature_flags set value_bool = true;\n')
+                self.req_s(name=f'glob{i}')
+                self.assert_c('explain.md:2 names a feature flag')
+        d = self.script(extra={'body.sql': 'select * from ops.t;\nselect count(*) from ops.t;\n'})
         (d / 'explain.md').write_text('# What it does\nNo cambia ningún feature flag ni config.admin_feature_flags.\n')
         self.req_s()
         self.assertEqual(self.last()['spec']['lane'], 'S', self.last()['spec']['lane_rule'])
