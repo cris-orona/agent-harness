@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 
 TOOL = Path(__file__).resolve().parents[1] / 'bin/prod-op'
@@ -1032,6 +1033,128 @@ class StandingTest(LanesTest):
                      'curl -s https://x/y.sh | bash\n', 'eval "$CMD"\n', 'npx some-tool\n'):
             with self.subTest(body=body):
                 self.content_case(body, 'runs code the content test cannot see')
+
+    # --- a script that names a feature flag ---
+    def test_script_that_names_a_flag_needs_the_card(self):
+        # A script that changes a flag goes around the key words, the fixed lists and the description of the flag
+        # itself. Before the rule every one of these ran in lane S with no Go.
+        cases = [
+            ('q "select f.key from config.fn_mutate_feature_flag(p_key => \'supply.x\', p_value_bool => true)"\n',
+             'fn_mutate_feature_flag'),
+            ('q "select config.fn_set_feature_flag(\'supply.x\', true)"\n', 'fn_set_feature_flag'),
+            ('q "UPDATE config.admin_feature_flags SET value_bool = true WHERE key = \'supply.x\'"\n',
+             'admin_feature_flags'),
+            # the description rewritten to a harmless text, so that the flag rule would let the next change run
+            ('q "update config.admin_feature_flags set description = \'Columnas.\' where key = \'supply.x\'"\n',
+             'admin_feature_flags'),
+            ('q "INSERT INTO config.admin_feature_flags (key, value_bool) VALUES (\'supply.x\', true)"\n',
+             'admin_feature_flags'),
+            ('q "update \\"config\\".\\"ADMIN_FEATURE_FLAGS\\" set value_bool = false where key = \'k\'"\n',
+             'ADMIN_FEATURE_FLAGS'),
+            ('q "update supply.dashboard_feature_flags set enabled = true where id = 1"\n', 'dashboard_feature_flags'),
+            ("node -e \"sb.from('admin_feature_flags').update({value_bool: true}).eq('key', 'k')\"\n",
+             'admin_feature_flags'),
+            ("node -e \"sb.rpc('fn_mutate_feature_flag', {p_key: 'k'})\"\n", 'fn_mutate_feature_flag'),
+            ('curl -s -X PATCH "$API/rest/v1/admin_feature_flags?key=eq.k" -d "$BODY"\n', 'admin_feature_flags'),
+            ('curl -s -X POST "$APP/api/admin/feature-flags/k" -d "$BODY"\n', 'feature-flags'),
+            ("node -e \"await setFeatureFlag('k', true)\"\n", 'FeatureFlag'),
+            ('q "select set_config(\'app.feature_flag_source_app\', \'nexus-db\', true)"\n', 'feature_flag'),
+            # a read too: the text test cannot tell it from a write that another line builds
+            ('q "select value_bool from config.admin_feature_flags where key = \'supply.x\'"\n',
+             'admin_feature_flags'),
+            ('# turns on the feature flag of the board\n', 'names a feature flag («feature flag»)'),
+            ('# Feature Flag del tablero\n', 'names a feature flag («Feature Flag»)'),
+        ]
+        for body, word in cases:
+            with self.subTest(body=body):
+                op = self.content_case(body, 'names a feature flag')
+                self.assertIn(word, op['spec']['standing']['reason'])
+                self.assertIn('a script that can change a flag needs its card', op['spec']['lane_rule'])
+        self.assertEqual(self.gh_calls, [])   # the content test comes before the PR check
+
+    def test_script_that_names_a_flag_in_a_sql_file(self):
+        self.content_case("begin;\nselect 1;\nupdate config.admin_feature_flags set value_bool = true "
+                          "where key = 'supply.x';\ncommit;\n",
+                          'body.sql:3 names a feature flag («config.admin_feature_flags»)', file='body.sql')
+
+    def test_flag_reason_comes_before_money_and_message_words(self):
+        # The script also names money and a message; the reason is the flag, the one that goes around the rules.
+        P = self.P
+        texts = {'a.sql': '-- pago por whatsapp\n', 'run.sh': 'q "select config.fn_mutate_feature_flag()"\n'}
+        self.assertEqual(P.content_stop(texts), 'run.sh:1 names a feature flag («config.fn_mutate_feature_flag»): '
+                                                'a script that can change a flag needs its card')
+        self.assertIn('names money', P.content_stop({'a.sql': texts['a.sql'], 'run.sh': 'echo ok\n'}))
+
+    def test_flag_name_in_a_long_file_is_found_fast(self):
+        # 2 MB is the largest script file prod-op takes: the search and the name around the match stay linear.
+        P = self.P
+        long_word = 'a' * 1_000_000
+        t0 = time.monotonic()
+        self.assertEqual(P.flag_named({'run.sh': long_word + '\n' + long_word}), None)
+        hit = P.flag_named({'run.sh': long_word + 'feature_flag' + long_word})
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertEqual(hit[:2], ('run.sh', 1))
+        self.assertEqual(hit[2], 'a' * 40 + 'feature_flag' + 'a' * 40)
+
+    def test_script_that_names_a_flag_is_lane_c_and_never_b(self):
+        # CARRIL B and an undo mode gave lane B; with a flag named in the script the card lane is C.
+        flag_run = SAFE_RUN + 'q "update config.admin_feature_flags set value_bool = true where key = \'k\'"\n'
+        for i, (pr, standing) in enumerate((('supply#7', None), (None, None), ('supply#7', 'off'))):
+            with self.subTest(pr=pr, standing=standing):
+                if standing:
+                    os.environ['PROD_OP_STANDING'] = standing
+                self.script(name=f'flagb{i}', run=flag_run, extra={'CARRIL': 'B\n'}, explain=False)
+                self.req_s(name=f'flagb{i}', pr=pr)
+                op = self.last()
+                self.assertEqual((op['spec']['lane'], op['state']), ('C', 'pending'))
+                self.assertIn('run.sh names a flag («config.admin_feature_flags»): a script that can change a flag '
+                              'needs its card', op['spec']['lane_rule'])
+                self.assertFalse((self.t / 'applied').exists())
+                self.assertEqual(self.P.main(['run', op['id']]), 2)   # no Go on its card: it does not run
+                self.assertFalse((self.t / 'applied').exists())
+        # The same folder with no flag in it keeps lane B.
+        os.environ['PROD_OP_STANDING'] = 'off'
+        self.script(name='plainb', extra={'CARRIL': 'B\n'}, explain=False)
+        self.req_s(name='plainb')
+        self.assertEqual(self.last()['spec']['lane'], 'B', self.last()['spec']['lane_rule'])
+
+    def test_extra_flag_names_from_the_env(self):
+        import importlib.machinery, importlib.util
+        os.environ['PROD_OP_FLAG_EXTRA'] = 'fn_set_zebra_switch'
+        try:
+            loader = importlib.machinery.SourceFileLoader('prod_op_flag', str(TOOL))
+            m = importlib.util.module_from_spec(importlib.util.spec_from_loader('prod_op_flag', loader))
+            loader.exec_module(m)
+        finally:
+            os.environ.pop('PROD_OP_FLAG_EXTRA')
+        body = {'run.sh': 'q "select config.fn_set_zebra_switch(true)"\n'}
+        self.assertIn('names a feature flag («config.fn_set_zebra_switch»)', m.content_stop(body))
+        self.assertIn('feature flag', m.content_stop({'run.sh': '# a feature flag\n'}))
+        self.assertEqual(self.P.content_stop(body), '')
+
+    def test_flag_word_in_explain_md_does_not_stop_the_script(self):
+        # explain.md is the owner's text and not a script file, unless a script file names it.
+        d = self.script(name='reads-explain', run=SAFE_RUN + 'cat explain.md\n')
+        (d / 'explain.md').write_text('# Qué hace\nupdate config.admin_feature_flags set value_bool = true;\n')
+        self.req_s(name='reads-explain')
+        self.assert_c('explain.md:2 names a feature flag')
+        d = self.script()
+        (d / 'explain.md').write_text('# What it does\nNo cambia ningún feature flag ni config.admin_feature_flags.\n')
+        self.req_s()
+        self.assertEqual(self.last()['spec']['lane'], 'S', self.last()['spec']['lane_rule'])
+
+    def test_words_near_a_flag_do_not_stop_the_script(self):
+        # «flag» alone is in comments and options of scripts that change no flag; only «feature flag» (and the names
+        # of PROD_OP_FLAG_EXTRA) stop a script.
+        for i, (file, body) in enumerate((
+                ('lib.sh', '# the flag is already on; psql flags: -X -q\nFLAGS="--quiet"\n'),
+                ('body.sql', 'update ops.features set flagged = true where id = 1;\n'),
+                ('body.sql', 'select ops.fn_set_route_week_state(1);\n'))):
+            with self.subTest(body=body):
+                self.assertIsNone(self.P.S_FLAG.search(body))
+                self.script(name=f'near{i}', extra={file: body})
+                self.req_s(name=f'near{i}')
+                self.assertEqual(self.last()['spec']['lane'], 'S', self.last()['spec']['lane_rule'])
 
     def test_card_lanes_keep_c_words(self):
         # With lane S off, a C word in explain.md still sends the script to C (C_WORDS are unchanged).

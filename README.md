@@ -121,7 +121,7 @@ a notice card (Undo only when `run.sh` has a real `undo` case; a comment that na
 until `PROD_OP_S_ORG` names a GitHub organisation. A script runs in lane S only when prod-op itself sees all of
 these: `--pr <repo>#<n> --path <folder>` names a PR merged into `staging` or `main` of a repo of that organisation,
 and every script file (all but `explain.md`) is a changed file of that PR and byte-identical (git blob hash) at its
-merge commit; no destructive statement (DELETE, TRUNCATE, DROP, ALTER ... DROP, UPDATE with no WHERE, recursive
+merge commit; no feature flag named (such a script is never lane B either), no destructive statement (DELETE, TRUNCATE, DROP, ALTER ... DROP, UPDATE with no WHERE, recursive
 rm, API or CLI delete), no money word, no message word and no hidden code (a file outside the folder, `curl | sh`,
 `eval`, `npx`) in the script files; and `bash run.sh dry`, run by prod-op on a copy of the pinned folder, exits 0
 within 300 s. A failed check gives the card lane of today, and `prod-op show` / `list` print the first reason. At
@@ -227,6 +227,7 @@ POLAR_BIN=~/polar/bin/polar
 | `PROD_OP_STANDING` | `off` turns prod-op lane S off (also read from the tmux global environment) | on |
 | `PROD_OP_S_DAILY_MAX` | lowers the lane S daily cap (it cannot go above 10) | `10` |
 | `PROD_OP_DRY_TIMEOUT` | seconds that prod-op waits for the lane S dry run (1 to 1800) | `300` |
+| `PROD_OP_FLAG_EXTRA` | one more regex of names that change a feature flag; a script with one needs its card | none |
 | `PROD_OP_SECRET_EXTRA` | one more regex that prod-op hides in output | none |
 | `PROD_OP_TMUX` | tmux path for prod-op when it is not on PATH | `tmux` |
 | `AGENT_BUS_LANG` | `en` or `es`: the fixed owner-facing texts (attach line, two-copies and taken-over notices, prod-op card) | `en` |
