@@ -22,6 +22,7 @@ of the pane, under LONG_DIR, and one line that names the file is typed. Files ol
 
 Steps: check the owner is not typing; send the text; wait until the box shows it (or «[Pasted text»);
 send Enter; poll until the box is empty; send Enter again if the text stays (max 3 tries).
+A box that already holds exactly this message (an earlier call died before Enter) is only submitted: see is_ours.
 Claude Code takes a message typed while it works into a queue and empties the box, so «box empty» is success.
 """
 import hashlib
@@ -76,6 +77,9 @@ STASH_MAX = 300      # --stash: longer drafts (or multi-line ones) are never mov
 TRIES = 3
 POLL = 0.5
 TYPE_MAX = 4000      # a longer text goes into a file, and the session gets one line that names it
+PASTED = re.compile(r"((?:\[Pastedtext#\d+(?:\+\d+lines?)?\])+)(.+)", re.S)  # a collapsed box, whitespace removed
+PASTED_BYTES = (1000, 1024)  # bytes of our text behind one «[Pasted text #N]»: one read of the terminal (1022 measured)
+PASTED_TAIL = 40     # readable characters needed after «[Pasted text #N]» to know the text as ours
 LONG_DIR = ".local/state/herdr-deliver/long"  # in the home folder of the machine where the pane is
 LONG_DAYS = 14
 
@@ -223,8 +227,8 @@ def draft_lines(raw):
 
 def stash_draft(target, box, sleep=time.sleep):
     """Clear a still, one-line draft. Return True when the box is empty now; False leaves the draft as it was."""
-    if len(box) > STASH_MAX:
-        return False
+    if len(box) > STASH_MAX or "[Pasted text" in box or "[Image" in box:
+        return False  # too long, or a placeholder: typed back it is only its label, and what he pasted is lost
     sleep(STILL_WAIT)
     raw = target.read()
     if box_text(raw) != box or draft_lines(raw) != 1:
@@ -245,9 +249,30 @@ def stash_draft(target, box, sleep=time.sleep):
 def is_ours(box, full, text):
     """True when the whole box is what this call would type: an earlier try typed it, but its call failed."""
     if len(text) <= TYPE_MAX:
-        return _squash(box) == _squash(text)
+        return _squash(box) == _squash(text) or is_ours_collapsed(box, text)
     before, after = (re.escape(x) for x in _squash(pointer_line(full, "@")).split("@"))
     return re.fullmatch(before + r"\d{8}-\d{6}-" + long_hash(full) + r"\.txt" + after, _squash(box)) is not None
+
+
+def is_ours_collapsed(box, text):
+    """is_ours for a box where Claude Code shows the start of the text as «[Pasted text #1 +6 lines]» and the rest as
+    it is (2026-12-25: delivery 12702 was typed but not submitted, and each retry took it for a draft).
+    The hidden part cannot be read, so all of this must fit, else the box is the owner's: the placeholders come first,
+    the rest is exactly the end of the text, and the hidden part has the line breaks and the size they stand for."""
+    m = PASTED.fullmatch(_squash(box))
+    if not m or len(m[2]) < PASTED_TAIL or not _squash(text).endswith(m[2]):
+        return False
+    at, left = len(text), len(m[2])
+    while left:  # where the readable end starts in the text
+        at -= 1
+        left -= not text[at].isspace()
+    hidden = text[:at]
+    pastes = m[1].count("[")
+    breaks = sum(int(n) for n in re.findall(r"\+(\d+)", m[1]))
+    low, high = PASTED_BYTES
+    # White space at the cut can be on either side of it.
+    return (hidden.rstrip().count("\n") <= breaks <= hidden.count("\n")
+            and len(long_bytes(hidden)) >= low * pastes and len(long_bytes(hidden.rstrip())) <= high * pastes)
 
 
 def drop_old_files():

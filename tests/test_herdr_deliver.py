@@ -170,6 +170,12 @@ class StashTest(DeliverTest):
         self.assertEqual(self.run_it(b, ['--stash', 'w1:p1', 'hello']), 3)
         self.assertEqual((b.sent, b.text), ([], 'half a sentence'))
 
+    def test_a_paste_or_an_image_is_not_moved(self):  # typed back it is only the label
+        for box in ('[Pasted text #1 +6 lines]', 'look [Image #2]'):
+            b = Box(box)
+            self.assertEqual(self.run_it(b, ['--stash', 'w1:p1', 'hello']), 3)
+            self.assertEqual((b.sent, b.text), ([], box))
+
     def test_long_draft_is_not_moved(self):
         b = Box('x' * (hd.STASH_MAX + 1))
         self.assertEqual(self.run_it(b, ['--stash', 'w1:p1', 'hello']), 3)
@@ -268,6 +274,34 @@ class LongTextTest(DeliverTest):
                        (self.text(5000)[:-1] + '!', line)):  # the same length, another hash
             self.assertEqual(self.send(t, box=box), 3)
             self.assertEqual((self.typed, self.files, self.enters, self.box), ([], [], 0, box))
+
+    # What Claude Code 2.1.358 shows for a typed text over about 800 characters: 1022 bytes of it behind one placeholder.
+    def collapsed(self, pastes=1):
+        text = '\n'.join(f'line {i} of a message' for i in range(pastes * 48 + 15))
+        cut = 1022 * pastes
+        marks = ''.join(f'[Pasted text #{i + 1} +{text[1022 * i:1022 * (i + 1)].count(chr(10))} lines]'
+                        for i in range(pastes))
+        return text, marks, text[cut:].replace('\n', ' ')
+
+    def test_our_collapsed_text_is_only_submitted(self):
+        for pastes in (1, 3):
+            text, marks, tail = self.collapsed(pastes)
+            for tmux in (False, True):
+                for stash in (False, True):
+                    self.assertEqual(self.send(text, tmux, box=marks + tail, stash=stash), 0)
+                    self.assertEqual((self.typed, self.enters, self.box), ([], 1, ''))
+
+    def test_a_collapsed_box_that_is_not_exactly_our_text_is_the_owners(self):
+        text, marks, tail = self.collapsed()
+        n = int(marks.split('+')[1].split()[0])
+        for box in ('wait, ' + marks + tail, marks + tail + ' and this', marks + ' and this' + tail,  # he added text
+                    marks + tail[:-1], marks + tail[:60] + 'X' + tail[60:],  # he edited it
+                    marks + '[Pasted text #2]' + tail, '[Pasted text #2]' + marks + tail,  # he pasted next to it
+                    marks + tail + '[Pasted text #2 +3 lines]', marks + '[Image #1]' + tail,
+                    f'[Pasted text #1 +{n + 1} lines]' + tail, '[Pasted text #1]' + tail,  # another paste
+                    marks, marks + tail[-20:]):  # nothing, or too little, to know it by
+            self.assertEqual(self.send(text, box=box), 3, box[:60])
+            self.assertEqual((self.typed, self.enters, self.box), ([], 0, box))
 
     def test_an_occupied_box_writes_no_file(self):
         self.assertEqual(self.send(self.text(5000), box='half a sentence'), 3)
