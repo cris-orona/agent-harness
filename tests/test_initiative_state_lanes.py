@@ -2,7 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import _isolate  # noqa: F401,E402
-import contextlib, io, json, subprocess, tempfile, threading, time, unittest
+import contextlib, io, json, sqlite3, subprocess, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest import mock
 from test_agent_bus_items import A, B, C, PATH, Base, bus
@@ -167,9 +167,9 @@ class StartTest(LaneBase):
 
         self.efforts = []
 
-        def spawn(c, new, text, cwd, tier=None, effort=''):
+        def spawn(c, new, text, cwd, tier=None, last=None):
             self.spawns.append((new, text, tier))
-            self.efforts.append(effort)
+            self.efforts.append(last)
             if self.during:
                 self.during()
             if isinstance(self.result, Exception):
@@ -217,8 +217,14 @@ class StartTest(LaneBase):
         bus.record_effort(self.c, first, 'max')
         self.sql('UPDATE sessions SET ended_at=? WHERE session_id=?', bus.now(), first)
         self.start('page')
-        self.assertEqual(self.efforts, ['', 'max'])
-        self.assertEqual(bus.start_effort_flag(self.c, self.spawns[-1][0], 'build', 'max'), '--effort max ')
+        self.assertEqual(self.efforts, [{}, {'effort': 'max', 'asked': True, 'model': ''}])
+
+    def test_an_error_on_the_effort_does_not_stop_the_start(self):
+        self.start('page')
+        self.sql('UPDATE sessions SET ended_at=? WHERE session_id=?', bus.now(), self.spawns[-1][0])
+        with mock.patch.object(bus, 'effort_event', side_effect=sqlite3.OperationalError('database is locked')):
+            self.start('page')
+        self.assertEqual((len(self.spawns), self.efforts[-1]), (2, {}))
 
     def test_two_calls_start_one_session(self):
         inside = []

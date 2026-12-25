@@ -902,6 +902,17 @@ class TierStartTest(Base):
             else:
                 self.assertNotIn('--effort', cmd)
 
+    def test_the_last_effort_of_a_lane_and_the_model(self):
+        """An asked level stays. An observed one stays only on its model; else the default of the tier."""
+        with mock.patch.dict(os.environ, {'AGENT_BUS_STARTER_DRY': '1'}):
+            for n, (last, want) in enumerate((({'effort': 'max', 'asked': True, 'model': ''}, 'max'),
+                                              ({'effort': 'max', 'asked': False, 'model': 'opus'}, 'max'),
+                                              ({'effort': 'xhigh', 'asked': False, 'model': 'fable'}, 'high'),
+                                              ({'effort': 'xhigh', 'asked': False, 'model': ''}, 'high'), ({}, 'high'))):
+                msg = self.saved_spawn(self.c, f'L{n}', 'x', '', 'build', last)[1]
+                self.assertIn(f'--model opus --effort {want} ', msg)
+                self.assertEqual(bus.recorded_effort(self.c, f'L{n}'), want)
+
     def test_hard_marker_beats_routine(self):
         cmd, model = self.start('hard one [fable]', tier='routine')
         self.assertEqual(model['model'], 'fable')

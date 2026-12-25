@@ -9077,18 +9077,18 @@ class FreshWakeTest(BusBase):
     def test_observed_effort_skips_subagents_and_wins_over_the_record(self):
         bus.record_effort(self.c, A, 'xhigh')
         self.say(A, ('claude-opus-5-5', {'effort': 'low'}), ('claude-opus-5-5', {'effort': 'max', 'isSidechain': True}))
-        self.assertEqual(bus.resume_effort_flag(self.c, A), '--effort low ')
+        self.assertEqual(self.flags(A), '--effort low ')
         bus.record_model(self.c, A, 'fable')  # a model event does not erase it
         self.assertEqual(bus.recorded_effort(self.c, A), 'low')
         self.assertEqual(self.efforts(), ['xhigh', 'low'])
         self.say(B, ('claude-opus-5-5', {'effort': '$(reboot)'}), ('claude-opus-5-5', {'effort': {}}))
-        self.assertEqual(bus.resume_effort_flag(self.c, B), '')
+        self.assertEqual(self.flags(B), '')
 
     def test_observe_effort_skips_a_session_of_another_host(self):
         self.cli('register', '--session', A, '--host', 'elsewhere')
         bus.record_effort(self.c, A, 'max')
         self.say(A, ('claude-opus-5-5', {'effort': 'low'}))  # an old staged copy
-        self.assertEqual(bus.resume_effort_flag(self.c, A), '--effort max ')
+        self.assertEqual(self.flags(A), '--effort max ')
 
     def test_stop_hook_records_the_effort(self):
         self.say(A, ('claude-opus-5-5', {'effort': 'high'}))
@@ -9111,6 +9111,9 @@ class FreshWakeTest(BusBase):
             bus.client_hook([])
         line = json.loads(sent[0]['raw'])
         self.assertEqual((line['observed_model'], line['observed_effort']), ('claude-opus-5-5', 'xhigh'))
+        self.assertEqual(line['observed_effort_model'], 'opus')
+        bus.hook(sent[0]['raw'], c=self.c)
+        self.assertEqual(bus.effort_event(self.c, A), {'effort': 'xhigh', 'asked': False, 'model': 'opus'})
 
     def test_park_and_handoff_record_the_effort(self):
         self.say(A, ('claude-opus-5-5', {'effort': 'max'}))
@@ -9168,6 +9171,171 @@ class FreshWakeTest(BusBase):
         self.assertTrue(new, msg)
         self.assertEqual(self.efforts(new), ['xhigh'])
         self.assertIn('--effort xhigh ', [c for c in cmds if 'new-session' in c][0])
+
+    def limit(self, full):
+        bus._FULL.clear(); bus._FULL['fable'] = full
+        self.addCleanup(bus._FULL.clear)
+
+    def flags(self, sid=A):
+        return bus.resume_flags(self.c, sid)
+
+    def stop(self, sid=A):
+        bus.hook(json.dumps({'hook_event_name': 'Stop', 'session_id': sid, 'transcript_path': bus.transcript_file(sid)}), c=self.c)
+
+    def test_an_observed_effort_does_not_follow_to_another_model(self):
+        """The settings have a level per model: Fable xhigh, Opus medium."""
+        self.say(A, ('claude-fable-5-2', {'effort': 'xhigh'}))
+        self.limit(False)
+        self.assertEqual(self.flags(), '--effort xhigh ')
+        self.limit(True)
+        self.assertEqual(self.flags(), '--model opus ')
+        self.say(A, ('claude-opus-5-5', {'effort': 'medium'}))
+        self.stop()
+        self.assertEqual(self.flags(), '--model opus --effort medium ')
+        self.limit(False)
+        self.assertEqual(self.flags(), bus.flag_of(bus.recorded_model(self.c, A)))
+        self.assertEqual(bus.model_family(bus.recorded_model(self.c, A)), 'fable')
+
+    def test_an_asked_effort_stays_across_models(self):
+        bus.start_effort_flag(self.c, A, 'build')
+        self.say(A, ('claude-fable-5-2', {'effort': 'high'}))
+        self.limit(True)
+        self.assertEqual(self.flags(), '--model opus --effort high ')
+        self.say(A, ('claude-opus-5-5', {'effort': 'high'}))
+        self.limit(False)
+        self.assertTrue(self.flags().endswith(' --effort high '))
+
+    def test_an_old_effort_row_has_no_known_model(self):
+        for row in ({'effort': 'xhigh', 'observed': True}, {'effort': 'xhigh'}):
+            self.tearDown(); self.setUp()
+            bus.record_model(self.c, A, 'fable')
+            with self.c:
+                bus.event(self.c, A, 'effort', row)
+            self.limit(False)
+            self.assertEqual(self.flags(), '--effort xhigh ', row)
+            self.tearDown(); self.setUp()
+            bus.record_model(self.c, A, 'fable')
+            with self.c:
+                bus.event(self.c, A, 'effort', row)
+            self.limit(True)
+            self.assertEqual(self.flags(), '--model opus ', row)
+            self.assertEqual(self.flags(), '--model opus ', row)  # again: the last start was on opus already
+
+    def test_the_same_level_on_another_model_is_recorded(self):
+        for m in ('fable', 'claude-opus-5-5', 'opus', ''):
+            bus.record_effort(self.c, A, 'xhigh', m)
+        self.assertEqual(self.efforts(), ['xhigh', 'xhigh'])
+        self.assertEqual(bus.effort_event(self.c, A), {'effort': 'xhigh', 'asked': False, 'model': 'opus'})
+        bus.record_effort(self.c, A, 'xhigh')  # asked now
+        bus.record_effort(self.c, A, 'xhigh', 'fable')
+        self.assertEqual(bus.effort_event(self.c, A), {'effort': 'xhigh', 'asked': True, 'model': ''})
+
+    def test_fresh_wake_to_another_model_drops_an_observed_effort(self):
+        for asked in (False, True):
+            self.tearDown(); self.setUp()
+            self.parked(120)
+            if asked:
+                bus.start_effort_flag(self.c, A, None, 'xhigh')
+            self.say(A, ('claude-fable-5-2', {'effort': 'xhigh'}))
+            self.limit(True)
+            bus.wake(self.c, 2)
+            run = self.runs()[0]
+            self.assertIn('--model opus ', run)
+            self.assertEqual('--effort xhigh ' in run, asked)
+
+    def stuck(self):
+        cmds = []
+        s = self.c.execute('SELECT * FROM sessions WHERE session_id=?', (A,)).fetchone()
+        with mock.patch.object(bus, 'ssh', lambda cmd, *a, **k: cmds.append(cmd) or (0, '')), \
+                mock.patch.object(bus, 'open_cloud_tab', lambda *a, **k: ('t', 'p')):
+            new, _ = bus.stuck_new_session(self.c, A, s, [])
+        return new, [c for c in cmds if 'new-session' in c]
+
+    def test_stuck_new_session_on_another_model_drops_an_observed_effort(self):
+        self.cli('register', '--session', A, '--host', bus.SERVER_LABEL, '--model', 'fable')
+        with self.c:
+            bus.event(self.c, A, 'effort', {'effort': 'xhigh', 'asked': False, 'model': 'fable'})
+        new, cmds = self.stuck()
+        self.assertTrue(new)
+        self.assertIn('--model opus ', cmds[0])
+        self.assertNotIn('--effort', cmds[0])
+
+    def turn(self, prompt, *levels, sid=A, **extra):
+        """A turn: a prompt line, then for each level an assistant line and a tool result."""
+        rows = [dict({'type': 'user', 'message': {'role': 'user', 'content': prompt}}, **extra)]
+        for e in levels:
+            rows += [{'type': 'assistant', 'effort': e, 'message': {'role': 'assistant', 'model': 'claude-opus-5-5'}},
+                     {'type': 'user', 'message': {'role': 'user', 'content': [{'type': 'tool_result', 'content': 'the word ultrathink'}]}}]
+        with open(bus.transcript_file(sid), 'a') as fh:
+            fh.write(''.join(json.dumps(d) + '\n' for d in rows))
+
+    def test_a_turn_with_ultrathink_is_not_the_level(self):
+        def seen():
+            self.stop()
+            return bus.recorded_effort(self.c, A)
+        self.turn('fix it', 'medium', 'medium')
+        self.assertEqual(seen(), 'medium')
+        self.turn('Please ULTRATHINK about it', 'max', 'max')
+        self.assertEqual(seen(), 'medium')
+        self.turn([{'type': 'text', 'text': 'and (ultrathink)'}], 'max')
+        self.assertEqual(seen(), 'medium')
+        self.turn('summary: go on', isCompactSummary=True)  # a compact inside the turn starts no turn
+        self.turn('a skill text', 'max', isMeta=True)
+        self.assertEqual(seen(), 'medium')
+        self.turn('ultrathinking is not the word', 'low')
+        self.assertEqual(seen(), 'low')
+        self.turn('ultrathink', 'high', origin={'kind': 'task-notification'})  # not a person
+        self.assertEqual(seen(), 'high')
+
+    def test_a_queued_ultrathink_prompt_raises_the_rest_of_the_turn(self):
+        for kind, want in (('human', 'medium'), ('peer', 'max')):
+            self.tearDown(); self.setUp()
+            self.turn('fix it', 'medium')
+            rows = [{'type': 'attachment', 'attachment': {'type': 'queued_command', 'prompt': 'ultrathink now', 'origin': {'kind': kind}}},
+                    {'type': 'assistant', 'effort': 'max', 'message': {'role': 'assistant', 'model': 'claude-opus-5-5'}}]
+            with open(bus.transcript_file(A), 'a') as fh:
+                fh.write(''.join(json.dumps(d) + '\n' for d in rows))
+            self.stop()
+            self.assertEqual(self.efforts(), [want], kind)
+
+    def test_only_an_ultrathink_turn_records_nothing(self):
+        self.turn('ultrathink', 'max')
+        self.stop()
+        self.assertEqual(self.efforts(), [])
+        self.assertEqual(self.flags(), '')
+
+    def test_a_turn_with_its_start_out_of_reach_records_nothing(self):
+        self.turn('ultrathink', 'max')
+        path = bus.transcript_file(A)
+        with open(path, 'a') as fh:
+            fh.write((json.dumps({'type': 'system', 'x': 'y' * 1000}) + '\n') * 20)
+            fh.write(json.dumps({'type': 'assistant', 'effort': 'max', 'message': {'role': 'assistant', 'model': 'claude-opus-5-5'}}) + '\n')
+        self.assertIsNone(bus.observed_effort(path, windows=(2000, 8000)))
+        self.assertIsNone(bus.observed_effort(path, windows=(2000, 800000)))
+        self.turn('go on', 'low')
+        self.assertEqual(bus.observed_effort(path, windows=(2000, 8000)), ('low', 'opus'))
+
+    def test_an_error_on_the_effort_does_not_stop_a_start(self):
+        def locked(*a, **k):
+            raise sqlite3.OperationalError('database is locked')
+        for name in ('record_effort', 'effort_event'):
+            for minutes in (10, 120):  # a native resume, a fresh wake (handoff_spawn)
+                self.tearDown(); self.setUp()
+                self.parked(minutes)
+                bus.record_effort(self.c, A, 'max')
+                with mock.patch.object(bus, name, locked), mock.patch.object(bus, 'log_line') as log:
+                    res = bus.wake(self.c, 2)
+                self.assertTrue(res[0].startswith('ok'), (name, minutes, res))
+                self.assertEqual(len(self.runs()), 1)
+                if name == 'effort_event' or minutes == 120:
+                    self.assertTrue(any('database is locked' in str(x) for x in log.call_args_list), (name, minutes))
+            self.tearDown(); self.setUp()
+            self.cli('register', '--session', A, '--host', bus.SERVER_LABEL)
+            bus.record_effort(self.c, A, 'max')
+            with mock.patch.object(bus, name, locked):
+                new, cmds = self.stuck()
+            self.assertTrue(new, name)
+            self.assertEqual(len(cmds), 1)
 
     def test_observe_model_skips_a_session_of_another_host(self):
         self.cli('register', '--session', A, '--model', 'fable', '--host', 'elsewhere')

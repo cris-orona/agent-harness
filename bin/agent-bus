@@ -110,8 +110,10 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       wanted model, with a `ran` marker (`register --model M --ran R`). `resume-flag` prints the flag of a resume.
   Reasoning effort of a session the harness starts: the asked level, else tier build = high, routine = medium, else no
       `--effort` flag (the setting of the machine). It is recorded (event effort). The Stop hook, park and handoff
-      record the level the session really runs at, so /effort counts. A resume, a handoff, a fresh wake, a move, the new
-      session of a stuck one and a lane start (from the last holder) get the recorded level. A session with no known level gets no flag.
+      record the level the session really runs at and its model, so /effort counts; a turn with «ultrathink» does not.
+      A resume, a handoff, a fresh wake, a move, the new session of a stuck one and a lane start (from the last holder)
+      get the recorded level: an asked one (or a tier default) on every model, an observed one only on the same model.
+      No known level, or an error there: no flag.
   agent-bus match-slack < inbox-lines.jsonl | due | wake [--max 2] [--session ID]
   agent-bus stage SESSION [--wait-close S]   (laptop: park and SessionEnd start it; copies the transcript and records
       whether server may resume the session itself; server wakes a staged laptop session with the laptop away)
@@ -411,54 +413,174 @@ def effort_arg(e):
     return f"--effort {e} " if e else ""
 
 
-def recorded_effort(c, sid):
-    """The level of the last `effort` event of `sid`, or "". An event of its own: record_model cannot erase it."""
+def effort_event(c, sid):
+    """The last level recorded for `sid`: {effort, asked, model}, or {}. `asked`: a person or the tier default chose it,
+    so it holds on every model. Else it was observed on `model` (a family). A row without `asked` is an observed one; an
+    old row names no model ("")."""
     if not sid or c is None:
-        return ""
+        return {}
     row = c.execute("SELECT data FROM events WHERE session_id=? AND type='effort' ORDER BY rowid DESC LIMIT 1",
                     (sid,)).fetchone()
     try:
-        return valid_effort(json.loads(row["data"] or "{}").get("effort")) if row else ""
+        d = json.loads(row["data"] or "{}") if row else {}
+        e = valid_effort(d.get("effort"))
     except (ValueError, TypeError, AttributeError):
-        return ""
+        return {}
+    m = d.get("model")
+    return {"effort": e, "asked": d.get("asked") is True, "model": m if isinstance(m, str) else ""} if e else {}
 
 
-def record_effort(c, sid, effort, **extra):
-    """Record the level of `sid`. A new event only when it changed."""
+def recorded_effort(c, sid):
+    """The level of the last `effort` event of `sid`, or "". An event of its own: record_model cannot erase it."""
+    return effort_event(c, sid).get("effort", "")
+
+
+def record_effort(c, sid, effort, model=None):
+    """Record the level of `sid`: asked for (`model` None) or observed on `model` ("": not known). A new event only when
+    it says something new. The same level seen on an asked session changes nothing: it stays asked."""
     effort = valid_effort(effort)
-    if effort and sid and recorded_effort(c, sid) != effort:
-        with c:
-            event(c, sid, "effort", dict({"effort": effort}, **extra))
+    if not effort or not sid:
+        return
+    new = {"effort": effort, "asked": model is None, "model": model_family(model)}
+    last = effort_event(c, sid)
+    if last.get("effort") == effort and (last["asked"] or (not new["asked"] and new["model"] in ("", last["model"]))):
+        return
+    with c:
+        event(c, sid, "effort", new)
 
 
-def observed_effort(path):
-    """The level a session really runs at: `effort` of the last main assistant line that has one, or None."""
-    return last_main_line(path, lambda d, m: valid_effort(d.get("effort")))
+ULTRATHINK = re.compile(r"\bultrathink\b", re.I)
 
 
-def observe_effort(c, sid, path=None, effort=None):
-    """Record the level the session really runs at (the person can use /effort). Same rules as observe_model."""
+def says_ultrathink(content):
+    """A prompt (text, or a list of blocks) with the keyword that raises the level for one turn."""
+    parts = content if isinstance(content, list) else [{"type": "text", "text": content}]
+    return any(ULTRATHINK.search(p["text"]) for p in parts
+               if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str))
+
+
+def observed_effort(path, windows=(256 * 1024, 1024 * 1024, 4 * 1024 * 1024)):
+    """(level, model family) of the last main assistant line that has a level, or None. A turn that a person started
+    with the keyword `ultrathink` runs at a higher level for that turn only, so its lines are skipped. A queued prompt
+    with the keyword does the same to the lines after it. When the start of the turn is not in the part read, None.
+    Runs at each Stop: only the end of the file, and a line is parsed only when its bytes can matter. Never raises."""
     try:
-        if effort is None and path is None:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            for win in windows:
+                fh.seek(max(0, size - win))
+                lines = fh.read().split(b"\n")
+                if size > win:
+                    lines = lines[1:]  # the first line of a window may be cut
+                got = None  # the candidate: its turn start is not seen yet
+                for raw in reversed(lines):
+                    if got is None:
+                        if b'"effort"' not in raw or b'"assistant"' not in raw:
+                            continue
+                    elif (b'"user"' not in raw or b'"tool_result"' in raw) and b'"queued_command"' not in raw:
+                        continue
+                    try:
+                        d = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(d, dict) or d.get("isSidechain"):
+                        continue
+                    m = d.get("message") if isinstance(d.get("message"), dict) else {}
+                    if got is None:
+                        e, name = valid_effort(d.get("effort")), m.get("model")
+                        if e and m.get("role") == "assistant" and isinstance(name, str) and name.strip() \
+                                and name != "<synthetic>":
+                            got = e, model_family(name)
+                        continue
+                    a = d.get("attachment")
+                    if isinstance(a, dict) and a.get("type") == "queued_command":
+                        if (a.get("origin") or {}).get("kind") == "human" and says_ultrathink(a.get("prompt")):
+                            got = None
+                        continue
+                    kind = (d.get("origin") or {}).get("kind")
+                    if d.get("type") != "user" or d.get("isCompactSummary") or (d.get("isMeta") and not kind):
+                        continue  # not the start of a turn
+                    if kind in (None, "human") and not d.get("isMeta") and says_ultrathink(m.get("content")):
+                        got = None  # the turn before it
+                        continue
+                    return got
+                if size <= win:
+                    return got  # the whole file: no prompt line before it
+    except (Exception, RecursionError):
+        pass
+    return None
+
+
+def observe_effort(c, sid, path=None, seen=None):
+    """Record the level the session really runs at (the person can use /effort). `seen`: (level, model). Same rules as
+    observe_model."""
+    try:
+        if seen is None and path is None:
             row = c.execute("SELECT host FROM sessions WHERE session_id=?", (sid,)).fetchone()
             if not row or not runs_here(row["host"]):
                 return
-        record_effort(c, sid, effort or observed_effort(path or transcript_file(sid)), observed=True)
+        seen = seen or observed_effort(path or transcript_file(sid))
+        if seen:
+            record_effort(c, sid, *seen)
     except Exception as e:
         log_line(f"observe effort {str(sid)[:8]}: {type(e).__name__}: {e}")
 
 
+def last_ran(c, sid):
+    """The family of the model `sid` last ran on: its transcript, else its record (`ran` first), else ""."""
+    m = observe_model(c, sid)
+    ev = {} if m else model_event(c, sid)
+    m = m or ev.get("ran") or ev.get("model")
+    return model_family(m) if isinstance(m, str) else ""
+
+
 def keep_effort(c, old, new):
-    """`new` continues `old` (handoff, fresh wake, stuck session): it gets the level of `old`. handoff_spawn_remote and
-    the laptop start of handoff_spawn read it from the record of `new`."""
-    observe_effort(c, old)
-    record_effort(c, new, recorded_effort(c, old))
+    """`new` continues `old` (handoff, fresh wake, stuck session): it gets the record of `old`. handoff_spawn_remote and
+    the laptop start of handoff_spawn read it from `new`. Never raises: a start goes on without the effort."""
+    try:
+        observe_effort(c, old)
+        ev = effort_event(c, old)
+        if ev:
+            record_effort(c, new, ev["effort"], None if ev["asked"] else ev["model"] or last_ran(c, old))
+    except Exception as e:  # noqa: BLE001
+        log_line(f"keep effort {str(old)[:8]} -> {str(new)[:8]}: {type(e).__name__}: {e}")
 
 
-def resume_effort_flag(c, sid):
-    """`--effort <e> ` for a `claude --resume` of `sid`, or "" when its level is not known."""
-    observe_effort(c, sid)
-    return effort_arg(recorded_effort(c, sid))
+def effort_fits(ev, mflag):
+    """The level of the record `ev` holds for a start with `mflag` (`--model M ` or ""): asked, or observed on that model.
+    The settings have a level for each model, so an observed one does not go to another."""
+    return bool(ev) and (ev["asked"] or same_model(mflag.replace("--model", "").strip(" '"), ev["model"]))
+
+
+def new_effort_flag(c, sid, mflag):
+    """`--effort <e> ` for the first start of `sid` with `mflag`, from its record (keep_effort), or "". Never raises."""
+    try:
+        ev = effort_event(c, sid)
+        return effort_arg(ev["effort"]) if effort_fits(ev, mflag) else ""
+    except Exception as e:  # noqa: BLE001
+        log_line(f"effort of {str(sid)[:8]}: {type(e).__name__}: {e}")
+        return ""
+
+
+def resume_flags(c, sid):
+    """The model and effort flags of a `claude --resume` of `sid`. With no model flag the resume keeps its model, so
+    the level holds. An error on the effort leaves only the model flag."""
+    ran = ""
+    try:
+        observe_effort(c, sid)
+        ev = effort_event(c, sid)
+        if ev and not ev["asked"]:
+            ran = last_ran(c, sid)  # before resume_flag: it writes the model of this start
+            if not ev["model"] and ran:  # an old row: from now on it names its model
+                record_effort(c, sid, ev["effort"], ran)
+                ev["model"] = ran
+    except Exception as e:  # noqa: BLE001
+        log_line(f"effort of {str(sid)[:8]}: {type(e).__name__}: {e}")
+        ev = {}
+    mflag = resume_flag(c, sid)
+    if ev and (effort_fits(ev, mflag or ran) or not (mflag or ran)):
+        return mflag + effort_arg(ev["effort"])
+    return mflag
 
 
 def start_effort_flag(c, sid, tier=None, asked=""):
@@ -1220,7 +1342,7 @@ def client_hook(argv):
                 p["observed_model"] = m
             e = observed_effort(p["transcript_path"])
             if e:
-                p["observed_effort"] = e
+                p["observed_effort"], p["observed_effort_model"] = e
             if m or e:
                 raw = json.dumps(p, ensure_ascii=False)
         except Exception:
@@ -2469,11 +2591,13 @@ def hook(raw, host=None, tmux=None, pane=None, pre=None, at=None, c=None):
                     m = observed_model(p.get("transcript_path") or "")
                 if m:
                     observe_model(c, sid, model=m)
-                e = p.get("observed_effort")
-                if not e and "observed_model" not in p and (not host or runs_here(host)):
-                    e = observed_effort(p.get("transcript_path") or "")
-                if e:  # the same for /effort
-                    observe_effort(c, sid, effort=e)
+                seen = None
+                if p.get("observed_effort"):  # an older hook does not say the model of that line
+                    seen = p["observed_effort"], p.get("observed_effort_model") or m or ""
+                elif "observed_model" not in p and (not host or runs_here(host)):
+                    seen = observed_effort(p.get("transcript_path") or "")
+                if seen:  # the same for /effort
+                    observe_effort(c, sid, seen=seen)
         elif ev == "PostToolUse":
             known = c.execute("SELECT 1 FROM sessions WHERE session_id=?", (sid,)).fetchone() is not None
             touch(c, sid, t)
@@ -3327,14 +3451,17 @@ def lane_release(c, name, sid):
 
 
 def lane_effort(c, name, new):
-    """The recorded effort of the last holder of the lane before `new` (or of its successor), or ""."""
-    for cl in c.execute("SELECT session_id FROM claims WHERE kind='lane' AND key=? AND session_id!=? "
-                        "ORDER BY rowid DESC LIMIT 5", (name, new)).fetchall():
-        for sid in (pin_successor(c, cl["session_id"], compact=False), cl["session_id"]):
-            e = recorded_effort(c, sid)
-            if e:
-                return e
-    return ""
+    """The effort record of the last holder of the lane before `new` (or of its successor), or {}. Never raises."""
+    try:
+        for cl in c.execute("SELECT session_id FROM claims WHERE kind='lane' AND key=? AND session_id!=? "
+                            "ORDER BY rowid DESC LIMIT 5", (name, new)).fetchall():
+            for sid in (pin_successor(c, cl["session_id"], compact=False), cl["session_id"]):
+                ev = effort_event(c, sid)
+                if ev:
+                    return ev
+    except Exception as e:  # noqa: BLE001 - the lane starts with the default of its tier
+        log_line(f"lane {name}: the effort of the last holder is not known ({type(e).__name__}: {e})")
+    return {}
 
 
 def lane_start(c, name, start):
@@ -4857,10 +4984,11 @@ def starter_sleep(s):
     time.sleep(s)  # tests replace it
 
 
-def starter_spawn(c, new, text, cwd, tier=None, effort=""):
+def starter_spawn(c, new, text, cwd, tier=None, last=None):
     """The one place that starts a session for the starter: a detached tmux on server (here when this is
     server), as handoff_spawn_remote, with no Herdr tab, card or DM. Returns (ok, message). Env
-    AGENT_BUS_STARTER_DRY=1: log the command and return (False, "dry run: …") with no spawn. Tests replace it."""
+    AGENT_BUS_STARTER_DRY=1: log the command and return (False, "dry run: …") with no spawn. Tests replace it.
+    `last`: the effort record of the session it follows (lane_effort); it wins over the tier when it fits the model."""
     import shlex
     name = starter_tmux_name(new)
     work = os.path.join(os.path.expanduser("~"), "work")
@@ -4868,7 +4996,8 @@ def starter_spawn(c, new, text, cwd, tier=None, effort=""):
         cdir = '"$HOME/work"'
     else:
         cdir = server_start_dir(cwd)[0]
-    mflag = start_flag(c, new, text, tier) + start_effort_flag(c, new, tier, effort)
+    mflag = start_flag(c, new, text, tier)
+    mflag += start_effort_flag(c, new, tier, last["effort"] if effort_fits(last, mflag) else "")
     inner = ('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin" POLAR_SESSION_ID=%s '
              '"$HOME/.local/bin/claude" --no-chrome --session-id %s %s%s%s') % (new, new, PERMISSION_FLAG, mflag,
                                                                                shlex.quote(text))
@@ -5413,7 +5542,7 @@ def handoff_spawn(c, old, new, delay=10, ready_timeout=60, poll=2, extra="", cap
     if not pane:
         herdr("tab", "close", tab)  # a certain failure: do not leave the empty tab
         return False, "no pane in new tab"
-    got = start_in_pane(pane, f"cd {shlex_quote(cwd)} && POLAR_SESSION_ID={new} claude --session-id {new} {PERMISSION_FLAG}{flag_of(model)}{effort_arg(recorded_effort(c, new))}{shlex_quote(text)}",
+    got = start_in_pane(pane, f"cd {shlex_quote(cwd)} && POLAR_SESSION_ID={new} claude --session-id {new} {PERMISSION_FLAG}{flag_of(model)}{new_effort_flag(c, new, flag_of(model))}{shlex_quote(text)}",
                         f"--session-id {new}", ready_timeout, poll)
     if got == "trust":  # recorded: a delivery that finds the same question sends no second card
         card_sent(c, new, "trust-question-card", polar_trust_card(tab_position(tab) or "0", s["title"] or old[:8]))
@@ -5534,7 +5663,8 @@ def handoff_spawn_remote(c, old, new, s, text, ready_timeout=60, poll=2, model_t
     import shlex
     name = "task-w" + new[:8]
     cdir, how = server_start_dir(s["cwd"], row_text(s, "branch"))
-    mflag = (flag_of(model) if model is not None else model_flag(model_text or text)) + effort_arg(recorded_effort(c, new))
+    mflag = flag_of(model) if model is not None else model_flag(model_text or text)
+    mflag += new_effort_flag(c, new, mflag)
     text = folder_note(s["cwd"], how) + text  # as in wake_remote: the new session must know what its folder is
     inner = ('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin" POLAR_SESSION_ID=%s '
              '"$HOME/.local/bin/claude" --no-chrome --session-id %s %s%s%s') % (new, new, PERMISSION_FLAG, mflag,
@@ -6973,7 +7103,7 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
     name = "task-w" + sid[:8]
     cwd = s["cwd"] if s["cwd"] and s["cwd"].startswith("/") else None
     inner = ('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin" POLAR_SESSION_ID=%s '
-             '"$HOME/.local/bin/claude" --no-chrome --resume %s %s') % (sid, sid, (PERMISSION_FLAG + resume_flag(c, sid) + resume_effort_flag(c, sid)).strip())
+             '"$HOME/.local/bin/claude" --no-chrome --resume %s %s') % (sid, sid, (PERMISSION_FLAG + resume_flags(c, sid)).strip())
     rc, _ = ssh(f"{SERVER_TMUX} has-session -t '={name}' 2>/dev/null")
     existed = rc == 0
     if not existed:  # a folder that is not trusted would stop at the trust question: no text could be typed
@@ -10722,7 +10852,7 @@ def _wake_one(c, sid, s, wait_rows, ready_timeout=60, poll=2):
     text = with_date_tail(c, sid, folder_gone + text, WAKE_PROMPT_CAP)
     # The wake text is the initial prompt argument. Do not type it later: a trust question
     # would take the Enter key and exit Claude. Never answer that question here.
-    got = start_in_pane(pane, f"{prefix}claude --resume {sid} {PERMISSION_FLAG}{resume_flag(c, sid)}{resume_effort_flag(c, sid)}{shlex_quote(text)}", f"--resume {sid}",
+    got = start_in_pane(pane, f"{prefix}claude --resume {sid} {PERMISSION_FLAG}{resume_flags(c, sid)}{shlex_quote(text)}", f"--resume {sid}",
                         ready_timeout, poll)
     told = None  # one card per wake: each wake starts a new Claude, so its question is a new one
     if got == "trust":
@@ -16838,9 +16968,7 @@ def cli(argv):
     elif cmd == "resume-flag":  # `--model M` for a claude --resume of SESSION (empty line: none): used by Polar
         if pos:
             pos[0] = resolve_session(c, pos[0])
-        out = resume_flag(c, pos[0]) if pos else ""
-        if pos and "--with-effort" in args:
-            out += resume_effort_flag(c, pos[0])
+        out = (resume_flags if "--with-effort" in args else resume_flag)(c, pos[0]) if pos else ""
         print(out.strip())
     elif cmd == "dead-sweep":  # live rows that look dead: JSON lines; --dry-run closes nothing
         for sid, host, reason in dead_sweep(c, dry="--dry-run" in args):
