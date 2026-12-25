@@ -2153,13 +2153,13 @@ def pin_follow(c, old, new):
 
 def pin_successor(c, sid, compact=True):
     """The last session after `sid`: handoff_from chain (handoff, fresh wake, stuck-successor) and a /clear
-    (event cleared-into, which sets no handoff_from). `sid` itself when none. At most 10 steps.
+    (event cleared-into, which sets no handoff_from). `sid` itself when none.
     compact=False: not the cleared-into of a compact, which can name an unrelated session of the same place."""
     seen = {sid}
-    for _ in range(10):
-        row = c.execute("SELECT session_id FROM sessions WHERE handoff_from=? ORDER BY started_at DESC LIMIT 1", (sid,)).fetchone()
-        nxt = row["session_id"] if row else None
-        if not nxt:
+    while True:
+        nxt = successor(c, sid)
+        if nxt == sid:
+            nxt = None
             for e in c.execute("SELECT data FROM events WHERE session_id=? AND type='cleared-into' ORDER BY at DESC",
                                (sid,)).fetchall():
                 try:
@@ -3703,16 +3703,15 @@ WAITING_SQL = """SELECT DISTINCT id FROM (WITH RECURSIVE w(id) AS (
     SELECT 1 FROM events x WHERE x.session_id=e.session_id AND x.type IN ('refused-restart', 'start')
     AND x.at>=e.at)
   UNION SELECT value FROM json_each(?)),
- d(id, n) AS (SELECT id, 0 FROM w WHERE id IS NOT NULL AND id!=''
-  UNION SELECT (SELECT s.session_id FROM sessions s WHERE s.handoff_from=d.id ORDER BY s.started_at DESC LIMIT 1), d.n+1
-  FROM d WHERE d.n<10 AND EXISTS (SELECT 1 FROM sessions s WHERE s.handoff_from=d.id))
+ d(id) AS (SELECT id FROM w WHERE id IS NOT NULL AND id!=''
+  UNION SELECT s.session_id FROM d JOIN sessions s ON s.handoff_from=d.id)
 SELECT id FROM d)"""
 
 
 def waiting_sids(c, cards=()):
     """Sessions that something can still wake, and the sessions it resumes: the release rule's «waiting». A seed is
     a session with one of the rows below; a wake goes to successor() of its session (retarget_delivery, wake of an
-    old id), so every session on that path from a seed is in the set too. One query. An error raises: the caller
+    old id), so every session that continues a seed is in the set too. One query. An error raises: the caller
     releases nothing.
     Every path in this file that resumes or wakes a session, and what keeps the items:
     - wake() / wake_one / fresh_wake / restart_stuck_place: a parked session with met waits: parked_at
@@ -5136,13 +5135,30 @@ def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=Fals
 
 # ---- handoff ----------------------------------------------------------------
 def successor(c, sid):
-    """The last session of a handoff chain that starts at `sid` (`sid` itself when none)."""
-    for _ in range(10):
-        row = c.execute("SELECT session_id FROM sessions WHERE handoff_from=? ORDER BY started_at DESC LIMIT 1", (sid,)).fetchone()
-        if not row:
-            break
-        sid = row["session_id"]
-    return sid
+    """The last session of a handoff chain that starts at `sid` (`sid` itself when none), at any depth: chains reach 60
+    sessions, and a stop at 10 gave a closed session in the middle, which a delivery then woke (2026-12-11..23).
+    Two sessions that continue one: the branch whose last session is live, then parked, then not started yet, then
+    closed. Two live or two parked: the first relief, which got the claims and waits. Else the newest."""
+    kids, rank = {}, {}
+    # SELECT first: RemoteConnection.execute counts any other start as a write.
+    for r in c.execute("SELECT s.* FROM (WITH RECURSIVE d(id) AS (SELECT ? UNION SELECT s.session_id FROM d "
+                       "JOIN sessions s ON s.handoff_from=d.id) SELECT id FROM d) x "
+                       "JOIN sessions s ON s.session_id=x.id ORDER BY s.started_at, s.session_id", (sid,)).fetchall():
+        if r["session_id"] != sid:  # a cycle ends here
+            kids.setdefault(r["handoff_from"], []).append(r["session_id"])
+            rank[r["session_id"]] = (0 if not session_alive(r) else 2 if r["parked_at"] else
+                                     3 if r["pane"] or r["tmux"] else 1)
+
+    def tip(one):
+        while len(kids.get(one, ())) == 1:
+            one = kids[one][0]
+        if one not in kids:
+            return one
+        tips = [tip(k) for k in kids[one]]
+        best = max(rank[t] for t in tips)
+        same = [t for t in tips if rank[t] == best]
+        return same[0] if best >= 2 else same[-1]
+    return tip(sid)
 
 
 # One line every successor gets (handoff prompt and automatic note), for example a rule on how reports start.
@@ -10685,6 +10701,63 @@ def wake_held(c, sid):
     return any(told_at(c, sid, typ) for typ in WAKE_HELD)
 
 
+def successor_missing(c, tip):
+    """"never" when the handoff successor `tip` did not start (no pane or tmux, no sign of life after its row), "soon"
+    when it may still start, else None."""
+    t = c.execute("SELECT * FROM sessions WHERE session_id=?", (tip,)).fetchone()
+    if not t or t["pane"] or t["tmux"] or t["ended_at"] or t["parked_at"]:
+        return None
+    if not older_than(t["started_at"], SUCCESSOR_START_S):
+        return "soon"
+    try:
+        seen, start = (datetime.strptime(t[k], "%Y-%m-%dT%H:%M:%SZ") for k in ("last_seen", "started_at"))
+    except (TypeError, ValueError):
+        return "never"
+    return "never" if (seen - start).total_seconds() < 120 else None
+
+
+def wake_successor(c, sid, tip):
+    """The met waits of the relieved session `sid` (a park under its id after the handoff) go to `tip`, its last
+    successor, as one delivery: typed when it is live, resumed when it is parked or closed. `sid` is not resumed and
+    no session starts from its note (2026-12-15..18: three sessions had a second successor this way). Its park is
+    over, but a wait met while this runs keeps it for the next wake. Returns the result line."""
+    if not take_wake_lease(c, sid):  # the laptop and the server both run wake
+        return f"later: {sid[:8]}: another wake runs, or its met wait is gone"
+    try:
+        # Read again under the lease: the list of wake() may be minutes old. A wait that an open delivery met is
+        # not here: that delivery goes to the successor by itself (retarget_delivery).
+        free = ("woken_at IS NULL AND cancelled_at IS NULL AND NOT EXISTS (SELECT 1 FROM deliveries d "
+                "WHERE d.id=waits.delivery_id AND d.done_at IS NULL)")
+        rows = c.execute(f"SELECT * FROM waits WHERE session_id=? AND met_at IS NOT NULL AND {free} ORDER BY met_at, id",
+                         (sid,)).fetchall()
+        if not rows:
+            release_wake_lease(c, sid)
+            return f"later: {sid[:8]}: an open delivery takes its met wait to {tip[:8]}"
+        text = (wake_text(c, rows, fresh=True)[0] + f" The park was recorded under {sid}, a session that you continue: "
+                f"its note is `agent-bus note {sid}`.")
+        ended = c.execute("SELECT id, kind, key FROM waits WHERE session_id=? AND met_at IS NULL AND cancelled_at IS NULL "
+                          "ORDER BY id", (sid,)).fetchall()
+        if ended:
+            text += (" The other waits of that park end now: " + ", ".join(f"{x['kind']}:{x['key']}" for x in ended[:8]) +
+                     (" …" if len(ended) > 8 else "") + "; declare again in your next park any you still need.")
+        text += keep_date_tail(c, sid)
+        t, ids = now(), [w["id"] for w in rows]
+        with c:  # the row and the marks together: a cut leaves both or none
+            did, _ = delivery_insert(c, tip, text, source="wake")
+            c.execute(f"UPDATE waits SET woken_at=?, waking_at=NULL WHERE id IN ({','.join('?' * len(ids))})", [t] + ids)
+            for x in ended:
+                c.execute("UPDATE waits SET cancelled_at=? WHERE id=? AND met_at IS NULL", (t, x["id"]))
+            c.execute(f"UPDATE sessions SET parked_at=NULL, ended_at=COALESCE(ended_at, ?) WHERE session_id=? AND NOT "
+                      f"EXISTS (SELECT 1 FROM waits WHERE waits.session_id=sessions.session_id AND {free})", (t, sid))
+            event(c, sid, "wake-successor", {"to": tip, "delivery": did, "waits": ids})
+    except BaseException:
+        release_wake_lease(c, sid)
+        raise
+    log_line(f"wake {sid[:8]}: relieved; delivery {did} takes its met waits to {tip[:8]}")
+    d = c.execute("SELECT * FROM deliveries WHERE id=?", (did,)).fetchone()
+    return f"ok: {sid} -> {tip} (its last successor): {delivery_try(c, dict(d))[1]}"
+
+
 def wake(c, max_n=2, only=None, ignore_budget=False, **kw):
     """Resume parked sessions with a met wait. Returns list of result strings.
     At most resume_budget() resumes in 10 min: a met wait over the budget stays met and a later wake resumes it."""
@@ -10709,7 +10782,9 @@ def wake(c, max_n=2, only=None, ignore_budget=False, **kw):
     for w in rows:
         if only and w["session_id"] != only:
             continue
-        if not only and bus_role() == "server" and w["s_host"] == "local" and not staged_ok(w):
+        if (not only and bus_role() == "server" and w["s_host"] == "local" and not staged_ok(w)
+                and (successor(c, w["session_id"]) == w["session_id"]
+                     or successor_missing(c, successor(c, w["session_id"])) == "never")):
             laptop_waits.setdefault(w["session_id"], w)
             continue  # its transcript or repos are only on the laptop: the laptop wakes it
         by.setdefault(w["session_id"], []).append(w)
@@ -10754,6 +10829,28 @@ def wake(c, max_n=2, only=None, ignore_budget=False, **kw):
                                        ". Router: pick one, then run `agent-bus wake --session <id>`.")
                         with c:
                             c.execute("UPDATE waits SET deferred_at=? WHERE id=?", (now(), w["id"]))
+                continue
+        tip = successor(c, sid)
+        missing = successor_missing(c, tip) if tip != sid else None
+        if missing == "soon":
+            out.append(f"later: {sid[:8]}: its successor {tip[:8]} starts now")
+            continue
+        if tip != sid and not missing:  # "never": the handoff failed, so `sid` still has the work and resumes as before
+            pend, seen = fresh_pending(c, sid), False
+            if pend:  # an unfinished fresh start of `sid`: finish it when it runs, never start it again
+                n = c.execute("SELECT * FROM sessions WHERE session_id=?", (pend["new"],)).fetchone()
+                seen = fresh_seen(c, n)[0] if n else False
+                if seen is None:
+                    out.append(f"later: {sid[:8]}: not known whether the fresh session {pend['new'][:8]} runs")
+                    continue
+                if not seen:
+                    fresh_clear(c, sid, pend["new"])
+            if not seen:
+                t = c.execute("SELECT parked_at, ended_at FROM sessions WHERE session_id=?", (tip,)).fetchone()
+                line = wake_successor(c, sid, tip)
+                out.append(line)
+                if line.startswith("ok:") and sid not in held and t and (t["parked_at"] or t["ended_at"]):
+                    done += 1  # a resume takes a minute
                 continue
         budget = 0 if ignore_budget else resume_budget()
         if budget and recent_resumes(c) >= budget:
@@ -12719,16 +12816,22 @@ def router_log_add(c, channel, who, outcome, text):
 def delivery_add(c, sid, text, ref=None, wait=None, source=None, place=None, live_only=False, channel=None, kind=None,
                  sender=None):
     """Queue one message for session `sid`. Returns (row id, new); new False: (sid, ref) is queued already."""
+    with c:
+        return delivery_insert(c, sid, text, ref, wait, source, place, live_only, channel, kind, sender)
+
+
+def delivery_insert(c, sid, text, ref=None, wait=None, source=None, place=None, live_only=False, channel=None, kind=None,
+                    sender=None):
+    """delivery_add in the caller's transaction."""
     s = c.execute("SELECT host FROM sessions WHERE session_id=?", (successor(c, sid),)).fetchone()
     host = (s["host"] if s else None) or "local"
-    with c:
-        cur = c.execute("INSERT OR IGNORE INTO deliveries(session_id, host, text, ref, wait, source, created_at, place, "
-                        "live_only, channel, kind, sender_sid) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (sid, host, text, ref, wait, source, now(), place, 1 if live_only else 0,
-                         (channel or None) and channel[:80], delivery_kind(source, ref, kind), sender or None))
-        if cur.rowcount == 1:
-            return cur.lastrowid, True
-        row = c.execute("SELECT id FROM deliveries WHERE session_id=? AND ref=?", (sid, ref)).fetchone()
+    cur = c.execute("INSERT OR IGNORE INTO deliveries(session_id, host, text, ref, wait, source, created_at, place, "
+                    "live_only, channel, kind, sender_sid) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (sid, host, text, ref, wait, source, now(), place, 1 if live_only else 0,
+                     (channel or None) and channel[:80], delivery_kind(source, ref, kind), sender or None))
+    if cur.rowcount == 1:
+        return cur.lastrowid, True
+    row = c.execute("SELECT id FROM deliveries WHERE session_id=? AND ref=?", (sid, ref)).fetchone()
     return row["id"], False
 
 
@@ -12831,14 +12934,20 @@ def handoff_chain(c, sid):
 
 
 def slack_wait_took(c, sid, ref):
-    """The met wait of `sid` (or of a session it continues) that this Slack message met (match-slack), when `ref`
+    """The newest of slack_waits(), or None."""
+    return next(iter(slack_waits(c, sid, ref)), None)
+
+
+def slack_waits(c, sid, ref):
+    """The met waits of `sid` (or of a session it continues) that this Slack message met (match-slack), when `ref`
     is slack:<channel>:<ts>, or that this mail met, when `ref` is mail:<gmail message id>. The caller checks that a
     resume carries it."""
+    ref = re.sub(r"#\d+$", "", ref or "")  # retarget_delivery
     m = re.fullmatch(r"slack:([^:]+):([0-9]+\.[0-9]+)", ref or "")
     mail = re.fullmatch(r"mail:([\w-]+)", ref or "")
     if not m and not mail:
-        return None
-    chain = handoff_chain(c, sid)
+        return []
+    chain, out = handoff_chain(c, sid), []
     for w in c.execute("SELECT * FROM waits WHERE session_id IN (%s) AND met_at IS NOT NULL AND cancelled_at IS NULL "
                        "AND kind IN ('thread', 'person') ORDER BY id DESC" % ",".join("?" * len(chain)), chain):
         try:
@@ -12846,10 +12955,20 @@ def slack_wait_took(c, sid, ref):
         except ValueError:
             continue
         if mail and by.get("channel") == "mail" and str(by.get("message_id")) == mail.group(1):
-            return w
-        if m and str(by.get("ts")) == m.group(2) and str(by.get("channel")) == m.group(1):
-            return w
-    return None
+            out.append(w)
+        elif m and str(by.get("ts")) == m.group(2) and str(by.get("channel")) == m.group(1):
+            out.append(w)
+    return out
+
+
+def link_relieved_waits(c, sid, d):
+    """The waits of relieved sessions that this message met: row `d` carries it to `sid`, so no wake sends it again.
+    Not when `sid` never started: the message goes to the router, and the wait resumes the old session."""
+    ids = [w["id"] for w in slack_waits(c, sid, d["ref"]) if w["session_id"] != sid]
+    if ids and successor_missing(c, sid) != "never":
+        with c:
+            c.execute(f"UPDATE waits SET delivery_id=? WHERE id IN ({','.join('?' * len(ids))}) AND delivery_id IS NULL "
+                      "AND woken_at IS NULL", [d["id"]] + ids)
 
 
 def place_hint(host, hint):
@@ -12877,20 +12996,29 @@ def retarget_delivery(c, d):
     """Point the row at the live successor of its session (a handoff chain) and return that session id. The row's
     session_id, host and retargeted_at change in the bus, so every reader (the alarm, the pull's host filter, the
     back-off) sees the live session. 2026-12-08 audit: about 8 alarm cards were for a stale session id whose row went
-    to the successor. A row whose (session_id, ref) is taken at the successor keeps its old id (unique index)."""
+    to the successor. The successor may have a row with this ref already (unique index): with the same text, this row is
+    a duplicate (d["twin"] = that row's id, nothing changes in the bus); with another text it moves with the ref
+    `<ref>#<row id>`. It never goes to the relieved session: 2026-12-25, delivery 12758 woke one that way and a second
+    leader started."""
     sid = successor(c, d["session_id"])
     if sid == d["session_id"]:
         return sid
     s = c.execute("SELECT host FROM sessions WHERE session_id=?", (sid,)).fetchone()
     host = (s["host"] if s else None) or d.get("host") or "local"
+    ref = d.get("ref")
+    twins = c.execute("SELECT id, text FROM deliveries WHERE session_id=? AND id<>? AND (ref=? OR substr(ref, 1, ?)=?) "
+                      "ORDER BY id", (sid, d["id"], ref, len(ref) + 1, ref + "#")).fetchall() if ref else []
+    same = [t["id"] for t in twins if t["text"] == d["text"]]
+    if same:
+        d["twin"] = same[0]
+        return sid
     with c:
-        n = c.execute("UPDATE OR IGNORE deliveries SET session_id=?, host=?, retargeted_at=? WHERE id=? AND "
-                      "done_at IS NULL", (sid, host, now(), d["id"])).rowcount
+        n = c.execute("UPDATE deliveries SET session_id=?, host=?, retargeted_at=?, ref=? WHERE id=? AND done_at IS NULL",
+                      (sid, host, now(), f"{ref}#{d['id']}" if twins else ref, d["id"])).rowcount
     if n == 1:
         log_line(f"delivery {d['id']}: re-targeted {d['session_id'][:8]} -> {sid[:8]} (handoff successor)")
         d["session_id"], d["host"], d["retargeted_at"] = sid, host, now()
-        return sid
-    return d["session_id"]
+    return sid
 
 
 def close_server_session_gone(c, d, sid):
@@ -12912,6 +13040,8 @@ def _delivery_try(c, d, again=False):
         append_inbox(d["text"])
         return True, "router inbox"
     sid = retarget_delivery(c, d)
+    if d.get("twin"):
+        return True, f"duplicate of {d['twin']}: {sid[:8]} has this text with the same ref"
     s = c.execute("SELECT * FROM sessions WHERE session_id=?", (sid,)).fetchone()
     if not s:
         return True, delivery_to_router(c, d, "unknown session")
@@ -12933,10 +13063,12 @@ def _delivery_try(c, d, again=False):
     # Skip only when a resume carries the message: it had it (woken), or the session is parked and wake will resume
     # it (not deferred: 2+ parked sessions wait for that person and the router picks). Else type it as usual.
     if took and (took["woken_at"] or (s["parked_at"] and took["session_id"] == sid and not took["deferred_at"])):
+        link_relieved_waits(c, sid, d)
         return True, (f"not typed: wait {took['kind']}:{took['key']} of {took['session_id'][:8]} took this message; "
                       f"{'its resume had it' if took['woken_at'] else 'its resume will have it'}")
     if d.get("live_only") and (s["ended_at"] or s["parked_at"]):  # info that is worth a live box, not a resume
         return True, f"not delivered: {sid[:8]} is {'closed' if s['ended_at'] else 'parked'} (--if-live: no resume)"
+    link_relieved_waits(c, sid, d)
     kind, key = parse_wait(d["wait"]) if d["wait"] else ("task", f"deliver-{did}")
     w = own_wait(c, did)
     if w and w["woken_at"] and not w["cancelled_at"]:  # a resume put this row's text in its prompt
@@ -15880,6 +16012,15 @@ def need_session(args):
     return sid
 
 
+def park_sid(c, sid):
+    """The session that `park` parks: the caller when it continues `sid`, else `sid`. A new session that parks with the
+    old id of its handoff note (2026-12-14..18: three did) left its own row open and parked the closed one."""
+    if successor(c, sid) == sid:
+        return sid
+    me = session_from_pids() or os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("POLAR_SESSION_ID")
+    return me if me and me in lineage(c, sid) else sid
+
+
 def positional(args):
     out, skip = [], False
     for a in args:
@@ -16297,6 +16438,10 @@ def cli(argv):
         if nf:
             note = sys.stdin.read() if nf == "-" else open(os.path.expanduser(nf)).read()
         auto = "--auto" in args
+        own = sid if auto else park_sid(c, sid)
+        if own != sid:
+            print(f"agent-bus: {sid} was relieved; this parks your own session {own}.", file=sys.stderr)
+            sid = own
         code, msg = park(c, sid, flags_all(args, "--wait"), flag(args, "--about") or "", note, "--allow-dirty" in args,
                          polar_fn=polar_owner_ids if auto else polar_open_ids, auto=auto,
                          pane=flag(args, "--pane") if auto else None, skip_items=flag(args, "--skip-items"))
@@ -16494,7 +16639,9 @@ def cli(argv):
         wsid = flag(args, "--session")
         # An explicit `wake --session` (the router's pick for a deferred person wait) is not held by the budget:
         # the regular wake skips a deferred wait, so «later» would keep it waiting.
-        res = wake(c, int(flag(args, "--max") or 2), successor(c, wsid) if wsid else None, ignore_budget=bool(wsid))
+        # A relieved id: its own met waits go to its successor, then the successor's own.
+        res = [r for one in (dict.fromkeys((wsid, successor(c, wsid))) if wsid else (None,))
+               for r in wake(c, int(flag(args, "--max") or 2), one, ignore_budget=bool(wsid))]
         print("\n".join(res) or "nothing to wake")
     elif cmd == "flush":  # outside the client role: apply queued lines here (rollback leaves some)
         try:
