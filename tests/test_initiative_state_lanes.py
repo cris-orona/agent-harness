@@ -165,8 +165,11 @@ class StartTest(LaneBase):
         Path(self.tmp.name, 'lanes.json').write_text(json.dumps({'page': dict(LANE, start=self.START), 'plain': LANE}))
         self.spawns, self.result, self.during = [], (True, 'tmux'), None
 
-        def spawn(c, new, text, cwd, tier=None):
+        self.efforts = []
+
+        def spawn(c, new, text, cwd, tier=None, effort=''):
             self.spawns.append((new, text, tier))
+            self.efforts.append(effort)
             if self.during:
                 self.during()
             if isinstance(self.result, Exception):
@@ -207,6 +210,15 @@ class StartTest(LaneBase):
         self.assertEqual(self.pins(), [(new, 'boss')])
         self.cli('lane', 'take', 'page', '--session', new)  # the skill takes it again
         self.assertEqual(self.c.execute("SELECT COUNT(*) FROM claims WHERE kind='lane' AND released_at IS NULL").fetchone()[0], 1)
+
+    def test_a_new_holder_keeps_the_effort_of_the_last_one(self):
+        self.start('page')  # nobody before: the default of the tier
+        first = self.spawns[-1][0]
+        bus.record_effort(self.c, first, 'max')
+        self.sql('UPDATE sessions SET ended_at=? WHERE session_id=?', bus.now(), first)
+        self.start('page')
+        self.assertEqual(self.efforts, ['', 'max'])
+        self.assertEqual(bus.start_effort_flag(self.c, self.spawns[-1][0], 'build', 'max'), '--effort max ')
 
     def test_two_calls_start_one_session(self):
         inside = []

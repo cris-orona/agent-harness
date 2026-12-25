@@ -93,7 +93,7 @@ default mode. A resumed session takes this mode too, also when its mode was chan
 Reasoning effort: a new session gets the level asked for (`start-flag --effort`), else the default of its tier
 (build = high, routine = medium), else no `--effort`. The bus records it (event `effort`), and the Stop hook, `park` and
 `handoff` record the level of the last non-subagent assistant line, so `/effort` counts. A resume, handoff, fresh
-wake and move pass the recorded level. `start-flag` and `resume-flag` print it only with `--with-effort`
+wake, move and lane start (from the last holder) pass the recorded level. `start-flag` and `resume-flag` print it only with `--with-effort`
 (`--model M --effort E`), so that a launcher that expects only the model keeps working.
 
 Room on the laptop (client role): each laptop heartbeat also writes `room` in its `machines` row: free memory, memory

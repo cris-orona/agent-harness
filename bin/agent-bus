@@ -110,8 +110,8 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       wanted model, with a `ran` marker (`register --model M --ran R`). `resume-flag` prints the flag of a resume.
   Reasoning effort of a session the harness starts: the asked level, else tier build = high, routine = medium, else no
       `--effort` flag (the setting of the machine). It is recorded (event effort). The Stop hook, park and handoff
-      record the level the session really runs at, so /effort counts. A resume, a handoff, a fresh wake, a move and the
-      new session of a stuck one get the recorded level. A session with no known level gets no flag.
+      record the level the session really runs at, so /effort counts. A resume, a handoff, a fresh wake, a move, the new
+      session of a stuck one and a lane start (from the last holder) get the recorded level. A session with no known level gets no flag.
   agent-bus match-slack < inbox-lines.jsonl | due | wake [--max 2] [--session ID]
   agent-bus stage SESSION [--wait-close S]   (laptop: park and SessionEnd start it; copies the transcript and records
       whether server may resume the session itself; server wakes a staged laptop session with the laptop away)
@@ -3326,6 +3326,17 @@ def lane_release(c, name, sid):
     return 0, "ok"
 
 
+def lane_effort(c, name, new):
+    """The recorded effort of the last holder of the lane before `new` (or of its successor), or ""."""
+    for cl in c.execute("SELECT session_id FROM claims WHERE kind='lane' AND key=? AND session_id!=? "
+                        "ORDER BY rowid DESC LIMIT 5", (name, new)).fetchall():
+        for sid in (pin_successor(c, cl["session_id"], compact=False), cl["session_id"]):
+            e = recorded_effort(c, sid)
+            if e:
+                return e
+    return ""
+
+
 def lane_start(c, name, start):
     """The session that holds the lane, or a new one started from the lane's `start` {prompt, tier, pin}. Returns
     (session id or None, started, error). The row and the claim are written before the spawn, under the write lock:
@@ -3355,7 +3366,7 @@ def lane_start(c, name, start):
         event(c, new, "lane-start", {"lane": name, "tmux": starter_tmux_name(new)})
     lane_kill(name, lost)
     try:
-        ok, msg = starter_spawn(c, new, start["prompt"], cwd, start["tier"])
+        ok, msg = starter_spawn(c, new, start["prompt"], cwd, start["tier"], lane_effort(c, name, new))
     except Exception as e:  # noqa: BLE001 - a broken spawn must free the lane
         ok, msg = False, f"{type(e).__name__}: {e}"
     if not ok:
@@ -4846,7 +4857,7 @@ def starter_sleep(s):
     time.sleep(s)  # tests replace it
 
 
-def starter_spawn(c, new, text, cwd, tier=None):
+def starter_spawn(c, new, text, cwd, tier=None, effort=""):
     """The one place that starts a session for the starter: a detached tmux on server (here when this is
     server), as handoff_spawn_remote, with no Herdr tab, card or DM. Returns (ok, message). Env
     AGENT_BUS_STARTER_DRY=1: log the command and return (False, "dry run: …") with no spawn. Tests replace it."""
@@ -4857,7 +4868,7 @@ def starter_spawn(c, new, text, cwd, tier=None):
         cdir = '"$HOME/work"'
     else:
         cdir = server_start_dir(cwd)[0]
-    mflag = start_flag(c, new, text, tier) + start_effort_flag(c, new, tier)
+    mflag = start_flag(c, new, text, tier) + start_effort_flag(c, new, tier, effort)
     inner = ('env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin" POLAR_SESSION_ID=%s '
              '"$HOME/.local/bin/claude" --no-chrome --session-id %s %s%s%s') % (new, new, PERMISSION_FLAG, mflag,
                                                                                shlex.quote(text))
