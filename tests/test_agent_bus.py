@@ -11022,11 +11022,21 @@ class TimeWaitFollowupTest(BusBase):
 
     def test_park_hint_for_a_time_only_park_with_a_real_long_wait_card(self):
         self.fake_polar()
+        open(os.path.join(bus.state_dir(), 'ask-owner-waits'), 'w').close()  # the owner's rule is off: the card is back
         with mock.patch.object(bus, 'long_wait_card', self.real_long_wait_card):
             msg = self.park(['time:+20d'])
         self.assertIn('task longwait:abcdef012345', msg.replace(bus.LONGWAIT, 'longwait:'))
         self.assertIn(f'time:{self.time_key()} ends too', msg)  # the card's answer wakes the session too
         self.assertIn('agent-bus followup add --session', msg)
+
+    def test_a_park_for_a_date_asks_the_owner_nothing(self):
+        asked = []
+        with mock.patch.object(bus, 'long_wait_card', lambda *x: asked.append(x)):
+            self.park(['time:+20d'])
+        self.assertEqual(asked, [])
+        self.assertEqual([r[0] for r in self.c.execute("SELECT kind FROM waits WHERE session_id=?", (A,))], ['time'])
+        rule = json.loads(self.c.execute("SELECT data FROM events WHERE type='auto-rule'").fetchone()[0])
+        self.assertEqual((rule['rule'], rule['until']), ('date-wait', self.time_key()))
 
     def test_park_hint_past_the_limit_has_no_command(self):
         msg = self.park(['person:Ana', 'time:+70d'])

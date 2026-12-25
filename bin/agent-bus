@@ -5093,7 +5093,10 @@ def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=Fals
         event(c, sid, "park", dict({"note": note, "waits": [f"{k}:{v}" for k, v in waits], "about": about},
                                    **({"auto": True} if auto else {})))
     first = None if auto else long_time_park(waits)
-    if first:
+    if first and not asks_owner_waits():
+        with c:
+            event(c, sid, "auto-rule", {"rule": "date-wait", "until": first, "about": about})
+    elif first:
         pid = long_wait_card(about, first)
         if pid:
             with c:
@@ -5808,6 +5811,13 @@ def es_when(iso):
         return f"{dt.day} {months[dt.month - 1]}, {dt:%H:%M}"
     except Exception:
         return iso
+
+
+def asks_owner_waits():
+    """True when the owner's rule of 2026-12-24 is off: a park that waits only for a date
+    asks him nothing (the session comes back on its date), and a pure notice in a stuck box is closed without a card.
+    Off switch: the file `ask-owner-waits` in the state folder of the bus."""
+    return os.path.exists(os.path.join(state_dir(), "ask-owner-waits"))
 
 
 def long_wait_card(about, first):
@@ -15135,8 +15145,41 @@ def polar_card_choice(card):
     return d.get("status"), d.get("chosen_option")
 
 
+RELEASE_NOTICE = re.compile(r"Release desk \(info\): [\w.-]+#\d+ is in production(?: via [\w.-]+#\d+)? at "
+                            r"\d{1,2}:\d\d ?(?:Z|CST)\.?")
+
+
+def pure_notice(d):
+    """True for a delivery that only informs: release-desk lines «X is in production at …» and nothing more. The mark
+    «(info)» alone is no proof: «Polar (info)» carries the owner's own answer and «Owner step ready (info)» asks for
+    work. A row that meets a wait is never a pure notice: the session stopped for it."""
+    text = (d["text"] or "").strip()
+    return (d["source"] in ("coord-tick", "router") and not d["wait"] and bool(text)
+            and not RELEASE_NOTICE.sub("", text).strip())
+
+
+def close_notices(c, sid, ds):
+    """Close the pure notices of a stuck session, with a record of each text. Returns the rows that stay open."""
+    if asks_owner_waits():
+        return ds
+    closed = set()
+    with c:
+        for d in ds:
+            if pure_notice(d) and c.execute(
+                    "UPDATE deliveries SET done_at=?, outcome=? WHERE id=? AND done_at IS NULL AND wait IS ? "
+                    "AND (lease_at IS NULL OR lease_at<?)",  # a try that runs now may be typing it
+                    (now(), "closed: only a notice, for a stuck session (owner rule 2026-12-24)", d["id"], d["wait"],
+                     ago_s(DELIVERY_LEASE))).rowcount:
+                closed.add(d["id"])
+                event(c, sid, "auto-rule", {"rule": "stuck-notice", "delivery": d["id"], "text": clip_text(d["text"], 300)})
+    if closed:
+        log_line(f"stuck box {sid[:8]}: closed {len(closed)} notice(s) without a card")
+    return [d for d in ds if d["id"] not in closed]
+
+
 def stuck_sweep(c, limit=2):
-    """Send the stuck-box cards (server role). Returns the session ids told."""
+    """Send the stuck-box cards (server role). Returns the session ids told. Pure notices are closed first, with no
+    card (close_notices)."""
     told = []
     by = {}
     for r in c.execute("SELECT * FROM deliveries WHERE done_at IS NULL AND session_id<>'' ORDER BY id"):
@@ -15173,6 +15216,11 @@ def stuck_sweep(c, limit=2):
         if not why:
             continue
         kind, reason = why
+        ds = close_notices(c, sid, ds)
+        if not ds:
+            continue
+        if ds[0]["id"] != first["id"]:  # what is left is judged as its own queue at the next tick (age, tries, card)
+            continue
         name = clip_text(flat(s["title"] or sid[:8], 60), 60)
         shown = [l.rstrip() for l in strip_secrets(out).splitlines() if l.strip()][-STUCK_SCREEN_LINES:]
         msgs = "\n".join(f"- «{flat(strip_secrets(d['text'] or ''), 200)}»" for d in ds[:8])

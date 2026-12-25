@@ -194,6 +194,54 @@ class StuckBoxTest(Base):
         self.assertEqual(bus.stuck_sweep(self.c), [])  # same episode: no second card
         self.assertEqual(len(self.cards), 1)
 
+    NOTICE = 'Release desk (info): db#3687 is in production via db#3700 at 05:12Z.'
+
+    def notices(self, *texts, **cols):
+        """Replace the queue of A by these texts from coord-tick."""
+        with self.c:
+            self.c.execute('DELETE FROM deliveries')
+        for i, t in enumerate(texts):
+            self.add(t, 20 - i)
+        with self.c:
+            for k, v in dict({'source': 'coord-tick'}, **cols).items():
+                self.c.execute(f'UPDATE deliveries SET {k}=?', (v,))
+
+    def rules(self):
+        return [json.loads(r[0]) for r in self.c.execute("SELECT data FROM events WHERE type='auto-rule'")]
+
+    def test_pure_notices_close_with_a_record_and_no_card(self):
+        self.notices(self.NOTICE, 'Release desk (info): app#256 is in production at 10:41 CST.')
+        self.assertEqual(bus.stuck_sweep(self.c), [])
+        self.assertEqual((self.cards, self.open_rows()), ([], []))
+        self.assertEqual([r['rule'] for r in self.rules()], ['stuck-notice'] * 2)
+        self.assertEqual(self.rules()[0]['text'], self.NOTICE)
+
+    def test_a_message_beside_a_notice_still_gets_its_card(self):
+        self.notices(self.NOTICE, 'Continúa donde ibas')
+        bus.stuck_sweep(self.c)
+        self.assertEqual([r['text'] for r in self.open_rows()], ['Continúa donde ibas'])
+        self.assertEqual(bus.stuck_sweep(self.c), [A])
+        self.assertIn('Continúa donde ibas', self.cards[0][2])
+
+    def test_an_info_mark_alone_is_no_pure_notice(self):
+        for text in ('Polar (info): your request 055c38b40fa8 «Correr» → elegiste «run».',
+                     'Owner step ready (info): app#272 — Approve and set a flag. You own it.',
+                     self.NOTICE + ' Owner: check the preview.', self.NOTICE + '\nContinúa donde ibas'):
+            self.assertFalse(bus.pure_notice({'text': text, 'source': 'coord-tick', 'wait': None}), text)
+        self.assertFalse(bus.pure_notice({'text': self.NOTICE, 'source': 'coord-tick', 'wait': 'prod:db#3687'}))
+        self.assertFalse(bus.pure_notice({'text': self.NOTICE, 'source': None, 'wait': None}))  # another session wrote it
+
+    def test_a_notice_in_a_running_try_stays(self):
+        self.notices(self.NOTICE, lease_at=bus.now())
+        bus.stuck_sweep(self.c)
+        self.assertEqual(len(self.open_rows()), 1)
+
+    def test_the_off_switch_brings_the_notice_card_back(self):
+        self.notices(self.NOTICE)
+        open(os.path.join(bus.state_dir(), 'ask-owner-waits'), 'w').close()
+        self.assertEqual(bus.stuck_sweep(self.c), [A])
+        self.assertEqual(len(self.open_rows()), 1)
+
     KEY = 'agent-bus:stuck:' + A[:8]
 
     def phone(self):
