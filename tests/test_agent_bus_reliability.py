@@ -753,6 +753,15 @@ class LeaderNoticeTest(Base):
         row, = self.told()
         self.assertIn('en tu laptop', row['text'])
 
+    def test_a_session_at_the_switch_to_opus_menu_is_told_with_its_reason_and_gets_no_key(self):
+        menu = ("  You've reached your Fable limit\n  ❯ Switch to Opus 5.5 and continue\n    Continue with Fable 5.2\n"
+                "  Enter to confirm · Esc to cancel\n")
+        with mock.patch.object(bus, 'press_key', side_effect=AssertionError('a key')):
+            for m in (0, 6, 30):
+                self.watch(m, menu)
+        row, = self.told()
+        self.assertIn('se agotó su modelo', row['text'])
+
     def test_the_leader_is_not_told_about_itself(self):
         with mock.patch.object(bus, 'server_screens', lambda: {'task-lead': PERMISSION}):
             rang = [bus.stuck_watch(self.c, self.t + m * 60) for m in (0, 6)]

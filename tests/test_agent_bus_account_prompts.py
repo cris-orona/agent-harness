@@ -324,16 +324,13 @@ class OldLimitSweepTest(T.DeliverBase):
                          [{'place': 'task-wa', 'key': 'escape', 'sweep': 'refused-restart'}])
         self.assertEqual(self.events('model-switched'), [])
 
-    def test_the_enter_on_switch_to_opus_on_the_exit_path_writes_model_switched(self):
+    def test_the_exit_path_presses_no_key_on_switch_to_opus(self):
         self.add_event('refused', {'error': 'old_account_limit', 'tmux': ''}, at=bus.ago_s(100))
         self.screens['task-wa'] = T.MODEL_LIMIT_MENU  # a real menu screen, the cursor on «Switch to Opus»
         self.rc_tmux = 5
         bus.refused_restart_sweep(self.c)
-        self.assertEqual(self.keys, ['Enter'])
-        self.assertEqual(self.events('limit-menu-closed'),
-                         [{'place': 'task-wa', 'key': 'opus', 'sweep': 'refused-restart'}])
-        self.assertEqual(self.events('model-switched'),
-                         [{'place': 'task-wa', 'to': 'opus', 'sweep': 'refused-restart'}])
+        self.assertEqual(self.keys, [])
+        self.assertEqual(self.events('limit-menu-closed'), [])
 
     def test_no_key_on_the_exit_path_writes_no_limit_menu_closed(self):
         self.add_event('refused', {'error': 'old_account_limit', 'tmux': ''}, at=bus.ago_s(100))
@@ -969,17 +966,6 @@ class SweepLogTest(T.DeliverBase):
         self.assertEqual([(e['sweep'], e['session'], e['name'], e['key']) for e in got],
                          [('delivery', A[:8], 'task-wa', 'escape')])
 
-    def test_the_delivery_path_logs_the_model_switch_to_opus(self):
-        self.rc_tmux = 5
-        self.screens['task-wa'] = T.MODEL_LIMIT_MENU
-        self.assertIn('Enter chose', self.saved['deliver'](self.c, A, 'continue'))
-        ev = {r['type']: json.loads(r['data']) for r in self.c.execute(
-            "SELECT type, data FROM events WHERE session_id=? AND type IN ('limit-menu-closed','model-switched')", (A,))}
-        self.assertEqual(sorted(ev), ['limit-menu-closed', 'model-switched'])
-        self.assertEqual(ev['model-switched']['to'], 'opus')
-        self.assertEqual(ev['model-switched']['place'], 'task-wa')
-        self.assertEqual(ev['model-switched']['delivery'], ev['limit-menu-closed']['delivery'])
-
     def test_an_escape_on_the_delivery_path_logs_no_model_switch(self):
         self.rc_tmux = 5
         self.screens['task-wa'] = T.LIMIT_MENU
@@ -1033,7 +1019,6 @@ class SweepLogTest(T.DeliverBase):
         def boom(c, *a):
             raise RuntimeError('boom ' + 'x' * 300)
         with mock.patch.object(bus, 'old_limit_sweep', boom), \
-                mock.patch.object(bus, 'model_limit_sweep', lambda c: []), \
                 mock.patch.object(bus, 'refused_restart_sweep', lambda c, host=bus.SERVER_LABEL: []):
             with mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'server'}):
                 bus.pull(self.c)

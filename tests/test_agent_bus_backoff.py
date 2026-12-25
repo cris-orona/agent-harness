@@ -119,8 +119,7 @@ MODEL = ("  Continue the task.\n  You've reached your Fable limit\n  You've used
 
 
 class LimitMenuStrictTest(MenuTest):
-    """Escape on «What do you want to do?» and Enter on «Switch to Opus» only for the menu at the bottom of the
-    screen (second review of 639b188): the same strict rule as the Chrome menu."""
+    """Escape on «What do you want to do?» only for the menu at the bottom of the screen; never a key on «Switch to Opus» (second review of 639b188): the same strict rule as the Chrome menu."""
 
     def no_key(self, out, *later):
         self.keys.clear()
@@ -131,8 +130,8 @@ class LimitMenuStrictTest(MenuTest):
         self.assertEqual(self.answer(LIMIT), 'escape')
         self.assertEqual(self.keys, ['Escape'])
         self.keys.clear()
-        self.assertEqual(self.answer(MODEL), 'opus')
-        self.assertEqual(self.keys, ['Enter'])
+        self.assertEqual(self.answer(MODEL), 'model')  # the cursor is on «Switch to Opus»: no key
+        self.assertEqual(self.keys, [])
         # capture-pane -p has no status bar: any line after the hint, a tmux-bar look-alike too, is not the menu
         self.assertFalse(bus.limit_menu(LIMIT + '[task-wa:0.0] 0:claude*  "server" 10:02 30-Nov-26\n'))
 

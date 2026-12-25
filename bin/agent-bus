@@ -6865,8 +6865,6 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
         if key:  # «Stop and wait for limit to reset»: Escape closed it; look again
             with c:
                 event(c, sid, "limit-menu-closed", {"place": name, "key": key, "wake": True})
-                if key == "opus":  # the same event as model_limit_sweep writes for the same key
-                    event(c, sid, "model-switched", {"place": name, "to": "opus", "wake": True})
             time.sleep(poll)
             continue
         if question_kind(out):
@@ -6909,8 +6907,6 @@ def wake_remote(c, sid, s, wait_rows, ready_timeout=60, poll=2, note=""):
         if key:  # the «Stop and wait» menu came up after the ready look: Escape closed it; type once more
             with c:
                 event(c, sid, "limit-menu-closed", {"place": name, "key": key, "wake": True})
-                if key == "opus":  # the same event as model_limit_sweep writes for the same key
-                    event(c, sid, "model-switched", {"place": name, "to": "opus", "wake": True})
             time.sleep(poll)
             rc = deliver_tmux(name, text)  # the note is in it already
     if rc not in (0, 4, 7) and ssh(f"{SERVER_TMUX} has-session -t '={name}' 2>/dev/null")[0] != 0:
@@ -8508,11 +8504,10 @@ def background_exit_cursor(out):
 
 # «You've reached your Fable limit» (weekly limit of one model) opens another menu: «❯ Switch to Opus 5.5 and continue»
 # / «Continue with Fable 5.2» (usage credits: money). On 2026-11-24 five sessions sat at it for hours, and the owner
-# only saw it in a terminal. Since the owner's rule of 2026-11-24 (see SWITCH_TO_OPUS) the bus presses Enter when the
-# cursor is on «Switch to Opus»; the text below is the earlier rule, kept for any other cursor row.
-# The choice of model is the owner's (no key at a Claude question, 3f1fff7): the bus
-# presses no key here, and the owner gets one Polar card at once. Polar tasks and bus resumes start on Opus since
-# 2026-11-24, so this menu should be rare. Screen of Claude Code 2.1.331, read on server.
+# only saw it in a terminal. From 2026-11-24 to 2026-12-24 the bus pressed Enter on «Switch to Opus». The owner ended
+# that on 2026-12-24 (no automatic change to Opus): the bus presses no key at this menu, on any row, on any machine.
+# A message waits in the queue, the owner gets one Polar card, and stuck_watch tells the leader. Polar tasks and bus
+# resumes start on Opus since 2026-11-24, so this menu should be rare. Screen of Claude Code 2.1.331, read on server.
 MODEL_LIMIT_TITLE = re.compile(r"You've reached your [\w .-]{1,30} limit")
 
 
@@ -8574,12 +8569,6 @@ def model_limit_cursor(out):
     return next((label for cur, label in rows if cur), None) if rows else None
 
 
-# Owner, 2026-11-24: «make the switch automatically to opus when fable is at 100%». So at the model limit menu the
-# bus presses Enter only when the cursor row is «Switch to Opus … and continue» (no cost). Any other cursor row
-# («Continue with Fable» uses paid credits, or a menu the bus does not know) gets no key and one card.
-SWITCH_TO_OPUS = re.compile(r"^(?:\d+\.\s*)?Switch to Opus\b.*\bcontinue\b", re.I)
-
-
 CHROME_MENU_TITLE = "Claude in Chrome extension detected"
 CHROME_KEEP_OFF = "No, keep browser tools off"
 CHROME_USE_BROWSER = "Yes, use my browser"
@@ -8632,10 +8621,10 @@ def chrome_menu_cursor(out):
 
 def answer_limit_screen(host, place, out=None, ctx=None):
     """«What do you want to do? ❯ 1. Stop and wait…» holds this place: press Escape (no option is chosen). The
-    «You've reached your … limit» menu with the cursor on «Switch to Opus … and continue»: press Enter. The «Claude in
-    Chrome extension detected» menu at the bottom of the screen with the cursor on «No, keep browser tools off»
-    (chrome_menu_cursor): press Enter. Returns "escape", "opus", "model" (another model limit menu, or Enter failed:
-    no key, the owner chooses), "chrome" or "".
+    «You've reached your … limit» menu (Switch to Opus / Continue with Fable): never a key, also on «Switch to Opus»
+    (owner, 2026-12-24). The «Claude in Chrome extension detected» menu at the bottom of the screen with the cursor on
+    «No, keep browser tools off» (chrome_menu_cursor): press Enter. Returns "escape", "model" (the model limit menu: no
+    key, the owner chooses), "chrome" or "".
     Every key goes only after a second capture of the screen, just before the key, gives the same match
     (same_screen_menu); a screen that changed in between gets no key (review 2026-12-03).
     `ctx` ({sweep, sid, name}): who asks. Every key that goes out gets one line in limit-sweeps.jsonl."""
@@ -8659,15 +8648,7 @@ def answer_limit_screen(host, place, out=None, ctx=None):
             keyed("escape", "limit")
             return "escape"
         return ""
-    row = model_limit_cursor(out)
-    if row is not None:
-        if (SWITCH_TO_OPUS.search(row) and same_screen_menu(host, place, model_limit_cursor, row)
-                and press_key(host, place, "Enter")):
-            log_line(f"{place}: model limit menu; Enter on «{row}»")
-            keyed("enter", "model-limit")
-            return "opus"
-        return "model"
-    return ""
+    return "model" if model_limit_menu(out) else ""
 
 
 def same_screen_menu(host, place, reader, want):
@@ -8679,31 +8660,10 @@ def same_screen_menu(host, place, reader, want):
         return False
 
 
-def model_limit_sweep(c):
-    """Server: every tmux session whose screen shows the model limit menu with the cursor on «Switch to Opus»
-    gets Enter, also when no message waits for it (a running Fable session that reached the limit mid-task). One
-    ssh call finds the screens; a screen that only quotes the title is not a menu (model_limit_menu). Returns the
-    names switched."""
-    rc, out = ssh(f"for s in $({SERVER_TMUX} list-sessions -F '#S' 2>/dev/null); do "
-                  f"{SERVER_TMUX} capture-pane -p -t \"=$s:\" 2>/dev/null | grep -qF 'reached your' && echo \"$s\"; "
-                  f"done; true")
-    done = []
-    for name in (out or "").split() if rc == 0 else []:
-        sid = name[len("task-w"):] if name.startswith("task-w") else ""
-        if answer_limit_screen(SERVER_LABEL, name, ctx={"sweep": "model-limit", "sid": sid, "name": name}) == "opus":
-            done.append(name)
-            row = c.execute("SELECT session_id FROM sessions WHERE session_id LIKE ? LIMIT 1",
-                            (sid + "%",)).fetchone() if len(sid) >= 8 else None
-            with c:
-                event(c, row["session_id"] if row else "", "model-switched", {"place": name, "to": "opus"})
-    return done
-
-
 # A session that stopped at the limit of an account that is no longer the live one (2026-12-04: four server task
 # sessions sat 3 days at «You've hit your weekly limit» of «alpha»; on 12-05 the live account became «beta»).
-# Nothing told the bus: claude-account watch drops a session that is not live. model_limit_sweep sees only
-# «reached your». old_limit_sweep reads the same screens for «hit your … limit» and, for a session that sits idle
-# there with an old login, inserts the same `refused` event that claude-account sends (hook, StopFailure
+# Nothing told the bus: claude-account watch drops a session that is not live. old_limit_sweep reads the
+# screens for «hit your … limit» and, for a session that sits idle there with an old login, inserts the same `refused` event that claude-account sends (hook, StopFailure
 # old_account_limit). refused_restart_sweep then does the rest. Laptop sessions: laptop_old_limit_sweep reads their
 # Herdr panes in the same way (2026-12-07; until then they had only the continue prompt of claude-account, which
 # types into the old process and types nothing at the limit menu).
@@ -8770,7 +8730,7 @@ def old_limit_view(out):
 def old_limit_sweep(c):
     """server: a session that stopped at a usage limit of an old login gets a `refused` event, so that
     refused_restart_sweep restarts it. Only when the live account is known, not blocked, and a switch happened.
-    One ssh call finds the tmux sessions whose screen has «hit your … limit» (grep, as model_limit_sweep). Then, for
+    One ssh call finds the tmux sessions whose screen has «hit your … limit» (grep). Then, for
     each (at most OLD_LIMIT_PER_PULL acted on per pull):
     a bus row that is live, a process that started BEFORE the switch (else the live account is at its limit: the
     router's job) and no `refused` event that refused_restart_sweep can still act on. Then:
@@ -9447,8 +9407,6 @@ def refused_restart_sweep(c, host=SERVER_LABEL):
             slog("menu-held", sid, "a limit menu held the place after /exit", place=place, menu=key)
             with c:  # the exit-menu event (refused-exit-menu) is for another menu: this key had no event
                 event(c, sid, "limit-menu-closed", {"place": place, "key": key, "sweep": "refused-restart"})
-                if key == "opus":  # the same event as model_limit_sweep writes for the same key
-                    event(c, sid, "model-switched", {"place": place, "to": "opus", "sweep": "refused-restart"})
         else:
             log_change(f"refused-exit:{sid}", f"{sid[:8]} refused ({place}): /exit not typed (herdr-deliver {rc})")
             slog("skip", sid, f"/exit not typed (herdr-deliver {rc})", once=True, place=place, rc=rc)
@@ -9479,7 +9437,7 @@ def tell_model_limit(c, sid, about, place, host=SERVER_LABEL):
     """One Polar card for a session at «You've reached your … limit» (card_once gives the result). No key."""
     where = attach_line(place) if host == SERVER_LABEL else "- Dónde: en la pestaña de esa sesión."
     body = ("La sesión llegó al límite semanal de su modelo y Claude pregunta qué hacer. El bus no elige: es tu "
-            "decisión.\n\n" + where + "\n- Sin costo: «Switch to Opus … and continue»; presiona Enter si el cursor "
+            "decisión.\n\n" + where + "\n- Sin costo: «Switch to Opus … and continue» (la sesión cambia de modelo); presiona Enter si el cursor "
             "está ahí.\n- «Continue with Fable» usa créditos pagados.\n- Los mensajes en espera entran solos después.\n")
     return card_once(c, sid, "model-limit-card", lambda: polar_wake_card(
         "Una sesión llegó al límite de su modelo", f"{clip_text(about, 120)}: espera que elijas modelo.",
@@ -13153,7 +13111,7 @@ def _delivery_try(c, d, again=False):
     # 5 (or any other code): no Claude Code input box on screen. A menu or a question goes away; a gone place does not.
     alive = place_alive(host, place)
     key = (answer_limit_screen(host, place, ctx={"sweep": "delivery", "sid": sid, "name": s["tmux"] or s["title"] or place})
-           if alive and not (d["ref"] or "").startswith(LEADER_NOTICE_REFS) else "")  # a notice changes no model
+           if alive and not (d["ref"] or "").startswith(LEADER_NOTICE_REFS) else "")  # a notice presses no key
     if alive and not key:
         cancel_exit_menu(c, sid, host, place, did)  # Escape once; the code below runs as before
     if key == "model":
@@ -13163,10 +13121,7 @@ def _delivery_try(c, d, again=False):
     if key:
         with c:
             event(c, sid, "limit-menu-closed", {"delivery": did, "place": place, "key": key})
-            if key == "opus":  # the same event as model_limit_sweep writes for the same key
-                event(c, sid, "model-switched", {"place": place, "to": "opus", "delivery": did})
-        what = ("Enter chose «Switch to Opus»" if key == "opus" else
-                "Enter chose «No, keep browser tools off»" if key == "chrome" else "Escape closed it (no option chosen)")
+        what = ("Enter chose «No, keep browser tools off»" if key == "chrome" else "Escape closed it (no option chosen)")
         return False, f"queued {did}: a menu held {place}; {what}; next try soon"
     if alive:
         kind, card = question_here(c, sid, host, place, s["title"] or sid[:8])
@@ -13648,12 +13603,6 @@ def pull(c, max_n=5, budget=60.0):
     except Exception as e:
         log_line(f"delivery backoff prune: {e}")
     if role == "server":
-        try:
-            for name in model_limit_sweep(c):
-                out.append(f"{name}: model limit menu; switched to Opus")
-        except Exception as e:
-            log_line(f"model limit sweep: {e}")
-            sweep_error("model-limit", e)
         try:
             out.extend(old_limit_sweep(c))
         except BusOffline:
@@ -14500,6 +14449,7 @@ DIALOG_TOOL = {x.lower(): x for x in ("Bash command", "Tool use", "Fetch", "Edit
                                       "Read file")}  # the known titles of a permission dialog
 SUBAGENT_ASKS = re.compile(r" · from the [\w.: -]+ agent$")  # after the title, when a subagent asks: the rest goes on
 SUBAGENT_WORDS = "un subagente"
+MODEL_LIMIT_WORDS = "se agotó su modelo y pregunta si sigue con otro"
 
 
 def dialog_words(own):
@@ -14509,6 +14459,8 @@ def dialog_words(own):
     or a numbered list, so text goes out only under a known title or in a question of Claude («☐»); in doubt, none.
     The options are left out: the phone cannot press them."""
     lines = [l for l in strip_secrets(own).splitlines() if l.strip("─╭╮╰╯ ")]
+    if len(lines) > 1 and all(MODEL_LIMIT_ROW.match(l) for l in lines[-2:]):
+        return MODEL_LIMIT_WORDS, ""
     first = max((i for i, l in enumerate(lines) if (m := MENU_ROW.match(l)) and int(m.group(2)) == 1), default=len(lines))
     ask = lines[:first]  # the options are the last list: an earlier one is part of the command
     if not ask:

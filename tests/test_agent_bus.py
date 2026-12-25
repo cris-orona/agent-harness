@@ -2151,8 +2151,8 @@ MODEL_LIMIT_FABLE_CURSOR = MODEL_LIMIT_MENU.replace('  ❯ Switch to Opus 5.5 an
 
 
 class ModelLimitMenuTest(DeliverBase):
-    """«You've reached your Fable limit»: the cursor on «Switch to Opus … and continue» gets Enter (owner, 2026-11-24).
-    Any other cursor row gets no key and one card."""
+    """«You've reached your Fable limit»: no key, on any cursor row and on any machine (owner, 2026-12-24: no automatic
+    change to Opus). The message waits and the owner gets one card."""
     PATCHED = DeliverBase.PATCHED + ('place_screen', 'polar_wake_card')
 
     def setUp(self):
@@ -2179,16 +2179,21 @@ class ModelLimitMenuTest(DeliverBase):
         self.rc_tmux = 5
         self.assertIn('Escape closed it', bus.deliver(self.c, A, 'continue'))
 
-    def test_a_server_delivery_presses_enter_on_switch_to_opus(self):
-        self.set_session(host='server', tmux='task-wx', title='Caso Ejemplo')
-        bus.place_screen = lambda host, place: MODEL_LIMIT_MENU
-        self.rc_tmux = 5
-        out = bus.deliver(self.c, A, 'continue')
-        self.assertIn('Enter chose «Switch to Opus»', out)
-        sent = [c for c in self.ssh_calls if 'send-keys' in c]
-        self.assertEqual(len(sent), 1)
-        self.assertTrue(sent[0].endswith(' Enter') and 'task-wx' in sent[0], sent[0])
-        self.assertEqual(self.cards, [])
+    def test_no_delivery_switches_to_opus_on_any_machine(self):
+        """The cursor is on «Switch to Opus»: no key goes and the row stays open."""
+        herdr = bus.herdr
+        for host, place in (('server', {'tmux': 'task-wx'}), ('local', {'tmux': '', 'pane': 'w4:p1'})):
+            with self.subTest(host=host):
+                self.set_session(host=host, title='Caso Ejemplo', **place)
+                keys, before = [], len(self.ssh_calls)
+                bus.herdr = lambda *a, timeout=15: keys.append(a) or '{}' if a[:2] == ('pane', 'send-keys') else herdr(*a)
+                bus.place_screen = lambda host, place: MODEL_LIMIT_MENU
+                self.rc = self.rc_tmux = 5
+                self.assertIn('no key', bus.deliver(self.c, A, 'continue ' + host))
+                bus.pull(self.c)
+                self.assertEqual(keys + [c for c in self.ssh_calls[before:] if 'send-keys' in c], [])
+                row = self.c.execute('SELECT * FROM deliveries ORDER BY rowid DESC LIMIT 1').fetchone()
+                self.assertIsNone(row['done_at'])
 
     def test_the_cursor_on_continue_with_fable_gets_no_key_and_one_card(self):
         self.set_session(host='server', tmux='task-wx', title='Caso Ejemplo')
@@ -2202,17 +2207,15 @@ class ModelLimitMenuTest(DeliverBase):
         self.assertIn('tmux attach -t task-wx', self.cards[0][1])
         self.assertTrue(bus.wake_held(self.c, A))
 
-    def test_sweep_switches_a_session_with_no_message_waiting(self):
-        bus.place_screen = lambda host, place: MODEL_LIMIT_MENU if place == 'task-wabc12345' else MODEL_LIMIT_FABLE_CURSOR
+    def test_the_pull_presses_no_key_when_no_message_waits(self):
+        self.set_session(host='server', tmux='task-wx')
+        bus.place_screen = lambda host, place: MODEL_LIMIT_MENU
         def ssh(cmd, timeout=40):
             self.ssh_calls.append(cmd)
-            return (0, 'task-wabc12345\nother\n') if 'list-sessions' in cmd else (0, '')
+            return (0, 'task-wx\n') if 'list-sessions' in cmd else (0, '')
         bus.ssh = ssh
-        self.assertEqual(bus.model_limit_sweep(self.c), ['task-wabc12345'])
-        sent = [c for c in self.ssh_calls if 'send-keys' in c]
-        self.assertEqual(len(sent), 1)
-        self.assertIn('task-wabc12345', sent[0])
-        self.assertEqual(self.c.execute("SELECT count(*) FROM events WHERE type='model-switched'").fetchone()[0], 1)
+        bus.pull(self.c)
+        self.assertEqual([c for c in self.ssh_calls if 'send-keys' in c], [])
 
 
 class OpenModelTest(unittest.TestCase):
@@ -2274,16 +2277,6 @@ class WakeRemoteLimitTest(DeliverBase):
         return {r['type']: json.loads(r['data']) for r in self.c.execute(
             "SELECT type, data FROM events WHERE session_id=? AND type IN ('limit-menu-closed','model-switched')", (A,))}
 
-    def test_start_loop_logs_model_switched_for_opus_with_wake_true(self):
-        screens = [MODEL_LIMIT_MENU, MODEL_LIMIT_MENU, LIMIT_MENU_GONE]
-        bus.place_screen = lambda host, place: screens.pop(0) if len(screens) > 1 else screens[0]
-        bus.wake_remote(self.c, A, self.s, self.w, poll=0)
-        ev = self.wake_events()
-        self.assertEqual(sorted(ev), ['limit-menu-closed', 'model-switched'])
-        self.assertEqual(ev['model-switched']['to'], 'opus')
-        self.assertIs(ev['model-switched']['wake'], True)
-        self.assertEqual(ev['model-switched']['place'], ev['limit-menu-closed']['place'])
-
     def test_start_loop_escape_logs_no_model_switched(self):
         screens = [LIMIT_MENU, LIMIT_MENU, LIMIT_MENU_GONE]
         bus.place_screen = lambda host, place: screens.pop(0) if len(screens) > 1 else screens[0]
@@ -2300,12 +2293,10 @@ class WakeRemoteLimitTest(DeliverBase):
         bus.wake_remote(self.c, A, self.s, self.w, poll=0)
         bus.deliver_tmux = orig
 
-    def test_deliver_block_logs_model_switched_for_opus_with_wake_true(self):
+    def test_model_menu_after_typing_on_wake_gets_no_key(self):
         self.after_deliver_menu(MODEL_LIMIT_MENU)
-        ev = self.wake_events()
-        self.assertEqual(sorted(ev), ['limit-menu-closed', 'model-switched'])
-        self.assertEqual(ev['model-switched']['to'], 'opus')
-        self.assertIs(ev['model-switched']['wake'], True)
+        self.assertEqual(self.wake_events(), {})
+        self.assertEqual([c for c in self.ssh_calls if 'send-keys' in c], [])
 
     def test_deliver_block_escape_logs_no_model_switched(self):
         self.after_deliver_menu(LIMIT_MENU)
@@ -2333,18 +2324,8 @@ class WakeRemoteLimitTest(DeliverBase):
                 self.assertTrue(inner.endswith(f'claude" --no-chrome --resume {A} --permission-mode auto{tail}'), inner)
                 self.assertEqual(inner.count('--permission-mode auto'), 1)
 
-    def test_model_menu_on_wake_gets_enter_on_opus_then_text_goes(self):
-        screens = [MODEL_LIMIT_MENU, MODEL_LIMIT_MENU, LIMIT_MENU_GONE]  # the look, the second look before the key, then gone
-        bus.place_screen = lambda host, place: screens.pop(0) if len(screens) > 1 else screens[0]
-        ok, line = bus.wake_remote(self.c, A, self.s, self.w, poll=0)
-        self.assertTrue(ok, line)
-        sent = [c for c in self.ssh_calls if 'send-keys' in c]
-        self.assertEqual(len(sent), 1)
-        self.assertTrue(sent[0].endswith(' Enter'))
-        self.assertEqual(self.cards, [])
-
-    def test_model_menu_on_fable_row_on_wake_is_a_card_and_no_key(self):
-        bus.place_screen = lambda host, place: MODEL_LIMIT_FABLE_CURSOR
+    def test_model_menu_on_wake_is_a_card_and_no_key(self):
+        bus.place_screen = lambda host, place: MODEL_LIMIT_MENU
         ok, line = bus.wake_remote(self.c, A, self.s, self.w, poll=0)
         self.assertFalse(ok)
         self.assertIn('model limit menu; the owner has a card', line)
