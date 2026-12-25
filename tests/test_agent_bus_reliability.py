@@ -331,6 +331,25 @@ class StuckBoxTest(Base):
         self.assertEqual(self.far_watch(30), [])
         self.assertEqual(phone.rang, [])
 
+    def test_a_dialog_ends_when_herdr_quits_and_opens_again_with_it(self):
+        phone = self.on_laptop()
+        gone = os.path.join(self.tmp.name, 'laptop-herdr-gone')
+        self.laptop(PERMISSION)
+        self.assertEqual(self.laptop(None), [])
+        self.assertEqual(self.laptop(PERMISSION), [])               # it answers again: the count starts anew
+        self.assertFalse(os.path.exists(gone))
+        self.assertEqual(self.laptop(None), [])
+        old = bus.time.time() - (bus.HERDR_GONE_MIN + 1) * 60
+        Path(gone).write_text(str(old))
+        os.utime(gone, (old, old))
+        self.assertEqual(self.laptop(None), [])                     # the laptop slept between two looks
+        Path(gone).write_text(str(old))
+        self.assertEqual(self.laptop(None), [A])
+        self.assertEqual(self.laptop(None), [])
+        self.assertEqual([self.far_watch(m) for m in (6, 400)], [[], []])
+        self.assertEqual(phone.rang, [])
+        self.assertEqual(self.laptop(PERMISSION), [A])              # Herdr is back, and the dialog is still there
+
     def test_a_laptop_draft_or_a_pane_that_works_writes_nothing(self):
         self.on_laptop()
         self.assertEqual(self.laptop(DRAFT), [])

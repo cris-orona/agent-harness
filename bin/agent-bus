@@ -7574,6 +7574,49 @@ def git_clean_pushed(d):
 LOOSE_WHY = "in no git repo and would stay behind"
 
 
+def cleared_before(c, sid):
+    """The ids that the same conversation row had before `sid`, newest first: each /clear gives a new id and a new
+    transcript. A /compact is skipped: its `cleared-from` can name another session of that place."""
+    def data(of, kind):
+        return [json.loads(e["data"] or "{}") for e in c.execute(
+            "SELECT data FROM events WHERE session_id=? AND type=? ORDER BY at DESC", (of, kind)).fetchall()]
+
+    out = []
+    while len(out) < 50:
+        old = next((o for o in (d.get("from") for d in data(sid, "cleared-from")) if o and o not in out and any(
+            d.get("to") == sid and d.get("source") == "clear" for d in data(o, "cleared-into"))), None)
+        if not old:
+            break
+        out.append(old)
+        sid = old
+    return out
+
+
+def loose_why(cwd, sid):
+    """Why the loose files of ~/LOOSE_ROOT keep session `sid` in `cwd` on the laptop, or ""."""
+    loose = loose_personal(sid)
+    if loose:
+        return f"it used {loose}, which is {LOOSE_WHY}"
+    loose = loose_changed(sid)
+    if loose:
+        return f"{loose} changed after it started, which is {LOOSE_WHY}"
+    if os.path.realpath(cwd) == os.path.realpath(os.path.expanduser(f"~/{LOOSE_ROOT}")):
+        loose = changed_personal(sid)
+        if loose:
+            return f"it runs in ~/{LOOSE_ROOT} and {loose} changed after it started, which is {LOOSE_WHY}"
+    return ""
+
+
+def move_checks_all(c, cwd, sid, **kw):
+    """move_checks, and the loose files that the session used before a /clear: they stay behind too."""
+    plan, repos, why = move_checks(cwd, sid, **kw)
+    for old in cleared_before(c, sid) if plan else []:
+        loose = loose_why(plan["cwd"], old)
+        if loose:
+            return None, None, "before its /clear, " + loose
+    return plan, repos, why
+
+
 def move_checks(cwd, hist_sid, snap=False, browser=True):
     """(plan, repos, None) when a laptop session in `cwd` whose history is `hist_sid` may continue on server,
     else (None, None, reason). Reads the laptop disk (repos, transcript). snap: see move_plan. browser=False: a
@@ -7584,16 +7627,9 @@ def move_checks(cwd, hist_sid, snap=False, browser=True):
     tied = laptop_only_use(hist_sid) if browser else transcript_scan(hist_sid)["tied"]
     if tied:
         return None, None, tied
-    loose = loose_personal(hist_sid)
+    loose = loose_why(plan["cwd"], hist_sid)
     if loose:
-        return None, None, f"it used {loose}, which is {LOOSE_WHY}"
-    loose = loose_changed(hist_sid)
-    if loose:
-        return None, None, f"{loose} changed after it started, which is {LOOSE_WHY}"
-    if os.path.realpath(plan["cwd"]) == os.path.realpath(os.path.expanduser(f"~/{LOOSE_ROOT}")):
-        loose = changed_personal(hist_sid)
-        if loose:
-            return None, None, f"it runs in ~/{LOOSE_ROOT} and {loose} changed after it started, which is {LOOSE_WHY}"
+        return None, None, loose
     repos = [plan] if plan["top"] else []
     own = used_repo_dirs(hist_sid)
     # A repo that only a subagent used moves only for its work: a clean and pushed one was read, or is on the remote
@@ -7761,7 +7797,7 @@ def _stage_session(c, sid, wait_close, poll, live=False):
     # A hook line flushed late carries the time it fired (before now), so only later activity voids the stage.
     t = now()
     st = {"at": t, "seen": max(t, s["last_seen"] or "")}
-    plan, repos, why = move_checks(s["cwd"], sid, snap=True, browser=False)
+    plan, repos, why = move_checks_all(c, s["cwd"], sid, snap=True, browser=False)
     until, tie = browser_tie(sid) if plan else (0, "")  # a recent browser call: the stage is ok, for use after `until`
     for i, r in enumerate(repos or [] if plan else []):
         if r.get("local"):  # dirty or not pushed: a snapshot moves it (no push to GitHub)
@@ -8001,7 +8037,7 @@ def move_to_server(c, sid, s, transcript=True, history_sid=None):
         return False, "not a laptop session"
     if transcript and sid in live_agent_sessions():
         return False, "the session runs now"
-    plan, repos, why = move_checks(s["cwd"], history_sid or sid)
+    plan, repos, why = move_checks_all(c, s["cwd"], history_sid or sid)
     if not plan:
         return False, why
     ok, why = prepare_repos(repos, live=live_server_dirs(c, sid))
@@ -12098,7 +12134,7 @@ def move_all(c, sids=None, dry=False, me=None):
     for sid in todo:
         title = clip_text(rows[sid]["title"] or "", 40)
         if dry:  # the same checks as a stage (move_checks reads only), with no copy and no takeover
-            plan, _, why = move_checks(rows[sid]["cwd"], sid, snap=True)
+            plan, _, why = move_checks_all(c, rows[sid]["cwd"], sid, snap=True)
             if not plan:
                 fix = move_fix(why)
             out.append((sid[:8], title, "would stage and move" + (" (this session, last)" if sid == me else "")
@@ -12351,7 +12387,7 @@ def overload_candidates(c, me=None):
             continue  # not open in a laptop tab
         why = overload_skip(s, agents[sid], procs.get(sid), me, float(failed.get(sid) or 0))
         if not why:
-            plan, _, no = move_checks(s["cwd"], sid, snap=True)
+            plan, _, no = move_checks_all(c, s["cwd"], sid, snap=True)
             why = "" if plan else no or "it cannot move"
         if why:
             lines.append(f"skip {sid[:8]} «{clip_text(s['title'] or '', 40)}»: {why}")
@@ -14136,6 +14172,7 @@ def _alarm_deliver_now(c, sid, card):
 # A known Claude Code prompt (trust, start question, model limit menu) keeps its own card: the sweep skips it.
 STUCK_MIN = 10
 DIALOG_MIN = 5  # a dialog (a permission, a question) rings the phone after this many minutes
+HERDR_GONE_MIN = 15  # Herdr does not answer for this long: it quit, and its dialogs with it
 LAPTOP_STALE_MIN = 40  # a dialog of a laptop that is away rings only until this age
 STUCK_WAIT_H = 6
 STUCK_SCREEN_LINES = 15
@@ -14353,9 +14390,29 @@ def laptop_dialogs(c):
     Herdr's own «blocked» is not enough (it can miss a popup): each pane that does not work is read.
     laptop-dialogs.json = {session id: sig}. Returns the session ids that changed."""
     agents = laptop_agents()
-    if agents is None:
-        return []  # Herdr did not answer: that is not «the dialog closed»
     path = os.path.join(state_dir(), "laptop-dialogs.json")
+    gone = os.path.join(state_dir(), "laptop-herdr-gone")  # the time of the first look with no answer; mtime = the last
+    if agents is None:
+        # One look with no answer is not «the dialog closed». After HERDR_GONE_MIN Herdr quit: else the open rows ring
+        # each STUCK_PUSH_MIN with no dialog to answer. One that is still open gets a new row when Herdr is back.
+        t = time.time()
+        try:
+            with open(gone) as fh:
+                first = float(fh.read())
+            if t - os.path.getmtime(gone) > 5 * LAPTOP_SCAN_EVERY:
+                first = t  # no look for a while: the laptop slept, and that is not Herdr being down
+        except (OSError, ValueError):
+            first = t
+        with open(gone, "w") as fh:
+            fh.write(str(first))
+        if t - first < HERDR_GONE_MIN * 60:
+            return []
+        agents = {}
+    else:
+        try:
+            os.remove(gone)
+        except OSError:
+            pass
     try:
         with open(path) as fh:
             st = json.load(fh)

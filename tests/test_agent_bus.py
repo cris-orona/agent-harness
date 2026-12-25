@@ -5095,6 +5095,28 @@ class TranscriptScanTest(unittest.TestCase):
         os.makedirs(os.path.join(self.home, 'personal/drafts/.git'))  # it is a repo now
         self.assertEqual(bus.loose_personal(A), '')
 
+    def test_a_loose_file_from_before_a_clear_keeps_the_session(self):
+        new, work = 'bbbbbbbb-1111-0000-0000-000000000000', os.path.join(self.home, 'work')
+        os.makedirs(os.path.join(self.home, 'personal/drafts'))
+        Path(self.home, 'personal/drafts/a.md').write_text('x')
+        self.line('cat ~/personal/drafts/a.md')
+        Path(os.path.dirname(self.f), new + '.jsonl').write_text('')
+        c = bus.sqlite3.connect(':memory:')
+        self.addCleanup(c.close)
+        c.row_factory = bus.sqlite3.Row
+        c.execute('CREATE TABLE events(session_id, type, at, data)')
+        c.execute("INSERT INTO events VALUES(?, 'cleared-from', '1', ?)", (new, json.dumps({'from': A})))
+        c.execute("INSERT INTO events VALUES(?, 'cleared-into', '1', ?)", (A, json.dumps({'to': new, 'source': 'compact'})))
+        self.assertIsNone(bus.move_checks_all(c, work, new, snap=True)[2])     # a compact can name another session
+        c.execute("UPDATE events SET data=? WHERE type='cleared-into'", (json.dumps({'to': new, 'source': 'clear'}),))
+        c.execute("INSERT INTO events VALUES(?, 'cleared-from', '2', ?)", (new, json.dumps({'from': 'other'})))
+        c.execute("INSERT INTO events VALUES('other', 'cleared-into', '2', ?)",
+                  (json.dumps({'to': new, 'source': 'compact'}),))              # a later compact does not hide the clear
+        plan, _, why = bus.move_checks_all(c, work, new, snap=True)
+        self.assertIsNone(plan)
+        self.assertEqual(why, 'before its /clear, it used ~/personal/drafts, which is in no git repo and would stay behind')
+        self.assertIn('put that folder in a git repo', bus.move_fix(why))
+
     def start_line(self):
         """The first line of the transcript, with the time now."""
         stamp = bus.datetime.fromtimestamp(time.time(), bus.timezone.utc).isoformat().replace('+00:00', 'Z')
