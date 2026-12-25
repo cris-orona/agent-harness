@@ -78,6 +78,27 @@ class DeliverTest(unittest.TestCase):
         self.assertEqual(self.run_it(f, ['w1:p1', 'hello there']), 0)
         self.assertEqual(f.enters, 2)
 
+    def test_a_menu_that_opens_after_the_text_gets_no_enter(self):
+        menu = ("  You've reached your Fable limit\n  ❯ Switch to Opus 5.5 and continue\n    Continue with Fable 5.2\n"
+                "  Enter to confirm · Esc to cancel\n\n\n")
+        permission = f"{R}\n Bash command\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend\n"
+        for raw in (menu, permission):
+            for argv in (['w1:p1', 'hello'], ['--tmux', 't1', 'hello']):
+                f = Fake([screen(''), raw])
+                self.assertEqual(self.run_it(f, argv), 5)
+                self.assertEqual(f.enters, 0)
+        f = Fake([screen(''), screen('hello')])         # it opens after the first Enter, which left the text there
+        f.reads = [screen('')] + [screen('hello')] * 2
+        f.after_enter = lambda n: screen('hello')
+        with mock.patch.object(hd, 'menu_open', side_effect=[False, True]):
+            self.assertEqual(self.run_it(f, ['w1:p1', 'hello']), 4)
+        self.assertEqual(f.enters, 1)
+
+    def test_a_message_that_quotes_a_menu_hint_is_sent(self):
+        f = Fake([screen(''), screen('Enter to confirm · Esc to cancel')])
+        f.after_enter = lambda n: screen('')
+        self.assertEqual(self.run_it(f, ['w1:p1', 'Enter to confirm · Esc to cancel']), 0)
+
     def test_owner_typing_returns_3_and_types_nothing(self):
         f = Fake([screen('half a sentence')])
         self.assertEqual(self.run_it(f, ['w1:p1', 'hello']), 3)

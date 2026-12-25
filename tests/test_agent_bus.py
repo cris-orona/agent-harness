@@ -2208,6 +2208,9 @@ class ModelLimitMenuTest(DeliverBase):
         self.assertTrue(bus.wake_held(self.c, A))
 
     def test_the_pull_presses_no_key_when_no_message_waits(self):
+        role = mock.patch.dict(os.environ, {'AGENT_BUS_ROLE': 'server'})  # the sweeps of the pull run only there
+        role.start()
+        self.addCleanup(role.stop)
         self.set_session(host='server', tmux='task-wx')
         bus.place_screen = lambda host, place: MODEL_LIMIT_MENU
         def ssh(cmd, timeout=40):

@@ -14452,14 +14452,14 @@ SUBAGENT_WORDS = "un subagente"
 MODEL_LIMIT_WORDS = "se agotó su modelo y pregunta si sigue con otro"
 
 
-def dialog_words(own):
+def dialog_words(own, out=""):
     """(what, ask) for the phone from the own text of a dialog (open_dialog): what the session waits for, with the
     tool, and what it asks. Of a permission only the description that Claude wrote, the file or the MCP tool goes out,
     never the command or the arguments: no pattern finds every secret in a command. A command can hold a frame line
     or a numbered list, so text goes out only under a known title or in a question of Claude («☐»); in doubt, none.
     The options are left out: the phone cannot press them."""
     lines = [l for l in strip_secrets(own).splitlines() if l.strip("─╭╮╰╯ ")]
-    if len(lines) > 1 and all(MODEL_LIMIT_ROW.match(l) for l in lines[-2:]):
+    if model_limit_menu(out):  # the whole screen: the cursor may be on any row
         return MODEL_LIMIT_WORDS, ""
     first = max((i for i, l in enumerate(lines) if (m := MENU_ROW.match(l)) and int(m.group(2)) == 1), default=len(lines))
     ask = lines[:first]  # the options are the last list: an earlier one is part of the command
@@ -14556,7 +14556,7 @@ def laptop_dialogs(c):
         own = open_dialog(out) or ""
         new[sid] = hashlib.sha1(f"{hit[0]}\n{own}".encode()).hexdigest()[:16]
         if st.get(sid) != new[sid]:
-            what, ask = dialog_words(own) if hit[0] == "question" else (hit[1], "")
+            what, ask = dialog_words(own, out) if hit[0] == "question" else (hit[1], "")
             rows.append((sid, "dialog-open", {"sig": new[sid], "kind": hit[0], "what": what, "ask": ask}))
     rows += [(sid, "dialog-over", {}) for sid in st if sid not in new]
     if rows:
@@ -15020,7 +15020,7 @@ def stuck_watch(c, now_s=None):
             hit = screen_stop(out) if out else None
             own = open_dialog(out) or "" if hit and hit[0] != "draft" else ""  # a draft that grows is the same draft
             sig = hit and hashlib.sha1(f"{hit[0]}\n{own}".encode()).hexdigest()[:16]
-            what, ask = dialog_words(own) if hit and hit[0] == "question" else (hit and hit[1], "")
+            what, ask = dialog_words(own, out) if hit and hit[0] == "question" else (hit and hit[1], "")
         else:
             d = far.get(sid) or {}
             sig, what, ask = d.get("sig"), d.get("what"), d.get("ask")
@@ -15035,8 +15035,8 @@ def stuck_watch(c, now_s=None):
             continue
         waits = s["parked_at"] or c.execute("SELECT 1 FROM waits WHERE session_id=? AND kind='polar' AND met_at IS NULL "
                                             "AND cancelled_at IS NULL", (sid,)).fetchone()
-        if waits and not late(DELIVERY_ALARM_MIN):
-            continue
+        if waits and what != MODEL_LIMIT_WORDS and not late(DELIVERY_ALARM_MIN):
+            continue  # it waits by plan; but a model limit is no plan, and nothing else tells of it
         e = st.get(sid) or {}
         if e.get("sig") != sig:
             if "sig" in e:

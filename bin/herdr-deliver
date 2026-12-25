@@ -14,7 +14,7 @@ Exit 3: the owner is typing in the box (or, with --stash, the draft changed, is 
 Exit 4: the text is still in the box after 3 Enter tries. It is left there (not cleared).
 Exit 5: no Claude Code input box on screen (a plain shell, a dead pane, or a menu). Nothing was typed.
         Also: the call that writes the long text or types it failed, or all 3 Enter calls failed. Nothing was
-        submitted. One code for these, because every caller, also an older one, already tries again after a 5.
+        submitted. Also: a menu opened after the text was typed; it gets no Enter. One code for these, because every caller, also an older one, already tries again after a 5.
 Exit 2: usage error.
 
 A text over TYPE_MAX characters is not typed (tmux refuses a long command). It goes whole into a file on the machine
@@ -80,6 +80,7 @@ TYPE_MAX = 4000      # a longer text goes into a file, and the session gets one 
 PASTED = re.compile(r"((?:\[Pastedtext#\d+(?:\+\d+lines?)?\])+)(.+)", re.S)  # a collapsed box, whitespace removed
 PASTED_BYTES = (1000, 1024)  # bytes of our text behind one «[Pasted text #N]»: one read of the terminal (1022 measured)
 PASTED_TAIL = 40     # readable characters needed after «[Pasted text #N]» to know the text as ours
+MENU_HINT = re.compile(r"\benter to (?:confirm|select)\b|\besc to cancel\b", re.I)  # the key hint under an open menu
 LONG_DIR = ".local/state/herdr-deliver/long"  # in the home folder of the machine where the pane is
 LONG_DAYS = 14
 
@@ -187,6 +188,14 @@ def box_text(raw):
             text = " ".join([box[0][1:].strip()] + box[1:]).strip()
             return "" if text.startswith('Try "') else text
     return None
+
+
+def menu_open(raw):
+    """A menu or a permission dialog is open: no input box, and a key hint in the last lines. Enter would choose there."""
+    if box_text(raw) is not None:
+        return False
+    lines = [l for l in (re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", l) for l in raw.splitlines()) if l.strip()]
+    return any(MENU_HINT.search(l) for l in lines[-3:])
 
 
 def owner_typing(target):
@@ -316,9 +325,12 @@ def _send(target, text):
 
 
 def _submit(target):
-    """Press Enter until the box is empty. Return the exit code."""
+    """Press Enter until the box is empty. Return the exit code. A menu that opened since the box was read (the model
+    limit menu with «Switch to Opus», a permission) gets no Enter (owner, 2026-12-24)."""
     pressed = False
     for attempt in range(TRIES):
+        if menu_open(target.read()):
+            break
         ok = target.enter() == 0
         pressed = pressed or ok
         # An unreadable box (None) cannot be checked: treat it as delivered, but not when every Enter call failed.

@@ -762,6 +762,21 @@ class LeaderNoticeTest(Base):
         row, = self.told()
         self.assertIn('se agotó su modelo', row['text'])
 
+    def test_a_model_limit_is_told_also_when_the_session_waits_on_polar(self):
+        menu = ("  You've reached your Fable limit\n  ❯ Switch to Opus 5.5 and continue\n    Continue with Fable 5.2\n"
+                "  Enter to confirm · Esc to cancel\n")
+        with self.c:
+            self.c.execute("INSERT INTO waits(session_id, kind, key, created_at) VALUES(?,'polar','k',?)", (A, bus.now()))
+        for m in (0, 6):
+            self.watch(m, menu)
+        self.assertEqual(len(self.told()), 1)
+        self.close_rows()
+        fable = menu.replace('  ❯ Switch', '    Switch').replace('    Continue', '  ❯ Continue')
+        for m in (20, 26):
+            self.watch(m, fable)                                    # the cursor on the other row
+        self.assertIn('se agotó su modelo', self.told()[-1]['text'])
+        self.assertEqual(len(self.told()), 2)
+
     def test_the_leader_is_not_told_about_itself(self):
         with mock.patch.object(bus, 'server_screens', lambda: {'task-lead': PERMISSION}):
             rang = [bus.stuck_watch(self.c, self.t + m * 60) for m in (0, 6)]
