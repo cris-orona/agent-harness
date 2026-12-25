@@ -1360,6 +1360,13 @@ class MoveToServerTest(BusBase):
             Path(self.repo, f).write_text('SECRET=1')
         want = f"1 stash, 1 branch with unpushed commits (side), ignored files (.env.local, notes.txt) in {plan['top']}"
         self.assertEqual(bus.left_behind([plan]), want)
+        wt = os.path.join(self.root, 'other-wt')
+        self.g('worktree', 'add', '-q', '-b', 'other-wt', wt, cwd=self.repo)
+        self.assertEqual(bus.left_behind([plan]), want)  # a clean worktree is nothing to name
+        Path(wt, 'b.txt').write_text('x')
+        want = want.replace(', ignored', ', uncommitted changes in 1 other worktree (other-wt), ignored')
+        self.assertEqual(bus.left_behind([plan]), want)
+        self.assertNotIn('worktree', bus.left_behind([plan, bus.move_plan(wt, snap=True)[0]]))  # it moves too
         ok, why = bus.move_to_server(self.c, A, self.row(self.repo))
         self.assertTrue(ok, why)
         self.assertEqual(bus.move_note(self.c, A), f'{bus.MOVE_NOTE}On the laptop remain, not moved: {want}. ')
@@ -1386,7 +1393,7 @@ class MoveToServerTest(BusBase):
         # A session that only used that checkout (a merge, a read): clean and pushed, so nothing has to move.
         work = os.path.join(os.path.expanduser('~'), 'work')
         with mock.patch.object(bus, 'laptop_only_use', lambda sid: ''), \
-                mock.patch.object(bus, 'used_repo_dirs', lambda sid: [self.repo]):
+                mock.patch.object(bus, 'used_repo_dirs', lambda sid, key='dirs': [self.repo] if key == 'dirs' else []):
             self.assertEqual(bus.move_checks(work, A, snap=True), ({'cwd': work, 'top': None}, [], None))
             self.assertEqual(bus.move_checks(self.repo, A, snap=True)[2], bus.SHARED_CHECKOUT)  # as the cwd it stays
             Path(self.repo, 'dirty.txt').write_text('x')
@@ -5029,6 +5036,13 @@ class TranscriptScanTest(unittest.TestCase):
         os.makedirs(os.path.join(home, 'demo-wt', 'later', '.git'))
         self.assertIn(f'{home}/demo-wt/later', bus.used_repo_dirs(A))
 
+    def test_finds_a_repo_named_by_a_shell_path(self):
+        # `git -C ~/demo-wt/fix` in a tool call: the old scan read ~/ only below ~/personal, so that worktree stayed.
+        for d in ('fix', 'b', 'c'):
+            os.makedirs(os.path.join(self.home, 'demo-wt', d, '.git'))
+        self.line('git -C ~/demo-wt/fix status; ls "$HOME/demo-wt/b" ${HOME}/demo-wt/c/src ~/.claude/x')
+        self.assertEqual(bus.used_repo_dirs(A), [f'{self.home}/demo-wt/{d}' for d in ('b', 'c', 'fix')])
+
     def test_a_loose_name_with_a_space_keeps_the_session(self):
         # The scan reads a path up to the first space, so it sees personal/Tax: a name that does not exist.
         os.makedirs(os.path.join(self.home, 'personal', 'Tax 2026'))
@@ -5080,6 +5094,89 @@ class TranscriptScanTest(unittest.TestCase):
         self.assertIn('put that folder in a git repo', bus.move_fix(why))
         os.makedirs(os.path.join(self.home, 'personal/drafts/.git'))  # it is a repo now
         self.assertEqual(bus.loose_personal(A), '')
+
+    def start_line(self):
+        """The first line of the transcript, with the time now."""
+        stamp = bus.datetime.fromtimestamp(time.time(), bus.timezone.utc).isoformat().replace('+00:00', 'Z')
+        with open(self.f, 'a') as fh:
+            fh.write(json.dumps({'type': 'user', 'timestamp': stamp}) + '\n')
+        time.sleep(0.05)
+
+    def why(self):
+        return bus.move_checks(os.path.join(self.home, 'work'), A, snap=True)[2]
+
+    def test_a_folder_of_worktrees_does_not_keep_the_session(self):
+        # 2026-12-24: a loose results folder in ~/personal/app-worktrees kept each session that had listed the
+        # folder, or used a worktree that is gone now.
+        wts = os.path.join(self.home, 'personal', 'wts')
+        for d in ('a', 'results'):
+            os.makedirs(os.path.join(wts, d))
+        Path(wts, 'a', '.git').write_text('gitdir: x\n')
+        Path(wts, 'results', 'old.md').write_text('x')
+        time.sleep(0.05)
+        self.start_line()
+        self.line(f'ls {wts}; cat {wts}/gone/x.ts')
+        self.assertIsNone(self.why())
+        # `cd ~/personal/wts && ./gen > results/new.md` names no file: what is new there keeps the session
+        Path(wts, 'results', 'new.md').write_text('x')
+        self.assertEqual(self.why(), '~/personal/wts/results changed after it started, which is in no git repo and '
+                                     'would stay behind')
+        self.assertIn('put that folder in a git repo', bus.move_fix(self.why()))
+        os.remove(os.path.join(wts, 'results', 'new.md'))
+        Path(wts, 'a', 'new.ts').write_text('x')  # in a worktree
+        self.assertIsNone(self.why())
+        Path(wts, 'loose.txt').write_text('x')
+        self.assertIn('~/personal/wts/loose.txt changed', self.why())
+        os.remove(os.path.join(wts, 'loose.txt'))
+        os.makedirs(os.path.join(wts, '.drafts'))
+        Path(wts, '.drafts', 'n.md').write_text('x')
+        self.assertIn('~/personal/wts/.drafts changed', self.why())
+        os.remove(os.path.join(wts, '.drafts', 'n.md'))
+        Path(self.home, 'new.txt').write_text('x')
+        self.line(f'ls {wts}/../../demo')  # out of ~/personal
+        self.assertIsNone(self.why())
+        # `cd ~/personal/wts && echo x > a/new.ts`: no path names the worktree, so the moved session reads of it
+        with mock.patch.object(bus, 'git_clean_pushed', lambda d: False):
+            self.assertEqual(bus.left_behind([], A), 'work not committed or not pushed in a in ~/personal/wts')
+        with mock.patch.object(bus, 'git_clean_pushed', lambda d: True):
+            self.assertEqual(bus.left_behind([], A), '')
+        # The session named the loose file itself: it stays, and the reason names the loose folder
+        self.line(f'cat {wts}/results/old.md')
+        self.assertEqual(self.why(), 'it used ~/personal/wts/results, which is in no git repo and would stay behind')
+
+    def test_what_a_subagent_used_counts(self):
+        # A subagent has its own transcript: the old scan did not read it, so its worktree stayed behind unnamed.
+        notes, work = os.path.join(self.home, 'personal', 'notes'), os.path.join(self.home, 'work')
+        fix = os.path.join(self.home, 'demo-wt', 'fix')
+        for d in (notes, os.path.join(fix, '.git')):
+            os.makedirs(d)
+        Path(notes, 'old.md').write_text('x')
+        time.sleep(0.05)
+        self.start_line()
+        sub = Path(self.f[:-len('.jsonl')], 'subagents', 'agent-1.jsonl')
+        sub.parent.mkdir(parents=True)
+
+        def call(text):
+            with open(sub, 'a') as fh:
+                fh.write(json.dumps({'type': 'tool_use', 'input': text}) + '\n')
+        call(f'cat {notes}/old.md')
+        self.assertIsNone(self.why())  # it only read a loose file
+        call(f'ls {fix}')  # a later line of the same file
+        self.assertEqual((bus.used_repo_dirs(A), bus.used_repo_dirs(A, 'sub_dirs')), ([], [fix]))
+        ok = ({'top': None, 'cwd': work}, None)
+        with mock.patch.object(bus, 'move_plan', lambda d, snap=False: ok if d == work else ({'top': d, 'cwd': d}, None)):
+            _, repos, why = bus.move_checks(work, A, snap=True)
+        self.assertEqual((why, [r['top'] for r in repos]), (None, [fix]))  # the move carries it
+        with mock.patch.object(bus, 'git_clean_pushed', lambda d: True):
+            self.assertEqual(bus.move_checks(work, A, snap=True)[1], [])  # clean and pushed: not prepared
+        with mock.patch.object(bus, 'move_plan', lambda d, snap=False: ok if d == work else (None, 'no')):
+            with mock.patch.object(bus, 'git_clean_pushed', lambda d: False):
+                self.assertEqual(self.why(), '~/demo-wt/fix: no')
+            with mock.patch.object(bus, 'git_clean_pushed', lambda d: True):
+                self.assertIsNone(self.why())  # nothing there could stay behind
+                Path(notes, 'new.md').write_text('x')
+                call(f'cat {notes}/new.md')
+                self.assertIn('~/personal/notes/new.md changed after it started', self.why())
 
     def test_an_old_cache_is_scanned_again(self):
         os.makedirs(os.path.join(self.home, 'demo-wt', 'fix', '.git'))

@@ -238,7 +238,7 @@ POLAR_BIN=~/polar/bin/polar
 | `AGENT_BUS_MODEL_FULL_CMD` | command that exits 0 when the premium model is at its limit (then new sessions start on `opus`) | unset (never full) |
 | `AGENT_BUS_MOVE_NOTE_TOOLS` | sentence about the CLI tools that need no browser, in the note of a session moved to the server | `CLI tools need no browser here.` |
 | `AGENT_BUS_MOVE_OWNERS` | comma list of more GitHub owners (`owner` or `owner=ssh-alias`) whose repos may move to the server, besides `AGENT_BUS_GH_ORG` | none |
-| `AGENT_BUS_LOOSE_ROOT` | folder in `~` that is mostly loose folders; a session that used a file of it that is in no Git repo stays on the laptop | `personal` |
+| `AGENT_BUS_LOOSE_ROOT` | folder in `~` that is mostly loose folders; a session that used a file of it that is in no Git repo stays on the laptop. A folder there that holds repos, and a loose file that only a subagent used, keep it there only when a loose file is new or changed since the session started | `personal` |
 | `AGENT_BUS_MOVE_OVERLOAD` | `1` or `0`: turns `move-overload` on or off, over the `--on` / `--off` switch | off |
 | `AGENT_BUS_POLAR_PLIST` | launchd plist on the server from which `move-overload` reads `POLAR_TASK_MAX` and `POLAR_TASK_MIN_FREE_GB` | none: 4 sessions, 2.5 GB |
 | `POLAR_NOTIFY_SKIP_EXTRA` | comma list of extra requester prefixes polar-notify skips | none |

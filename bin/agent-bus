@@ -7100,7 +7100,7 @@ git -C "$top" merge-base --is-ancestor "$sha" HEAD && echo READY
 LAPTOP_ONLY_DIRS = ("Downloads", "Desktop", "Documents", "Pictures", "Movies", "Library", "Docs")
 
 
-SCAN_V = 4      # the scan-cache format: a new number makes each cache scan its transcript again
+SCAN_V = 5      # the scan-cache format: a new number makes each cache scan its transcript again
 SCAN_DEPTH = 4  # folder levels under ~ where a repo is found: ~/work/<repo>/.worktrees/<wt>, ~/<repo>-wt/<wt>
 BROWSER_TOOLS = ("mcp__claude-in-chrome__", "mcp__computer-use__")  # tools that exist on the laptop only
 BROWSER_TIED = "it used the browser or the desktop"
@@ -7145,13 +7145,15 @@ def browser_call_at(line):
 def transcript_scan(sid):
     """What the session's tool calls used: {"tied": why it is tied to the laptop for good or "", "browser_at": the
     time (epoch s) of its last browser or desktop tool call or 0, "dirs": [repo-looking folders under ~], "loose":
-    [paths under ~/LOOSE_ROOT that were in no Git repo at the scan, relative to ~]}. The
+    [paths under ~/LOOSE_ROOT that were in no Git repo at the scan, relative to ~], "sub_dirs", "sub_loose": the same
+    two for the session's subagents, which have their own transcripts (<sid>/**/*.jsonl)}. A
     transcript only grows, so a cache (client_dir()/scan-cache) keeps the result and the offset read; the next call
     reads only the new tail. A different path or a shorter file: a full scan."""
     import glob
+    none = {"tied": "", "browser_at": 0, "dirs": [], "loose": [], "sub_dirs": [], "sub_loose": []}
     files = glob.glob(os.path.expanduser(f"~/.claude/projects/*/{sid}.jsonl"))
     if not files:
-        return {"tied": "", "browser_at": 0, "dirs": [], "loose": []}
+        return none
     path = files[0]
     cache = os.path.join(client_dir(), "scan-cache", f"{sid}.json")
     try:
@@ -7160,35 +7162,41 @@ def transcript_scan(sid):
             res = None
     except (OSError, ValueError):
         res = None
-    res = res or {"v": SCAN_V, "path": path, "offset": 0, "tied": "", "browser_at": 0, "dirs": [], "loose": []}
+    res = res or {**none, "v": SCAN_V, "path": path, "offset": 0, "subs": {}}
     home_dir = os.path.expanduser("~")
     home = re.escape(home_dir)
     tie = re.compile(home + r"/(" + "|".join(LAPTOP_ONLY_DIRS) + r")/")
-    repo = re.compile(home + r"/(?!\.)((?:[\w.-]+/){0,%d}[\w.-]+)" % (SCAN_DEPTH - 1))
-    # LOOSE_ROOT also as a shell writes it: most of it is loose folders, and a file there does not move
-    pers = re.compile(r"(?:~|\$HOME|\$\{HOME\})/(" + re.escape(LOOSE_ROOT) + r"/(?!\.)(?:[\w.-]+/){0,%d}[\w.-]+)" % (SCAN_DEPTH - 2))
-    dirs, loose, memo = set(res["dirs"]), set(res["loose"]), {}
+    # A path under ~, absolute or as a shell writes it
+    repo = re.compile(r"(?:" + home + r"|~|\$HOME|\$\{HOME\})/(?!\.)((?:[\w.-]+/){0,%d}[\w.-]+)" % (SCAN_DEPTH - 1))
+    memo = {}
 
-    def tops(rel):
+    def tops(rel, loose):
         """The folders to keep for one path under ~: the deepest git top on it (a clone or a worktree, at any of
         the first SCAN_DEPTH levels); with none, the levels that do not exist yet (a worktree made later)."""
         if rel not in memo:
             parts = rel.split("/")
             cand = [os.path.join(home_dir, *parts[:i]) for i in range(len(parts), 0, -1)]
             top = next((d for d in cand if os.path.exists(os.path.join(d, ".git"))), None)
-            memo[rel] = [top] if top else [d for d in cand if not os.path.exists(d)]
-            if not top and parts[0] == LOOSE_ROOT and len(parts) > 1:
-                loose.add(rel)
-        return memo[rel]
-    try:
-        with open(path, "rb") as fh:
-            fh.seek(res["offset"])
+            memo[rel] = ([top] if top else [d for d in cand if not os.path.exists(d)],
+                         not top and parts[0] == LOOSE_ROOT and len(parts) > 1)
+        if memo[rel][1]:
+            loose.add(rel)
+        return memo[rel][0]
+
+    def scan(f, offset, dirs, loose, sub=False):
+        """Read transcript `f` from `offset`, add to `dirs` and `loose`, and return the new offset."""
+        with open(f, "rb") as fh:
+            fh.seek(offset)
             for raw in fh:
                 if not raw.endswith(b"\n"):
                     break  # a line the writer has not finished: the next scan reads it
-                res["offset"] += len(raw)
+                offset += len(raw)
                 line = raw.decode("utf-8", "replace")
                 if '"tool_use"' not in line:
+                    continue
+                for m in repo.finditer(line):
+                    dirs.update(tops(m.group(1), loose))
+                if sub:
                     continue
                 if any(t in line for t in BROWSER_TOOLS):
                     res["browser_at"] = max(res["browser_at"], browser_call_at(line))
@@ -7196,11 +7204,21 @@ def transcript_scan(sid):
                     m = tie.search(line)
                     if m and ".claude/" not in line[max(0, m.start() - 10):m.end()]:
                         res["tied"] = f"it used files in ~/{m.group(1)}"
-                for m in (*repo.finditer(line), *pers.finditer(line)):
-                    dirs.update(tops(m.group(1)))
+        return offset
+    dirs, loose = set(res["dirs"]), set(res["loose"])
+    try:
+        res["offset"] = scan(path, res["offset"], dirs, loose)
     except OSError:
-        return {"tied": "", "browser_at": 0, "dirs": [], "loose": []}
+        return none
     res["dirs"], res["loose"] = sorted(dirs), sorted(loose)
+    dirs, loose = set(res["sub_dirs"]), set(res["sub_loose"])
+    for f in glob.glob(os.path.join(glob.escape(path[:-len(".jsonl")]), "**", "*.jsonl"), recursive=True):
+        try:
+            at = res["subs"].get(f, 0)
+            res["subs"][f] = scan(f, at if at <= os.path.getsize(f) else 0, dirs, loose, sub=True)
+        except OSError:
+            continue  # the next scan reads it
+    res["sub_dirs"], res["sub_loose"] = sorted(dirs), sorted(loose)
     try:
         os.makedirs(os.path.dirname(cache), exist_ok=True)
         tmp = f"{cache}.{os.getpid()}"
@@ -7238,10 +7256,10 @@ def stage_browser_wait(st):
     return f"{BROWSER_TIED} a short time ago (it can move at {until[11:16]} UTC)" if until > now() else ""
 
 
-def used_repo_dirs(sid):
+def used_repo_dirs(sid, key="dirs"):
     """Repo folders (main clones and worktrees, up to SCAN_DEPTH levels under ~, not under a dot folder) that the
-    session's tool calls used and that still exist."""
-    return [d for d in transcript_scan(sid)["dirs"]
+    session's tool calls used and that still exist. key="sub_dirs": those of its subagents."""
+    return [d for d in transcript_scan(sid)[key]
             if os.path.isdir(d) and os.path.exists(os.path.join(d, ".git"))]
 
 
@@ -7278,73 +7296,113 @@ def transcript_start(f):
         return 0
 
 
-def changed_personal(sid):
-    """The first entry of LOOSE_ROOT in no Git repo with a file that is new or changed since session `sid` started
-    ("~/<LOOSE_ROOT>/<name>"), or "". For a session that runs in LOOSE_ROOT: a relative path in a shell command
-    (`python3 gen.py > out.csv`) names no folder, so the scan does not see it. Another session can be the one that
-    wrote the file: the bus cannot tell, so this session stays too."""
-    f = transcript_file(sid)
-    if not f:
-        return ""  # no transcript: nothing moves
-    start, root = transcript_start(f), os.path.join(os.path.expanduser("~"), LOOSE_ROOT)
+def changed_since(p, start, hidden=False):
+    """Is `p` (a file, or a folder with a file in no Git repo) new or changed since epoch second `start`? Package
+    folders do not count, and dot folders only with `hidden`."""
     skip = ("node_modules", "__pycache__")
 
-    def fresh(p):
+    def fresh(x):
         try:
-            st = os.lstat(p)
+            st = os.lstat(x)
         except OSError:
             return False
         return max(st.st_mtime, st.st_ctime) >= start  # ctime: a file copied or moved in keeps its old mtime
-
-    def folder(p):
-        for d, subs, files in os.walk(p):
-            if ".git" in subs or ".git" in files:
-                subs[:] = []
-                continue
-            subs[:] = [x for x in subs if not x.startswith(".") and x not in skip]
-            if any(x != ".DS_Store" and fresh(os.path.join(d, x)) for x in files):
-                return True
+    name = os.path.basename(p)
+    if os.path.islink(p) or not os.path.isdir(p):
+        return name != ".DS_Store" and fresh(p)
+    if name in skip or name.startswith(".") and not hidden:
         return False
+    for d, subs, files in os.walk(p):
+        if ".git" in subs or ".git" in files:
+            subs[:] = []
+            continue
+        subs[:] = [x for x in subs if x not in skip and (hidden or not x.startswith("."))]
+        if any(x != ".DS_Store" and fresh(os.path.join(d, x)) for x in files):
+            return True
+    return False
+
+
+def first_changed(folder, sid, hidden=False):
+    """The first entry of `folder` that changed_since says is new since session `sid` started ("~/<LOOSE_ROOT>/<name>"),
+    or "". Another session can be the one that wrote it: the bus cannot tell, so this session stays too."""
+    f = transcript_file(sid)
+    if not f:
+        return ""  # no transcript: nothing moves
+    start = transcript_start(f)
     try:
-        entries = sorted(os.scandir(root), key=lambda e: e.name)
+        entries = sorted(e.path for e in os.scandir(folder))
     except OSError:
         return ""
-    for e in entries:
-        if e.is_dir(follow_symlinks=False):
-            if not e.name.startswith(".") and e.name not in skip and folder(e.path):
-                return f"~/{LOOSE_ROOT}/{e.name}"
-        elif e.name != ".DS_Store" and fresh(e.path):
-            return f"~/{LOOSE_ROOT}/{e.name}"
-    return ""
+    hit = next((p for p in entries if changed_since(p, start, hidden)), "")
+    return hit and "~/" + os.path.relpath(hit, os.path.expanduser("~"))
+
+
+def changed_personal(sid):
+    """first_changed of LOOSE_ROOT, for a session that runs there: a relative path in a shell command
+    (`python3 gen.py > out.csv`) names no folder, so the scan does not see it."""
+    return first_changed(os.path.join(os.path.expanduser("~"), LOOSE_ROOT), sid)
+
+
+def loose_uses(sid, key="loose"):
+    """What the session's tool calls used in LOOSE_ROOT, that still exists and is in no Git repo: a list of (path,
+    holds_repos). holds_repos: a folder with Git repos directly in it (~/personal/app-worktrees). A path that is
+    gone counts as the nearest folder that exists, so a removed worktree counts as the folder that held it."""
+    home, out = os.path.expanduser("~"), []
+
+    def repo(d):
+        return os.path.exists(os.path.join(d, ".git"))
+
+    def kids(d):
+        try:
+            return [e.path for e in os.scandir(d) if e.name != ".DS_Store"]
+        except OSError:
+            return [d]  # not readable: loose
+    for rel in transcript_scan(sid)[key]:
+        parts = os.path.normpath(rel).split("/")
+        if parts[0] != LOOSE_ROOT or len(parts) < 2 or parts[1].startswith("."):
+            continue  # also a path that «..» takes out of LOOSE_ROOT
+        cand = [os.path.join(home, *parts[:i]) for i in range(len(parts), 1, -1)]
+        if any(repo(d) for d in cand):
+            continue
+        cut = cut_name(home, parts)
+        p = os.path.join(home, cut) if cut else next((d for d in cand if os.path.exists(d)), None)
+        if not p:
+            continue
+        inside = kids(p) if os.path.isdir(p) else [p]
+        if inside or cut:  # an empty folder is nothing to lose; a name that the scan cut is a guess, so it counts
+            out.append((p, any(repo(k) for k in inside)))
+    return out
 
 
 def loose_personal(sid):
-    """The first file or folder of LOOSE_ROOT that the session's tool calls used, that still exists and that is in no
-    Git repo ("~/<LOOSE_ROOT>/<name>"), or "". It would stay behind on the laptop, so the session stays too. Not loose:
-    LOOSE_ROOT itself, an empty folder, and a folder that only holds repos (~/personal/app-worktrees)."""
+    """The first file or folder of ~/personal that the session's tool calls used and that is in no Git repo
+    ("~/<LOOSE_ROOT>/<name>"), or "". It would stay behind on the laptop, so the session stays too. Not loose: LOOSE_ROOT
+    itself, an empty folder, and a folder that holds repos (loose_changed looks in it)."""
     home = os.path.expanduser("~")
-    for rel in transcript_scan(sid)["loose"]:
-        parts = rel.split("/")
-        if parts[1].startswith("."):
-            continue
-        cand = [os.path.join(home, *parts[:i]) for i in range(len(parts), 1, -1)]
-        p = next((d for d in cand if os.path.exists(d)), None)
-        if any(os.path.exists(os.path.join(d, ".git")) for d in cand):
-            continue
-        cut = cut_name(home, parts)
-        if cut:
-            return "~/" + cut
-        if not p:
-            continue
-        if os.path.isdir(p):
-            try:
-                kids = [e.path for e in os.scandir(p) if e.name != ".DS_Store"]
-            except OSError:
-                kids = [p]
-            if all(os.path.exists(os.path.join(k, ".git")) for k in kids):
-                continue
-        return f"~/{LOOSE_ROOT}/{parts[1]}"
+    for p, holds_repos in loose_uses(sid):
+        if not holds_repos:
+            parts = os.path.relpath(p, home).split("/")
+            top = os.path.join(home, *parts[:2])
+            # Below a folder of repos, name the loose entry: the folder itself is not what stays behind
+            n = 3 if len(parts) > 2 and any(os.path.exists(os.path.join(top, x, ".git")) for x in os.listdir(top)) else 2
+            return "~/" + "/".join(parts[:n])
     return ""
+
+
+def loose_changed(sid):
+    """A file or folder in no Git repo that is new or changed since the session started, or "", in two places where
+    a use alone does not say that the session needs it: a folder of worktrees that it named (`ls` of the folder, a
+    worktree that is gone; it can also `cd` there and write by a relative path), and what its subagents used."""
+    home = os.path.expanduser("~")
+    f = transcript_file(sid)
+    start = transcript_start(f) if f else 0
+    sub = loose_uses(sid, "sub_loose")
+    for p in sorted({p for p, holds_repos in loose_uses(sid) + sub if holds_repos}):
+        hit = first_changed(p, sid, hidden=True)
+        if hit:
+            return hit
+    return next(("~/" + os.path.relpath(p, home) for p, holds_repos in sub
+                 if not holds_repos and changed_since(p, start)), "")
 
 
 STAGE_DIR = ".local/state/agent-bus/stage"  # on the server, under its home: the staged transcripts
@@ -7493,6 +7551,13 @@ def copy_transcript(sid):
         return False
 
 
+def git_clean_pushed(d):
+    """No uncommitted change and no commit that no remote has in checkout `d`."""
+    rc, status = git_out(d, "--no-optional-locks", "status", "--porcelain")  # another session can commit there now
+    rc2, ahead = git_out(d, "rev-list", "HEAD", "--not", "--remotes", "-n", "1")
+    return not (rc or rc2 or status or ahead)
+
+
 LOOSE_WHY = "in no git repo and would stay behind"
 
 
@@ -7509,12 +7574,17 @@ def move_checks(cwd, hist_sid, snap=False, browser=True):
     loose = loose_personal(hist_sid)
     if loose:
         return None, None, f"it used {loose}, which is {LOOSE_WHY}"
+    loose = loose_changed(hist_sid)
+    if loose:
+        return None, None, f"{loose} changed after it started, which is {LOOSE_WHY}"
     if os.path.realpath(plan["cwd"]) == os.path.realpath(os.path.expanduser(f"~/{LOOSE_ROOT}")):
         loose = changed_personal(hist_sid)
         if loose:
             return None, None, f"it runs in ~/{LOOSE_ROOT} and {loose} changed after it started, which is {LOOSE_WHY}"
     repos = [plan] if plan["top"] else []
-    for d in used_repo_dirs(hist_sid):
+    own = used_repo_dirs(hist_sid)
+    # A repo that only a subagent used moves only for its work: a clean and pushed one was read, or is on the remote
+    for d in own + [x for x in used_repo_dirs(hist_sid, "sub_dirs") if x not in own and not git_clean_pushed(x)]:
         p2, why2 = move_plan(d, snap)
         if not p2 and why2 == SHARED_CHECKOUT and move_plan(d)[1] == SHARED_CHECKOUT:
             continue  # clean and pushed: the server has its own checkout of that repo, so nothing has to move
@@ -7531,9 +7601,11 @@ REBUILT = {"node_modules", ".next", ".turbo", ".vercel", "dist", "build", "out",
 LEFT_NAMES = 4  # names per kind in the text of left_behind
 
 
-def left_behind(repos):
+def left_behind(repos, sid=""):
     """What a move of these repo plans leaves on the laptop, as one text for the moved session, or "": stashes, commits
-    of other branches that no remote has, ignored files (`.env.local`). Nothing of it moves."""
+    of other branches that no remote has, uncommitted changes in other worktrees, ignored files (`.env.local`), and
+    checkouts with work next to the ones session `sid` named (it can `cd` to a folder of worktrees and write in one by a
+    relative path). Nothing of it moves."""
     out, seen = [], set()
 
     def names(xs):
@@ -7555,6 +7627,15 @@ def left_behind(repos):
                     bits.append(f"{n} stash{'es' if n > 1 else ''}")
                 if br:
                     bits.append(f"{len(br)} branch{'es' if len(br) > 1 else ''} with unpushed commits ({names(br)})")
+            rc, wts = git_out(top, "worktree", "list", "--porcelain")
+            tops = {os.path.realpath(x["top"]) for x in repos}
+            dirty = [os.path.basename(w) for w in (x[9:] for x in wts.splitlines() if x.startswith("worktree "))
+                     if os.path.realpath(w) not in tops and os.path.isdir(w)
+                     and git_out(w, "--no-optional-locks", "status", "--porcelain") != (0, "")]
+            if rc:
+                bits.append("other worktrees (git did not list them)")
+            elif dirty:
+                bits.append(f"uncommitted changes in {len(dirty)} other worktree{'s' if len(dirty) > 1 else ''} ({names(dirty)})")
         rc, ign = git_out(top, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
         files = [x for x in ign.split("\0") if x and not REBUILT & set(x.rstrip("/").split("/"))
                  and not x.endswith((".log", ".pyc", ".tsbuildinfo"))]
@@ -7565,6 +7646,16 @@ def left_behind(repos):
             bits.append(f"ignored files ({names(files)})")
         if bits:
             out.append(", ".join(bits) + " in " + top.replace(os.path.expanduser("~"), "~"))
+    uses = loose_uses(sid) + loose_uses(sid, "sub_loose") if sid else []
+    for folder in sorted({p for p, holds_repos in uses if holds_repos}):
+        work = []
+        for d in sorted(e.path for e in os.scandir(folder) if os.path.exists(os.path.join(e.path, ".git"))):
+            common = git_out(d, "rev-parse", "--path-format=absolute", "--git-common-dir")[1]
+            main = os.path.dirname(common) if common.endswith("/.git") else d
+            if main not in seen and not git_clean_pushed(d):  # seen: the lines above name its work
+                work.append(os.path.basename(d))
+        if work:
+            out.append(f"work not committed or not pushed in {names(work)} in " + folder.replace(os.path.expanduser("~"), "~"))
     return clip_text(" ".join("; ".join(out).split()), 600)
 
 
@@ -7682,7 +7773,7 @@ def _stage_session(c, sid, wait_close, poll, live=False):
         st.update(ok=True, cwd=plan["cwd"], repos=[{**{k: r.get(k) for k in PLAN_KEYS}, **({"snap": r["snap"]} if r.get("snap") else {})}
                                                    for r in repos], path=f, size=size,
                   stage_path=stage_rel(sid))
-        left = left_behind(repos)
+        left = left_behind(repos, sid)
         if left:
             st["left"] = left
         if until:
@@ -7907,7 +7998,7 @@ def move_to_server(c, sid, s, transcript=True, history_sid=None):
         return False, "the transcript copy failed"
     with c:
         c.execute("UPDATE sessions SET host=?, cwd=?, stage=? WHERE session_id=?",
-                  (SERVER_HOST, plan["cwd"], json.dumps({**stage_of(s), "left": left_behind(repos)}), sid))
+                  (SERVER_HOST, plan["cwd"], json.dumps({**stage_of(s), "left": left_behind(repos, sid)}), sid))
         event(c, sid, "moved", {"to": SERVER_HOST, "cwd": plan["cwd"], "sha": plan.get("sha")})
     log_line(f"moved {sid[:8]} to {SERVER_HOST}: {plan['cwd']}")
     return True, plan["cwd"]
