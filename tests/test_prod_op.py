@@ -91,6 +91,7 @@ class ProdOpTest(unittest.TestCase):
         e.update(HOME=str(self.home), POLAR_BIN=str(self.home / 'bin/polar'),
                  PROD_OP_SCRIPT_ROOT=str(self.home / 'scripts'))
         e.pop('TMUX', None)
+        e['PROD_OP_REHEARSAL_HOURS'] = getattr(self, 'rehearsal_hours', '0')   # the wait has its own tests
         e.update(env)
         return subprocess.run(['python3', str(TOOL), *args], env=e, capture_output=True, text=True)
 
@@ -239,6 +240,43 @@ class ProdOpTest(unittest.TestCase):
         for op in (other, feature):
             self.assertEqual(self.cards()[op['polar_id']]['status'], 'shown')
             self.assertEqual(self.op(op['id'])['state'], 'pending')
+
+    def ask_rehearsal(self, n, *extra):
+        self.make_script(f'rehearsal-{n}')
+        return self.run_tool('request', 'script', '--name', f'rehearsal-{n}', '--why', 'x', '--requester',
+                             self.DESK, *extra)
+
+    def test_a_rehearsal_waits_two_hours_after_an_answered_card(self):
+        self.rehearsal_hours = ''            # the default
+        due = self.home / '.local/state/prod-op/rehearsal-due.json'
+        a, _ = self.rehearsal(80)            # the first one goes at once
+        b, card = self.rehearsal(81)         # an open card is replaced at once
+        self.assertEqual(card['replaces'], a['polar_id'])
+        self.assertFalse(due.exists())
+        self.set_status(b['polar_id'], 'chosen', 'go')
+        p = self.ask_rehearsal(82)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn('less than 2 h old', p.stderr)
+        self.assertEqual((len(self.cards()), len(self.ops())), (2, 2))     # no card, no request left behind
+        made = datetime.datetime.strptime(b['created_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
+        self.assertEqual(json.loads(due.read_text())['due'], int(made.timestamp()) + 7200)
+        self.rehearsal(83, requester='bbbb laptop-tab')                    # a feature session does not wait
+        self.assertTrue(due.exists())
+        for op in self.ops():                                              # two hours later
+            op['created_at'] = (made - datetime.timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
+            (self.home / f'.local/state/prod-op/ops/{op["id"]}/op.json').write_text(json.dumps(op))
+        _, card = self.rehearsal('82b')
+        self.assertNotIn('replaces', card)
+        self.assertFalse(due.exists())
+
+    def test_an_urgent_rehearsal_does_not_wait_and_says_why(self):
+        self.rehearsal_hours = '2'
+        a, _ = self.rehearsal(90)
+        self.set_status(a['polar_id'], 'chosen', 'go')
+        p = self.ask_rehearsal(91, '--urgent', 'the payments of today do not go out')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('Does not wait the 2 hours between rehearsals: the payments of today do not go out',
+                      [c['text'] for c in self.cards().values()][-1])
 
     def test_older_open_rehearsal_cards_are_withdrawn(self):
         a, _ = self.rehearsal(60)

@@ -239,6 +239,7 @@ POLAR_BIN=~/polar/bin/polar
 | `PROD_OP_S_DAILY_MAX` | lowers the lane S daily cap (it cannot go above 10) | `10` |
 | `PROD_OP_DRY_TIMEOUT` | seconds that prod-op waits for the lane S dry run (1 to 1800) | `300` |
 | `PROD_OP_FLAG_EXTRA` | one more regex of names that change a feature flag; a script with one needs its card | none |
+| `PROD_OP_REHEARSAL_HOURS` | hours between two rehearsal cards of the release desk; `0` turns the wait off | `2` |
 | `PROD_OP_SECRET_EXTRA` | one more regex that prod-op hides in output | none |
 | `PROD_OP_TMUX` | tmux path for prod-op when it is not on PATH | `tmux` |
 | `AGENT_BUS_LANG` | `en` or `es`: the fixed owner-facing texts (attach line, two-copies and taken-over notices, prod-op card) | `en` |
