@@ -128,6 +128,51 @@ class SuccessorTest(RelievedBase):
         self.child(A, sid_of(3), 10, pane='w4:p4')
         self.assertEqual(bus.successor(self.c, A), D)
 
+    def fork_with_leader(self, **cols):
+        """A was relieved by C (the leader), and later by the duplicate D, which is live."""
+        self.set_session(A, ended_at=minutes_ago(200))
+        self.child(A, C, 200, host='local', pane='w4:p2', **cols)
+        self.child(A, D, 30, host='local', pane='w4:p3')
+
+    def test_the_holder_of_the_lane_wins_while_it_is_parked(self):
+        self.fork_with_leader(parked_at=minutes_ago(5))
+        self.assertEqual(bus.successor(self.c, A), D)
+        self.assertEqual(bus.lane_take(self.c, 'leader', C)[0], 0)
+        self.assertEqual(bus.successor(self.c, A), C)
+
+    def test_the_lane_wins_over_the_first_relief(self):
+        self.fork_with_leader()
+        self.assertEqual(bus.lane_take(self.c, 'leader', D)[0], 0)
+        self.assertEqual(bus.successor(self.c, A), D)
+
+    def test_a_closed_holder_of_the_lane_does_not_win(self):
+        self.fork_with_leader()
+        bus.lane_take(self.c, 'leader', C)
+        self.set_session(C, ended_at=minutes_ago(1))
+        self.assertEqual(bus.successor(self.c, A), D)
+
+    def test_a_holder_whose_spawn_failed_does_not_win(self):
+        self.fork_with_leader()
+        bus.lane_take(self.c, 'leader', C)
+        self.set_session(C, pane='', tmux='')
+        self.assertEqual(bus.successor(self.c, A), D)
+
+    def test_another_lane_does_not_win(self):
+        self.fork_with_leader(parked_at=minutes_ago(5))
+        with self.c:
+            self.c.execute("INSERT INTO claims(session_id, kind, key, role, at) VALUES(?, 'lane', 'other-map', 'primary', ?)",
+                           (C, minutes_ago(5)))
+        self.assertEqual(bus.successor(self.c, A), D)
+
+    def test_a_delivery_to_the_old_leader_resumes_the_parked_holder_and_opens_no_session(self):
+        self.fork_with_leader(parked_at=minutes_ago(5))
+        bus.lane_take(self.c, 'leader', C)
+        before = self.sids()
+        bus.deliver(self.c, A, 'result of a task', ref=REF)
+        self.assertEqual({r['session_id'] for r in self.rows()}, {C})
+        self.assertNotIn('w4:p3', [p for p, _ in self.pane_calls])
+        self.assertEqual(self.sids(), before)
+
     def test_a_successor_that_never_got_a_place_loses(self):
         self.child(A, C, 60)  # its spawn failed: no pane, no tmux
         self.child(A, D, 10, pane='w4:p3')

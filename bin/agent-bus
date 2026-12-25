@@ -5137,17 +5137,20 @@ def park(c, sid, specs, about, note, allow_dirty=False, polar_fn=None, auto=Fals
 def successor(c, sid):
     """The last session of a handoff chain that starts at `sid` (`sid` itself when none), at any depth: chains reach 60
     sessions, and a stop at 10 gave a closed session in the middle, which a delivery then woke (2026-12-11..23).
-    Two sessions that continue one: the branch whose last session is live, then parked, then not started yet, then
-    closed. Two live or two parked: the first relief, which got the claims and waits. Else the newest."""
+    Two sessions that continue one: the branch whose last session holds the lane `leader` (also while it is parked;
+    not one whose spawn failed: it has no place), then live, then parked, then not started yet, then closed. Two live or two parked: the first relief,
+    which got the claims and waits. Else the newest."""
     kids, rank = {}, {}
+    lanes = {r["session_id"] for r in c.execute(
+        "SELECT session_id FROM claims WHERE kind='lane' AND key='leader' AND released_at IS NULL").fetchall()}
     # SELECT first: RemoteConnection.execute counts any other start as a write.
     for r in c.execute("SELECT s.* FROM (WITH RECURSIVE d(id) AS (SELECT ? UNION SELECT s.session_id FROM d "
                        "JOIN sessions s ON s.handoff_from=d.id) SELECT id FROM d) x "
                        "JOIN sessions s ON s.session_id=x.id ORDER BY s.started_at, s.session_id", (sid,)).fetchall():
         if r["session_id"] != sid:  # a cycle ends here
             kids.setdefault(r["handoff_from"], []).append(r["session_id"])
-            rank[r["session_id"]] = (0 if not session_alive(r) else 2 if r["parked_at"] else
-                                     3 if r["pane"] or r["tmux"] else 1)
+            rank[r["session_id"]] = (0 if not session_alive(r) else 1 if not (r["parked_at"] or r["pane"] or r["tmux"]) else
+                                     4 if r["session_id"] in lanes and not lane_stuck(c, r) else 2 if r["parked_at"] else 3)
 
     def tip(one):
         while len(kids.get(one, ())) == 1:
