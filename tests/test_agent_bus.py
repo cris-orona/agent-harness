@@ -9035,6 +9035,140 @@ class FreshWakeTest(BusBase):
         r = run('--text=x', AGENT_TASK_MODEL='')
         self.assertEqual((r.returncode, r.stdout), (0, '\n'), r.stderr)
 
+    # ---- the reasoning effort of a session ----
+    def efforts(self, sid=A):
+        return [json.loads(r['data'])['effort'] for r in
+                self.c.execute("SELECT data FROM events WHERE session_id=? AND type='effort' ORDER BY rowid", (sid,))]
+
+    def flag_cli(self, *a, **e):
+        env = {k: v for k, v in os.environ.items() if k != 'AGENT_TASK_MODEL'}
+        r = subprocess.run([sys.executable, str(PATH), *a], capture_output=True, text=True, env=dict(env, **e), timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_start_flag_cli_with_effort(self):
+        out = lambda *a, **e: self.flag_cli('start-flag', '--text=x', *a, **e)
+        self.assertEqual(out('--session', 'E1', '--with-effort', '--effort', 'xhigh'), '--model opus --effort xhigh\n')
+        self.assertEqual(self.efforts('E1'), ['xhigh'])
+        self.assertEqual(out('--session', 'E2', '--tier', 'build', '--with-effort'), '--model opus --effort high\n')
+        self.assertEqual(self.efforts('E2'), ['high'])
+        self.assertEqual(out('--tier', 'routine', '--with-effort'), '--model sonnet --effort medium\n')
+        self.assertEqual(out('--tier', 'routine', '--with-effort', '--effort=low'), '--model sonnet --effort low\n')
+        self.assertEqual(out('--with-effort'), '--model opus\n')  # no tier: no effort flag
+        self.assertEqual(out('--with-effort', '--effort', 'high; reboot'), '--model opus\n')
+        self.assertEqual(out('--tier', 'build', '--with-effort', AGENT_TASK_MODEL=''), '--effort high\n')
+
+    def test_flags_without_the_option_are_as_before(self):
+        """An older Polar or server-tasks refuses a line with more than `--model M`."""
+        self.assertEqual(self.flag_cli('start-flag', '--session', 'E3', '--text=x', '--tier', 'build', '--effort', 'max'),
+                         '--model opus\n')
+        self.assertEqual(self.efforts('E3'), [])
+        bus.record_effort(self.c, B, 'max')
+        self.assertEqual(self.flag_cli('resume-flag', B), '\n')
+
+    def test_resume_flag_cli_with_effort(self):
+        self.assertEqual(self.flag_cli('resume-flag', B, '--with-effort'), '\n')  # no known level
+        bus.record_effort(self.c, B, 'max')
+        self.assertEqual(self.flag_cli('resume-flag', B, '--with-effort'), '--effort max\n')
+        self.assertEqual(self.flag_cli('resume-flag', B, '--with-effort', AGENT_TASK_MODEL='opus'),
+                         '--model opus --effort max\n')
+        self.assertEqual(json.loads(self.flag_cli('session', B))['effort'], 'max')
+
+    def test_observed_effort_skips_subagents_and_wins_over_the_record(self):
+        bus.record_effort(self.c, A, 'xhigh')
+        self.say(A, ('claude-opus-5-5', {'effort': 'low'}), ('claude-opus-5-5', {'effort': 'max', 'isSidechain': True}))
+        self.assertEqual(bus.resume_effort_flag(self.c, A), '--effort low ')
+        bus.record_model(self.c, A, 'fable')  # a model event does not erase it
+        self.assertEqual(bus.recorded_effort(self.c, A), 'low')
+        self.assertEqual(self.efforts(), ['xhigh', 'low'])
+        self.say(B, ('claude-opus-5-5', {'effort': '$(reboot)'}), ('claude-opus-5-5', {'effort': {}}))
+        self.assertEqual(bus.resume_effort_flag(self.c, B), '')
+
+    def test_observe_effort_skips_a_session_of_another_host(self):
+        self.cli('register', '--session', A, '--host', 'elsewhere')
+        bus.record_effort(self.c, A, 'max')
+        self.say(A, ('claude-opus-5-5', {'effort': 'low'}))  # an old staged copy
+        self.assertEqual(bus.resume_effort_flag(self.c, A), '--effort max ')
+
+    def test_stop_hook_records_the_effort(self):
+        self.say(A, ('claude-opus-5-5', {'effort': 'high'}))
+        payload = {'hook_event_name': 'Stop', 'session_id': A, 'transcript_path': bus.transcript_file(A)}
+        bus.hook(json.dumps(payload), c=self.c)
+        bus.hook(json.dumps(payload), c=self.c)
+        self.assertEqual(self.efforts(), ['high'])
+        bus.hook(json.dumps(dict(payload, observed_model='claude-opus-5-5', observed_effort='max')), c=self.c)  # laptop
+        self.assertEqual(self.efforts(), ['high', 'max'])
+        bus.hook(json.dumps(dict(payload, observed_model='claude-opus-5-5')), c=self.c)  # an older laptop hook
+        self.assertEqual(self.efforts(), ['high', 'max'])
+
+    def test_client_hook_sends_the_effort(self):
+        self.say(A, ('claude-opus-5-5', {'effort': 'xhigh'}))
+        raw = json.dumps({'hook_event_name': 'Stop', 'session_id': A, 'transcript_path': bus.transcript_file(A)})
+        sent = []
+        with mock.patch.object(sys, 'stdin', io.StringIO(raw)), mock.patch.object(bus, 'laptop_fields', lambda p: None), \
+                mock.patch.object(bus, 'machine_label', lambda: None), mock.patch.object(bus, 'kick_flush', lambda: None), \
+                mock.patch.object(bus, 'outbox_append', sent.append):
+            bus.client_hook([])
+        line = json.loads(sent[0]['raw'])
+        self.assertEqual((line['observed_model'], line['observed_effort']), ('claude-opus-5-5', 'xhigh'))
+
+    def test_park_and_handoff_record_the_effort(self):
+        self.say(A, ('claude-opus-5-5', {'effort': 'max'}))
+        self.repo()
+        self.calls = self.fake_herdr()
+        code, msg = bus.park(self.c, A, ['person:Gerry'], 'x', 'note')
+        self.assertEqual((code, self.efforts()), (0, ['max']), msg)
+        self.say(B, ('claude-opus-5-5', {'effort': 'low'}))
+        code, msg = bus.handoff(self.c, B, 'x', 'note', new_sid='n' * 8, allow_dirty=True, spawn=False)
+        self.assertEqual((code, self.efforts(B)), (0, ['low']), msg)
+
+    def test_fresh_wake_keeps_the_effort(self):
+        self.parked(120)
+        bus.record_effort(self.c, A, 'high')
+        self.say(A, ('claude-opus-5-5', {'effort': 'xhigh'}))
+        res = bus.wake(self.c, 2)
+        self.assertTrue(res[0].startswith('ok'), res)
+        run = self.runs()[0]
+        self.assertIn(' --effort xhigh ', run)
+        self.assertEqual(self.efforts(self.new_of(run)), ['xhigh'])
+
+    def test_wake_with_no_known_effort_has_no_flag(self):
+        self.parked(120)
+        bus.wake(self.c, 2)
+        self.assertNotIn('--effort', self.runs()[0])
+
+    def test_native_resume_keeps_the_effort(self):
+        self.parked(10)
+        bus.record_effort(self.c, A, 'max')
+        bus.wake(self.c, 2)
+        self.assertTrue(self.runs()[0].startswith(f"claude --resume {A} --permission-mode auto --effort max '"), self.runs()[0])
+
+    def test_remote_resume_and_remote_fresh_wake_keep_the_effort(self):
+        for minutes, start in ((10, f'--resume {A}'), (120, '--session-id ')):
+            if minutes == 120:
+                self.tearDown(); self.setUp()
+            self.remote(minutes)
+            bus.record_effort(self.c, A, 'low')
+            try:
+                bus.wake(self.c, 2)
+            finally:
+                bus.deliver_tmux = self.saved_dt
+            new_cmd = [c for c in self.cmds if 'new-session' in c][0]
+            self.assertIn(start, new_cmd)
+            self.assertIn('--effort low', new_cmd)
+
+    def test_stuck_new_session_keeps_the_effort(self):
+        self.cli('register', '--session', A, '--host', bus.SERVER_LABEL)
+        bus.record_effort(self.c, A, 'xhigh')
+        cmds = []
+        s = self.c.execute('SELECT * FROM sessions WHERE session_id=?', (A,)).fetchone()
+        with mock.patch.object(bus, 'ssh', lambda cmd, *a, **k: cmds.append(cmd) or (0, '')), \
+                mock.patch.object(bus, 'open_cloud_tab', lambda *a, **k: ('t', 'p')):
+            new, msg = bus.stuck_new_session(self.c, A, s, [])
+        self.assertTrue(new, msg)
+        self.assertEqual(self.efforts(new), ['xhigh'])
+        self.assertIn('--effort xhigh ', [c for c in cmds if 'new-session' in c][0])
+
     def test_observe_model_skips_a_session_of_another_host(self):
         self.cli('register', '--session', A, '--model', 'fable', '--host', 'elsewhere')
         self.say(A, ('claude-sonnet-5-5', {}))  # an old staged copy on this machine

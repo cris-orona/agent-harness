@@ -889,6 +889,19 @@ class TierStartTest(Base):
             self.assertIn('--model opus ', cmd, tier)
             self.assertEqual(model, {'model': 'opus'}, tier)
 
+    def test_effort_follows_the_tier(self):
+        """build = high, routine = medium, no tier and a large routine item: no flag. lane start uses the same spawn."""
+        for n, (tier, lane, want) in enumerate((('build', 'small', 'high'), ('build', 'large', 'high'),
+                                                ('routine', 'small', 'medium'), ('', 'small', ''))):
+            self.tearDown(); self.setUp()
+            cmd, _ = self.start(f'work {n}', lane=lane, tier=tier)
+            new = self.events('starter-start')[0]['session_id']
+            self.assertEqual(bus.recorded_effort(self.c, new), want, tier)
+            if want:
+                self.assertIn(f' --effort {want} ', cmd)
+            else:
+                self.assertNotIn('--effort', cmd)
+
     def test_hard_marker_beats_routine(self):
         cmd, model = self.start('hard one [fable]', tier='routine')
         self.assertEqual(model['model'], 'fable')
