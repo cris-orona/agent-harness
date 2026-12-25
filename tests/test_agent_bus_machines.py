@@ -205,6 +205,9 @@ def fake_tools(**over):
     return lambda *argv: out[os.path.basename(argv[0])]
 
 
+ROOM_OUT = bus.room_out  # the real one: LaptopRoom replaces it
+
+
 class LaptopRoom(MachinesBase):
     """`agent-bus laptop-room`: may Polar put a new task on the laptop by itself?"""
     def setUp(self):
@@ -224,7 +227,7 @@ class LaptopRoom(MachinesBase):
             r.pop(k)
         d = {"room": r}
         if present is not None:
-            d["present_since"] = bus.ago_s(present)
+            d["present_since"] = d["awake_since"] = bus.ago_s(present)
         with self.c:
             self.c.execute("INSERT OR REPLACE INTO machines(name, seen, data) VALUES('laptop',?,?)",
                            (bus.ago_s(age), json.dumps(d)))
@@ -320,6 +323,29 @@ class LaptopRoom(MachinesBase):
         self.assertEqual(d["status"], {"s": "idle"})
         self.assertEqual(bus.laptop_room(self.c)["code"], "free")
 
+    def test_a_short_sleep_starts_the_wait_again_for_the_room_only(self):
+        self.beat(age=9 * 60)  # the lid was closed for 9 minutes
+        before = self.row("laptop")[1]
+        bus.laptop_heartbeat(self.c)
+        d = self.row("laptop")[1]
+        self.assertEqual(bus.laptop_room(self.c)["code"], "recent")
+        self.assertEqual(d["present_since"], before["present_since"])  # the delivery alarm counts from here
+        self.beat(age=100)
+        bus.laptop_heartbeat(self.c)
+        self.assertEqual(bus.laptop_room(self.c)["code"], "free")
+
+    def test_a_row_with_no_awake_since_waits(self):
+        self.beat()
+        with self.c:
+            self.c.execute("UPDATE machines SET data=json_remove(data, '$.awake_since')")
+        self.assertEqual(bus.laptop_room(self.c)["code"], "unknown")
+        bus.laptop_heartbeat(self.c)
+        self.assertEqual(bus.laptop_room(self.c)["code"], "recent")
+
+    def test_the_tools_answer_in_the_c_locale(self):
+        with mock.patch.dict(os.environ, {"LC_ALL": "es_MX.UTF-8"}):
+            self.assertEqual(ROOM_OUT("/bin/sh", "-c", "printf %s $LC_ALL"), "C")
+
     def test_limits_from_the_environment(self):
         with mock.patch.dict(os.environ, {"LAPTOP_TASK_MAX": "2"}):
             self.assertEqual(bus.laptop_room_measure()["polar_limit"], 2)
@@ -343,7 +369,7 @@ class LaptopRoom(MachinesBase):
         self.assertEqual(json.loads(self.cli("--here", "--json"))["code"], "free")
         with mock.patch.object(bus, "room_out", fake_tools(ioreg='"AppleClamshellState" = Yes')):
             self.assertEqual(json.loads(self.cli("--here", "--json"))["code"], "lid_closed")
-        self.beat(age=1200)  # back from sleep and no beat yet: the presence starts again
+        self.beat(age=9 * 60)  # back from sleep and no beat yet: the presence starts again
         self.assertEqual(json.loads(self.cli("--here", "--json"))["code"], "recent")
 
     def test_bus_error_is_not_an_answer(self):

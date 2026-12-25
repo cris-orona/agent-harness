@@ -100,7 +100,8 @@ Room on the laptop (client role): each laptop heartbeat also writes `room` in it
 pressure, swap, load, CPUs, lid, battery and the tasks a laptop task runner holds (its state file `SERVER_TASKS_STATE`,
 limit `LAPTOP_TASK_MAX`), null for a value it could not read (the measure uses macOS tools). `agent-bus laptop-room
 [--json]` answers if a new task may go to the laptop by itself: `{"available", "code", "why", "room", "at"}`. It says
-no when the last beat is old, the laptop just came back, the lid is closed, a value is missing, or memory, load, tasks
+no when the last beat is old, the laptop came back less than 15 minutes ago (2 minutes with no beat count as an
+absence), the lid is closed, a value is missing, or memory, load, tasks
 or battery is past its limit (the `LAPTOP_ROOM_*` constants of `agent-bus`, each with its reason; env
 `AGENT_BUS_LAPTOP_ROOM_<name>` changes one). `--here` measures now, on the laptop itself. It changes nothing. The task
 runner is not included here, so with no state file the answer is «no data».

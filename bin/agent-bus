@@ -11115,6 +11115,7 @@ def harness_version(old=None, now_t=None):
 # A value that is missing means «no»: the task goes to the server. Measured on a laptop, 18 to 25 December 2026.
 LAPTOP_ROOM_BEAT_S = 60        # s: three heartbeats (20 s each); an older one may be a laptop that sleeps
 LAPTOP_ROOM_PRESENT_S = 900    # s since it came back: 61% of the first 5 minutes had a drop within 30 min, 9% after 15 min
+LAPTOP_ROOM_GAP_S = 120        # s with no heartbeat that count as an absence (no env); LAPTOP_AWAY_S would hide a 9 min sleep
 LAPTOP_ROOM_PRESSURE = 1       # kernel memory pressure (no env): it was 2 at each overload, and 1 when all was well
 LAPTOP_ROOM_FREE_GB = 3.0      # GB: the 2.0 of the task runner plus one more session
 LAPTOP_ROOM_LOAD = 1.5         # load1 for each CPU: 7 sessions gave 0.4
@@ -11126,7 +11127,8 @@ LAPTOP_ROOM_BATTERY = 30       # % on battery (power has no minimum): it once ra
 def room_out(*argv):
     """stdout of a measuring tool, also when its exit code is not 0; '' when it did not run. Tests replace this."""
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=3).stdout or ""
+        return subprocess.run(argv, capture_output=True, text=True, timeout=3,
+                              env={**os.environ, "LC_ALL": "C"}).stdout or ""  # C: 1.5, not 1,5
     except Exception:
         return ""
 
@@ -11179,7 +11181,7 @@ def laptop_room(c, here=False):
     d = d if isinstance(d, dict) else {}
     room = laptop_room_measure() if here else d.get("room")
     room = room if isinstance(room, dict) else {}
-    seen, since, t = r["seen"] if r else None, d.get("present_since"), time.time()
+    seen, since, t = r["seen"] if r else None, d.get("awake_since"), time.time()
 
     def answer(code, why):
         return {"available": code == "free", "code": code, "why": why, "room": room,
@@ -11198,7 +11200,7 @@ def laptop_room(c, here=False):
         return answer("lid_closed", "laptop cerrada")
     if not _ts_epoch(since):
         return answer("unknown", "laptop sin datos de conexión")
-    if t - _ts_epoch(since) < overload_num("LAPTOP_ROOM_PRESENT_S") or t - _ts_epoch(seen) > LAPTOP_AWAY_S:
+    if t - _ts_epoch(since) < overload_num("LAPTOP_ROOM_PRESENT_S") or t - _ts_epoch(seen) > LAPTOP_ROOM_GAP_S:
         return answer("recent", "laptop recién conectada")
     # An old client copies the keys it does not know, so a fresh heartbeat can hold an old measure.
     if abs(t - _ts_epoch(room.get("measured_at"))) > beat_s:
@@ -11246,12 +11248,15 @@ def laptop_heartbeat(c, agents=None):
         old = old if isinstance(old, dict) else {}
         back = (not r) or (not r["seen"]) or r["seen"] < ago_s(LAPTOP_AWAY_S) or not old.get("present_since")
         since = t if back else old["present_since"]
+        # awake_since: the same for laptop-room only, where a short sleep counts too. A row of an old client has none.
+        awake = t if back or r["seen"] < ago_s(LAPTOP_ROOM_GAP_S) else old.get("awake_since") or t
     except BusOffline:
         raise
     except Exception:
-        old, since = {}, t
+        old, since, awake = {}, t, t
     data = dict(old)
     data["present_since"] = since
+    data["awake_since"] = awake
     data["room"] = room  # laptop-room reads it
     data["harness"] = harness_version(old.get("harness"))
     sy = harness_sync_summary(harness_sync_state())  # the file is the source: a row write that was lost heals here
