@@ -74,7 +74,7 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
                                    from them; JSON errors {"error": …}, exit 2; park --skip-items "<why>" with free items)
   agent-bus park --wait person:Alex --wait time:+2h --about "reply on tariff" --note-file note.md
   agent-bus park also adds a polar:<id> wait for each Polar card of the session that waits for the owner (pending, shown)
-  agent-bus park that waits only for times, the first more than a day away, sends the owner a «¿espera o avanza ya?» card (wait task:longwait:<id>)
+  agent-bus park that waits only for times asks the owner nothing (his rule, 2026-12-24); with the file ask-owner-waits in the state folder he gets a card again
   agent-bus park --session ID --auto [--pane P] --about TEXT   (the task runner: park a quiet session on its open Polar cards; no
                                    --wait, no note, no worktree check; exit 3 = not parked)
   agent-bus meet <kind> <key> --summary TEXT [--session ID] [--add]   (--add: also for a parked session with no such wait)
@@ -15163,8 +15163,12 @@ def close_notices(c, sid, ds):
     if asks_owner_waits():
         return ds
     closed = set()
+    own = {(r["key"] or "").split("/")[-1] for r in c.execute(  # met too: a live session is not told that it was met
+        "SELECT key FROM waits WHERE session_id=? AND kind='prod' AND cancelled_at IS NULL", (sid,))}
     with c:
         for d in ds:
+            if own & set(re.findall(r"[\w.-]+#\d+", d["text"] or "")):
+                continue  # the session waits for this PR: the notice may be its only signal
             if pure_notice(d) and c.execute(
                     "UPDATE deliveries SET done_at=?, outcome=? WHERE id=? AND done_at IS NULL AND wait IS ? "
                     "AND (lease_at IS NULL OR lease_at<?)",  # a try that runs now may be typing it
@@ -15219,8 +15223,7 @@ def stuck_sweep(c, limit=2):
         ds = close_notices(c, sid, ds)
         if not ds:
             continue
-        if ds[0]["id"] != first["id"]:  # what is left is judged as its own queue at the next tick (age, tries, card)
-            continue
+        first = ds[0]  # the card is for what is left, in this tick: later, delivery_alarm would send its own card too
         name = clip_text(flat(s["title"] or sid[:8], 60), 60)
         shown = [l.rstrip() for l in strip_secrets(out).splitlines() if l.strip()][-STUCK_SCREEN_LINES:]
         msgs = "\n".join(f"- «{flat(strip_secrets(d['text'] or ''), 200)}»" for d in ds[:8])

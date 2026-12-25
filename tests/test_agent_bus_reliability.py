@@ -218,10 +218,20 @@ class StuckBoxTest(Base):
 
     def test_a_message_beside_a_notice_still_gets_its_card(self):
         self.notices(self.NOTICE, 'Continúa donde ibas')
-        bus.stuck_sweep(self.c)
-        self.assertEqual([r['text'] for r in self.open_rows()], ['Continúa donde ibas'])
         self.assertEqual(bus.stuck_sweep(self.c), [A])
+        self.assertEqual([r['text'] for r in self.open_rows()], ['Continúa donde ibas'])
         self.assertIn('Continúa donde ibas', self.cards[0][2])
+        self.assertNotIn('Release desk', self.cards[0][2])
+        self.assertEqual(bus.stuck_sweep(self.c), [])  # one card
+        self.assertEqual(len(self.cards), 1)
+
+    def test_a_notice_the_session_waits_for_keeps_its_card(self):
+        self.notices(self.NOTICE)
+        with self.c:
+            self.c.execute("INSERT INTO waits(session_id, kind, key, about, created_at, met_at) VALUES(?,?,?,?,?,?)",
+                           (A, 'prod', 'db#3687', 'x', bus.now(), bus.now()))
+        self.assertEqual(bus.stuck_sweep(self.c), [A])
+        self.assertEqual(len(self.open_rows()), 1)
 
     def test_an_info_mark_alone_is_no_pure_notice(self):
         for text in ('Polar (info): your request 055c38b40fa8 «Correr» → elegiste «run».',
