@@ -143,6 +143,12 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       wait lines (action skip) are hidden unless --all; -n counts after that)
   agent-bus trust <dir> [--imports]   (pre-accept Claude folder trust, only inside ~/work or AGENT_BUS_TRUST_ROOTS; --imports: also
                           its «Allow external CLAUDE.md file imports?»)
+  agent-bus permission show <session id> | answer <session id> | result <ask id>   (JSON, for the page /permiso of the
+      web app: the open permission dialog of a session, and the owner's answer to it on stdin. `answer` presses a key
+      only with a signature of the owner's passkey (Face ID) for that exact dialog: no agent can answer one with it. A
+      laptop session gives {state: asking, ask: id}; `result` reads what the laptop said at its next pull, about 20 s)
+  agent-bus passkey status | add | forget   (the public key of that passkey on this machine. add: JSON on stdin, from
+      the web app; a key that is there is never replaced. forget: this machine only. The phone rings at each change)
   agent-bus router-host   (where the Slack router runs: local = laptop, or server; file ~/.config/agent-bus/router-host)
 
 Roles (~/.config/agent-bus/role, or env AGENT_BUS_ROLE):
@@ -484,6 +490,8 @@ CREATE TABLE IF NOT EXISTS initiative_items(id INTEGER PRIMARY KEY AUTOINCREMENT
   wait_kind TEXT NOT NULL DEFAULT '', wait_since TEXT, ref TEXT NOT NULL DEFAULT '', lane TEXT NOT NULL DEFAULT 'small',
   tier TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'native', source_ref TEXT NOT NULL DEFAULT '', pos INTEGER NOT NULL DEFAULT 0,
   created_at TEXT, created_by TEXT, updated_at TEXT, updated_by TEXT, done_at TEXT);
+CREATE TABLE IF NOT EXISTS phone_asks(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, kind TEXT NOT NULL,
+  data TEXT, at TEXT, done_at TEXT, result TEXT);
 CREATE INDEX IF NOT EXISTS initiative_items_slug ON initiative_items(slug, state);
 CREATE UNIQUE INDEX IF NOT EXISTS initiative_items_github ON initiative_items(slug, source_ref) WHERE source='github';
 """
@@ -2553,14 +2561,15 @@ def sweep_error(sweep, e):
         pass
 
 
-def harness_alarm(key, title="", text="", wait=True, log_only=False, repeat_min=None, end=False):
+def harness_alarm(key, title="", text="", wait=True, log_only=False, repeat_min=None, end=False, url=None):
     """Loud failure channel that does not depend on Polar (the harness-alarm tool). Never raises.
     True when a channel took it. HARNESS_ALARM=0 turns it off; HARNESS_ALARM_BIN sets the tool path.
     wait=False starts it and returns True at once: for a caller that must not hold a delivery for the alarm's
     60 s (its result is then only in the alarm's own log).
     log_only=True: a notice that asks nothing of the owner; it goes to the alarm log, with no push.
     repeat_min: minutes in which the same key does not ring again (None: 60, the default of harness-alarm).
-    end=True: the stop of this key is over; no notice, and the next stop is a new one."""
+    end=True: the stop of this key is over; no notice, and the next stop is a new one.
+    url: the page of the web app that the notice opens (a path; default its home)."""
     if os.environ.get("HARNESS_ALARM") == "0":
         return False
     bin_ = (os.environ.get("HARNESS_ALARM_BIN") or shutil.which("harness-alarm")
@@ -2569,6 +2578,8 @@ def harness_alarm(key, title="", text="", wait=True, log_only=False, repeat_min=
         cmd = [bin_] + (["--log-only"] if log_only else ["--end"] if end else []) + ["--key", key]
         cmd += (["--title", title] if title else []) + (["--text", text[:300]] if text else [])
         cmd += ["--repeat-min", str(repeat_min)] if repeat_min else []
+        cmd += ["--url", url] if url else []
+        cmd += ["--url", url] if url else []
         if not wait:
             subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
@@ -2597,14 +2608,14 @@ def push_name(c, sid):
     return name + (" en el servidor" if host == SERVER_LABEL else " en tu laptop" if host == "local" else f" en {host}")
 
 
-def stuck_push(c, sid, what, todo, new=False):
+def stuck_push(c, sid, what, todo, new=False, url=None):
     """Ring the owner's phone for a session that waits for him: a dialog, a full box, a row that stopped. One key for
     each session, so the watchers that see the same stop ring once. Call it at every look while the stop lasts:
     harness-alarm holds the limit (STUCK_PUSH_MIN), and tries again a push that failed. new=True: this look found a
-    new stop (NEW_STOP_MIN). Never waits, never raises."""
+    new stop (NEW_STOP_MIN). url: the page of the web app that the notice opens. Never waits, never raises."""
     try:
         return harness_alarm("agent-bus:stuck:" + sid[:8], f"Se atoró {push_name(c, sid)}: {what}", todo, wait=False,
-                             repeat_min=NEW_STOP_MIN if new else STUCK_PUSH_MIN)
+                             repeat_min=NEW_STOP_MIN if new else STUCK_PUSH_MIN, **({"url": url} if url else {}))
     except Exception as e:
         log_line(f"stuck push for {sid[:8]} failed: {type(e).__name__}")
         return False
@@ -13325,7 +13336,7 @@ def pull(c, max_n=5, budget=60.0):
             clear_taken_over_markers(c)
             for sid in reap_taken_over(c, agents=agents):
                 out.append(f"closed laptop copy of {sid[:8]}: {SERVER_LABEL} took it over")
-        for step in (lambda: laptop_heartbeat(c, agents), reap, lambda: stage_idle(c, agents=agents),
+        for step in (lambda: laptop_heartbeat(c, agents), lambda: out.extend(laptop_phone_asks(c)), reap, lambda: stage_idle(c, agents=agents),
                      lambda: harness_follow(c)):
             try:  # one failing step does not stop the others
                 step()
@@ -13466,6 +13477,7 @@ def pull(c, max_n=5, budget=60.0):
             log_line(f"stuck sweep: {e}")
         try:
             if scan_due("stuck-watch", STUCK_WATCH_EVERY):
+                phone_asks_clean(c)
                 stuck_watch(c)
         except BusOffline:
             raise
@@ -14395,6 +14407,325 @@ def laptop_stops(c):
     return out
 
 
+# ---- a permission answered from the phone (the web app, with Face ID) -----------------
+# The owner answers a permission dialog from the web app with their own tap. No agent and no command of the bus
+# answers one: the machine that presses the key checks the signature of the passkey itself. The signature covers
+# the session, the exact text of the dialog, the choice, a nonce that works once and the end time.
+# Limit: agents run as the owner's macOS user, so this does not stop one that types into tmux or changes this file
+# or the key.
+PERMISSION_TTL = 600     # s: an answer is valid this long after the page read the dialog
+PERMISSION_KEYS = {"yes": "Enter", "no": "Escape"}  # «Yes» once: only with the cursor on it. Never a row by its number.
+PERMISSION_FRAME = re.compile(r"─{20,}")
+PERMISSION_YES = " ❯ 1. Yes"
+BLANK_LETTERS = "\u115f\u1160\u2800\u3164\uffa0"  # they look like a space and are no space for Unicode
+PHONE_ASK_KEEP_S = 900   # s: a request of the page, with the text of its dialog, leaves the bus after this
+P256_SPKI = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d03010703420004")  # then the 64 bytes of the point
+OPENSSL = "/usr/bin/openssl"  # a fixed path: never one that PATH or the caller chooses
+
+
+def passkey_path():
+    """The public key of the owner's passkey on this machine. No environment variable moves it, HOME included: with
+    one, a command could bring its own key."""
+    import pwd
+    return os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".config/agent-bus/owner-passkey.json")
+
+
+def owner_passkey():
+    try:
+        with open(passkey_path()) as fh:
+            k = json.load(fh)
+        return k if isinstance(k, dict) and k.get("id") and k.get("spki") and k.get("origin") else None
+    except (OSError, ValueError):
+        return None
+
+
+def b64u(raw):
+    import base64
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def unb64u(text):
+    import base64
+    text = str(text)
+    if not re.fullmatch(r"[\w-]*", text, re.A):
+        raise ValueError("not base64url")
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def permission_view(out):
+    """The permission dialog that is open at the bottom of this screen as {tool, agent, text, digest}, or None when it
+    is not one that the phone may answer. Stricter than open_dialog, because a key follows. A command can hold any text,
+    a false frame included, but Claude Code draws it with a margin. So: the last full line «────» at column 0 is the
+    frame, every line under it has a margin (or is the «╌╌╌╌» around a command), the first one is a known title, one
+    row is exactly «❯ 1. Yes» under a «Do you want to…», the last row is a «No», and «esc to cancel» follows. A dialog
+    that is taller than its pane has no frame on the screen: None. `digest` covers all of it with its options; `text`
+    is what he reads: secrets cut, and a character that is invisible or turns the text around shown by its code.
+    `cut`: a secret was cut, and the cut can also hide a command, so the phone may only say No."""
+    lines = [l.rstrip(" \r") for l in (out or "").split("\n")]  # never splitlines(): U+2028 in a command would start a line
+    top = max((i for i, l in enumerate(lines) if PERMISSION_FRAME.fullmatch(l)), default=None)
+    if top is None:
+        return None
+    body = lines[top + 1:]
+    if any(l and l[0] not in " ╌" for l in body) or body.count(PERMISSION_YES) != 1:
+        return None
+    head = next((l.strip() for l in body if l), "")
+    name = SUBAGENT_ASKS.sub("", head)
+    title = re.fullmatch(r"([a-z ]+?)(?: \([^()]*\))?", name, re.I)
+    tool = DIALOG_TOOL.get(title.group(1).lower()) if title else None
+    yes = body.index(PERMISSION_YES)
+    ask = next((l for l in reversed(body[:yes]) if l), "")
+    rows = [(i, m.group(1)) for i, l in enumerate(body) if i > yes and (m := re.match(r"   \d+\. (\S.*)", l))]
+    if not tool or not ask.startswith(" Do you want to") or not rows or not re.match(r"No\b", rows[-1][1]):
+        return None
+    below = [l for l in body[rows[-1][0] + 1:] if l]
+    if len(below) > 4 or not any("esc to cancel" in l.lower() for l in below) or any("❯" in l for l in body[yes + 1:]):
+        return None
+    import unicodedata
+    raw = "\n".join(body[:yes]).strip("\n")
+    joined = re.sub(r"\n │ +", "", raw)  # a secret can go on in the next row
+    cut = strip_secrets(raw) != raw or strip_secrets(joined) != joined
+    text = "".join(ch if ch in "\n " or unicodedata.category(ch) not in ("Cc", "Cf", "Co", "Cn", "Zl", "Zp", "Zs") and ch not in BLANK_LETTERS
+                   else f"⟨U+{ord(ch):04X}⟩" for ch in (strip_secrets(strip_secrets(joined)) if cut else raw))
+    return {"tool": tool, "agent": name != head, "text": text, "cut": cut,
+            "digest": hashlib.sha256("\n".join(body[:rows[-1][0] + 1]).encode()).hexdigest()}
+
+
+def permission_challenge(sid, digest, choice, nonce, exp):
+    """What the passkey signs, as base64url."""
+    return b64u(hashlib.sha256(json.dumps(["agent-bus permission v1", sid, digest, choice, nonce, int(exp)]).encode()).digest())
+
+
+def permission_card(sid, out):
+    """What the page shows for the screen `out` of a session: {state: open|other|none|unread, …}. `open` carries one
+    challenge for each choice; both have the same nonce, so only one of them can press a key."""
+    view = permission_view(out)
+    if not view:
+        return {"state": "unread" if not (out or "").strip() else "other" if open_dialog(out) is not None else "none"}
+    nonce, exp = b64u(os.urandom(18)), int(time.time()) + PERMISSION_TTL
+    return dict(view, state="open", nonce=nonce, exp=exp,
+                challenge={k: permission_challenge(sid, view["digest"], k, nonce, exp) for k in PERMISSION_KEYS if k == "no" or not view["cut"]})
+
+
+def passkey_signed(key, challenge, a):
+    """True when the assertion `a` {id, client, auth, sig} (base64url) is a signature of `challenge` with the passkey
+    `key`, made on the web app's own address and with the person verified (Face ID or the code of the phone)."""
+    import tempfile
+    try:
+        client, auth, sig = (unb64u(a[k]) for k in ("client", "auth", "sig"))
+        said = json.loads(client.decode())
+        host = re.fullmatch(r"https://([^/:]+)(?::\d+)?", key["origin"]).group(1)
+        if (a["id"] != key["id"] or said["type"] != "webauthn.get" or said["challenge"] != challenge
+                or said["origin"] != key["origin"] or said.get("crossOrigin")):
+            return False
+        if len(auth) < 37 or auth[:32] != hashlib.sha256(host.encode()).digest() or auth[32] & 5 != 5:  # present, verified
+            return False
+        spki = unb64u(key["spki"])
+        import base64
+        with tempfile.TemporaryDirectory(prefix="agent-bus-") as d:
+            files = {"key": b"-----BEGIN PUBLIC KEY-----\n" + base64.encodebytes(spki) + b"-----END PUBLIC KEY-----\n",
+                     "sig": sig, "data": auth + hashlib.sha256(client).digest()}
+            for name, raw in files.items():
+                with open(os.path.join(d, name), "wb") as fh:
+                    fh.write(raw)
+            return subprocess.run([OPENSSL, "dgst", "-sha256", "-verify", os.path.join(d, "key"), "-signature",
+                                   os.path.join(d, "sig"), os.path.join(d, "data")], capture_output=True, timeout=10).returncode == 0
+    except Exception:
+        return False
+
+
+def nonce_first_use(sid, a):
+    """Write the answer in permission-answers.jsonl of this machine (the record of each key that a tap pressed).
+    Returns None at the first use of its nonce. Else, and when the file cannot be written: no key, and what to say, the
+    result of the first time when the same answer comes again (the laptop lost the link after the key), or `used`."""
+    import fcntl
+    try:
+        with open(os.path.join(state_dir(), "permission-answers.jsonl"), "a+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            fh.seek(0)
+            old = [json.loads(l) for l in fh if json.dumps(a["nonce"]) in l]
+            if old:
+                return next((o["result"] for o in old if o.get("result") and o["choice"] == a["choice"]), "used")
+            fh.write(json.dumps({"at": now(), "session": sid, "choice": a["choice"], "nonce": a["nonce"], "digest": a["digest"]}) + "\n")
+            return None
+    except (OSError, ValueError):
+        return "used"
+
+
+def nonce_result(sid, a, result):
+    try:
+        with open(os.path.join(state_dir(), "permission-answers.jsonl"), "a") as fh:
+            fh.write(json.dumps({"at": now(), "session": sid, "choice": a["choice"], "nonce": a["nonce"], "result": result}) + "\n")
+    except OSError:
+        pass
+    return result
+
+
+def press_permission(sid, host, place, a, wait=0.5):
+    """Press the owner's signed answer `a` {choice, digest, nonce, exp, id, client, auth, sig} at the dialog of `place`.
+    Returns done | no-key | expired | bad-signature | used | changed | not-confirmed. Only `done` and `not-confirmed`
+    pressed a key, and never more than one."""
+    key = owner_passkey()
+    if not key:
+        return "no-key"
+    try:
+        choice, digest, nonce, exp = a["choice"], str(a["digest"]), str(a["nonce"]), int(a["exp"])
+        left = exp - time.time()
+        if choice not in PERMISSION_KEYS or len(nonce) < 20:
+            return "bad-signature"
+    except (KeyError, TypeError, ValueError):
+        return "bad-signature"
+    if not 0 < left <= PERMISSION_TTL + 60:  # 60: the clocks of the two machines
+        return "expired"
+    if not passkey_signed(key, permission_challenge(sid, digest, choice, nonce, exp), a):
+        return "bad-signature"
+    before = nonce_first_use(sid, a)
+    if before:
+        return before
+    same = lambda out: (permission_view(out) or {}).get("digest") == digest
+    view = permission_view(place_screen(host, place)) or {}
+    if view.get("digest") != digest or view["cut"] and choice == "yes":
+        return nonce_result(sid, a, "changed")
+    press_key(host, place, PERMISSION_KEYS[choice])
+    for _ in range(8):  # press_key cannot say on the laptop that it failed: the screen does
+        time.sleep(wait)
+        out = place_screen(host, place)
+        if out.strip() and not same(out):
+            return nonce_result(sid, a, "done")
+    return nonce_result(sid, a, "not-confirmed")
+
+
+def phone_ask(c, sid, kind, data):
+    """Leave a request of the page for the laptop (laptop_phone_asks). Returns its id."""
+    with c:
+        return c.execute("INSERT INTO phone_asks(session_id, kind, data, at) VALUES(?,?,?,?)",
+                         (sid, kind, json.dumps(data), now())).lastrowid
+
+
+def permission_place(c, sid):
+    """(host, place) of a live session: its tmux, None for the place of a laptop session. (None, None): it is gone,
+    or on a machine where the bus types nothing."""
+    s = c.execute("SELECT host, tmux FROM sessions WHERE session_id=? AND ended_at IS NULL", (sid,)).fetchone()
+    if not s or not bus_machine(s["host"]):
+        return None, None
+    host = s["host"] or "local"
+    return host, (s["tmux"] or "task-w" + sid[:8]) if host == SERVER_LABEL else None
+
+
+def permission_show(c, sid):
+    """permission_card of a server session, or {state: asking, ask: id}: the laptop answers at its next pull."""
+    host, place = permission_place(c, sid)
+    if not host:
+        return {"state": "gone"}
+    if place:
+        return permission_card(sid, place_screen(host, place))
+    return {"state": "asking", "ask": phone_ask(c, sid, "view", {}), "away": bool(laptop_away(c))}
+
+
+def permission_answer(c, sid, a):
+    """Give the owner's signed answer to the machine of the session: {state: result, result} or {state: asking, ask}."""
+    host, place = permission_place(c, sid)
+    if not host or not isinstance(a, dict):
+        return {"state": "gone"}
+    if not place:
+        return {"state": "asking", "ask": phone_ask(c, sid, "answer", a), "away": bool(laptop_away(c))}
+    return {"state": "result", "result": permission_record(c, sid, a, press_permission(sid, host, place, a))}
+
+
+def permission_record(c, sid, a, result):
+    with c:
+        event(c, sid, "permission-answer", {"choice": a.get("choice"), "digest": str(a.get("digest"))[:16], "result": result})
+    return result
+
+
+def phone_ask_result(c, ask):
+    r = c.execute("SELECT done_at, result FROM phone_asks WHERE id=?", (ask,)).fetchone()
+    if not r:
+        return {"state": "gone"}
+    return json.loads(r["result"]) if r["done_at"] else {"state": "asking", "ask": ask, "away": bool(laptop_away(c))}
+
+
+def laptop_phone_asks(c):
+    """The laptop: answer what the page asked (phone_asks): the text of a dialog, a signed answer, or the passkey that
+    the owner enrolled in the web app. Runs at each pull; with no request it is one read. Returns one line for each."""
+    rows = c.execute("SELECT id, session_id, kind, data FROM phone_asks WHERE done_at IS NULL AND (kind='passkey' OR at>?) "
+                     "ORDER BY id", (ago_s(PHONE_ASK_KEEP_S),)).fetchall()
+    agents, out = None, []
+    for r in rows:
+        sid, data = r["session_id"], json.loads(r["data"] or "{}")
+        if r["kind"] == "passkey":
+            res = {"state": "result", "result": passkey_pin(data)}
+        else:
+            agents = laptop_agents() if agents is None else agents
+            if agents is None:
+                continue  # Herdr did not answer: the next pull tries again
+            pane = (agents.get(sid) or (None,))[0]
+            if not pane:
+                res = {"state": "gone"}
+            elif r["kind"] == "view":
+                res = permission_card(sid, place_screen("local", pane))
+            else:
+                res = {"state": "result", "result": permission_record(c, sid, data, press_permission(sid, "local", pane, data))}
+        with c:
+            c.execute("UPDATE phone_asks SET done_at=?, result=? WHERE id=?", (now(), json.dumps(res), r["id"]))
+        out.append(f"phone {r['kind']} for {sid[:8] or 'this laptop'}: {res.get('result') or res['state']}")
+    return out
+
+
+def phone_asks_clean(c):
+    """The text of a command must not stay in the bus."""
+    with c:
+        c.execute("DELETE FROM phone_asks WHERE at<? AND (kind<>'passkey' OR done_at IS NOT NULL)", (ago_s(PHONE_ASK_KEEP_S),))
+
+
+def passkey_pin(k):
+    """Keep the first passkey on this machine. Returns saved | same | bad | other: a key that is there is never
+    replaced, and the phone rings when one tries."""
+    try:
+        spki = unb64u(k["spki"])
+        if (len(spki) != 91 or not spki.startswith(P256_SPKI) or not unb64u(k["id"])
+                or not re.fullmatch(r"https://[a-z0-9.-]+(:\d+)?", k["origin"])):
+            return "bad"
+    except (KeyError, TypeError, ValueError):
+        return "bad"
+    old, where = owner_passkey(), "la laptop" if this_host() == "local" else "el servidor"
+    if old:
+        if all(old[f] == k[f] for f in ("id", "spki", "origin")):
+            return "same"
+        harness_alarm("agent-bus:passkey", f"Alguien intentó cambiar tu Face ID en {where}", "No se cambió. Si no fuiste tú, avisa a una sesión.")
+        return "other"
+    path = passkey_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return "other"
+    with os.fdopen(fd, "w") as fh:
+        json.dump({"id": k["id"], "spki": k["spki"], "origin": k["origin"], "at": now()}, fh)
+    harness_alarm("agent-bus:passkey:" + this_host(), f"Tu Face ID ya contesta permisos en {where}", "Si no fuiste tú, avisa a una sesión.")
+    return "saved"
+
+
+def passkey_cli(c, sub):
+    """`agent-bus passkey status|add|forget`. add: {id, spki, origin} on stdin, from the web app; the laptop gets it at its next
+    pull. forget works on this machine only, and rings the phone."""
+    if sub == "add":
+        k = json.loads(sys.stdin.read())
+        res = passkey_pin(k)
+        if res in ("saved", "same") and this_host() == SERVER_LABEL:
+            phone_ask(c, "", "passkey", {f: k[f] for f in ("id", "spki", "origin")})
+        return {"result": res}
+    if sub == "forget":
+        try:
+            os.remove(passkey_path())
+        except FileNotFoundError:
+            return {"result": "none"}
+        harness_alarm("agent-bus:passkey", "Se borró tu Face ID para contestar permisos", "Si no lo pediste, avisa a una sesión.")
+        return {"result": "forgotten"}
+    k = owner_passkey()
+    r = c.execute("SELECT done_at, result FROM phone_asks WHERE kind='passkey' ORDER BY id DESC LIMIT 1").fetchone()
+    return {"id": k and k["id"], "origin": k and k["origin"], "laptop": None if not r else json.loads(r["result"])["result"] if r["done_at"] else "waiting"}
+
+
 def stuck_watch(c, now_s=None):
     """Ring the phone while a session waits for the owner at a dialog for DIALOG_MIN min, also with no message in its
     queue, and end its key when the screen moves on. The screens of the server are read here; the laptop reports its
@@ -14460,7 +14791,7 @@ def stuck_watch(c, now_s=None):
         stuck_push(c, sid, what, " ".join(x for x in (
             ask and ask.rstrip(". ") + ".", f"Hay {queue['n']} mensaje(s) en espera." if queue["n"] else "",
             "Ese subagente espera hasta que contestes." if (what or "").startswith(SUBAGENT_WORDS)
-            else "Está parada hasta que contestes.") if x))
+            else "Está parada hasta que contestes.") if x), url=f"/permiso/{sid}" if "pide permiso" in (what or "") else None)
         rang.append(sid)
     for sid, e in st.items():
         if sid not in new:
@@ -15599,6 +15930,14 @@ def cli(argv):
             if not h or h["host"] in (None, "", "local"):
                 pin_mark_tab(c, sid, pane=new_pane)
         print("ok")
+    elif cmd == "passkey" and pos[:1] in (["status"], ["add"], ["forget"]):
+        print(json.dumps(passkey_cli(c, pos[0])))
+    elif cmd == "permission" and pos[:1] == ["show"]:
+        print(json.dumps(permission_show(c, pos[1]), ensure_ascii=False))
+    elif cmd == "permission" and pos[:1] == ["answer"]:
+        print(json.dumps(permission_answer(c, pos[1], json.loads(sys.stdin.read()))))
+    elif cmd == "permission" and pos[:1] == ["result"]:
+        print(json.dumps(phone_ask_result(c, int(pos[1])), ensure_ascii=False))
     elif cmd == "claim":
         sid = need_session(args)
         role = flag(args, "--role") or "primary"

@@ -198,7 +198,7 @@ class StuckBoxTest(Base):
 
     def phone(self):
         phone = Phone()
-        p = mock.patch.object(bus, 'harness_alarm', lambda k, t='', x='', wait=True, repeat_min=None, end=False:
+        p = mock.patch.object(bus, 'harness_alarm', lambda k, t='', x='', wait=True, repeat_min=None, end=False, url=None:
                               self.assertIs(wait, False) or phone.call(k, t, repeat_min, end=end, now=self.t))
         p.start()
         self.addCleanup(p.stop)

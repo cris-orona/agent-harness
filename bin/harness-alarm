@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """harness-alarm: make one delivery failure loud, through a channel that does not use Polar.
 
-  harness-alarm --key K --title T [--text X] [--repeat-min 60]
+  harness-alarm --key K --title T [--text X] [--repeat-min 60] [--url /path]
   harness-alarm --clear --key K --title "Ya volvió: ..." [--text X]
   harness-alarm --end --key K
   harness-alarm --log-only --key K --title T [--text X]
@@ -38,7 +38,7 @@ call takes less than 60 s, the time its callers give it. Exit 0 when a channel w
 
 Env (all optional):
   HARNESS_ALARM_STATE_DIR    default ~/.local/state/harness-alarm
-  HARNESS_ALARM_PUSH_CMD     push command prefix; `send --title T --body B --url / --tag K` is added.
+  HARNESS_ALARM_PUSH_CMD     push command prefix; `send --title T --body B --url U --tag K` is added.
                              Unset: no push channel.
   HARNESS_ALARM_PUSH_CWD     where that command runs (default: the current folder)
   HARNESS_ALARM_SSH_CMD      ssh prefix for the laptop (default: ssh -o BatchMode=yes -o ConnectTimeout=8
@@ -148,13 +148,13 @@ def run(cmd, cwd=None, timeout=PUSH_S):
         return 255
 
 
-def push(title, text, tag=""):
+def push(title, text, tag="", url="/"):
     """The exit code of the push: 0 sent, HELD held back, 255 when no push command is set."""
     raw = os.environ.get("HARNESS_ALARM_PUSH_CMD")
     if not raw:
         return 255  # no push command set: skip this channel
     cwd = os.environ.get("HARNESS_ALARM_PUSH_CWD") or ""
-    cmd = shlex.split(raw) + ["send", "--title", title, "--body", text, "--url", "/"]
+    cmd = shlex.split(raw) + ["send", "--title", title, "--body", text, "--url", url]
     cwd = cwd if os.path.isdir(cwd) else None
     return run(cmd + (["--tag", tag] if tag else []), cwd=cwd)
 
@@ -237,9 +237,9 @@ def slack_dm(title, text):
         return False
 
 
-def server_send(title, text, key):
+def server_send(title, text, key, url="/"):
     """The server's channels: "push", "slack", "held" or None."""
-    rc = push(title, text, key)
+    rc = push(title, text, key, url)
     return "push" if rc == 0 else "held" if rc == HELD else "slack" if slack_dm(title, text) else None
 
 
@@ -259,8 +259,8 @@ def open_state(key):
     return d, os.path.join(d, "state.json"), hold(d, key)
 
 
-def alarm(key, title, text="", repeat_min=60):
-    """Return (ok, how). Never raises."""
+def alarm(key, title, text="", repeat_min=60, url="/"):
+    """Return (ok, how). url: the page of the web app that a tap on the notice opens. Never raises."""
     if os.environ.get("HARNESS_ALARM") == "0":
         return True, "off"
     d, sp, lock = open_state(key)
@@ -273,9 +273,9 @@ def alarm(key, title, text="", repeat_min=60):
     how = None
     server = role() == "server"
     if server:
-        how = server_send(title, text, key)
+        how = server_send(title, text, key, url)
     else:
-        got = over_ssh(["--key", key, "--title", title, "--text", text, "--repeat-min", str(repeat_min)])
+        got = over_ssh(["--key", key, "--title", title, "--text", text, "--repeat-min", str(repeat_min), "--url", url])
         if got == "suppressed":  # the server's quiet time holds it: nothing rang, so nothing is recorded here
             return True, "suppressed"
         how = "held" if got == "held" else "ssh" if got else None
@@ -348,7 +348,7 @@ def record(key, title, text=""):
 
 def main(argv):
     try:
-        a = {"repeat-min": 60, "text": ""}
+        a = {"repeat-min": 60, "text": "", "url": "/"}
         i = 0
         while i < len(argv):
             if argv[i] in ("--log-only", "--clear", "--end"):
@@ -369,7 +369,7 @@ def main(argv):
         elif a.get("clear"):
             ok, how = clear(a["key"], a["title"], a["text"])
         else:
-            ok, how = alarm(a["key"], a["title"], a["text"], int(a["repeat-min"]))
+            ok, how = alarm(a["key"], a["title"], a["text"], int(a["repeat-min"]), a["url"])
         print(how)
         return 0 if ok else HELD if how == "held" else 1
     except Exception:
