@@ -12239,9 +12239,9 @@ def overload_log(lines):
 def overload_signal():
     """(overloaded, text). Swap and free memory, plus the kernel's own
     pressure level. A value that cannot be read is never an overload."""
-    m = re.search(r"total = ([\d.]+)M\s+used = ([\d.]+)M", local_out("sysctl", "-n", "vm.swapusage"))
+    m = re.search(r"total = ([\d.]+)M\s+used = ([\d.]+)M", local_out("/usr/sbin/sysctl", "-n", "vm.swapusage"))
     f = re.search(r"free percentage: (\d+)%", local_out("memory_pressure"))
-    lv = local_out("sysctl", "-n", "kern.memorystatus_vm_pressure_level").strip()
+    lv = local_out("/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level").strip()
     if not m or not f or not lv.isdigit():
         return False, "memory not readable"
     share = float(m.group(2)) / float(m.group(1)) if float(m.group(1)) else 0.0
