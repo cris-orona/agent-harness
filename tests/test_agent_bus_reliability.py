@@ -696,6 +696,149 @@ class StuckBoxTest(Base):
         self.assertEqual(bus.stuck_sweep(self.c), [A])
 
 
+class LeaderNoticeTest(Base):
+    """The live leader hears once of a stuck session (stuck_watch) and of a model limit on the laptop."""
+    NOW, KEY = 1e9, StuckBoxTest.KEY
+    # the helpers of StuckBoxTest, without its tests
+    phone, watch, close_rows, laptop, far_watch, add = (getattr(StuckBoxTest, k) for k in (
+        'phone', 'watch', 'close_rows', 'laptop', 'far_watch', 'add'))
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(bus, 'place_screen', lambda host, place, color=False: self.screen)
+        p.start()
+        self.addCleanup(p.stop)
+        self.screen = ''
+        self.session(A, host=bus.SERVER_LABEL, tmux='task-wa', title='Case Alpha')
+        self.ring = self.phone()
+        self.session(B, host=bus.SERVER_LABEL, tmux='task-lead', title='Líder')
+        self.assertEqual(bus.lane_take(self.c, 'leader', B)[0], 0)
+        self.acct = os.path.join(self.tmp.name, 'account.json')
+        for p in (mock.patch.dict(os.environ, {'AGENT_BUS_ACCOUNT_STATE': self.acct}),
+                  mock.patch.object(bus, 'herdr_json', self.no_key), mock.patch.object(bus, 'answer_limit_screen', self.no_key)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def no_key(self, *a, **k):
+        self.fail('a notice must not press a key or call Herdr: %r' % (a,))
+
+    def told(self):
+        return self.c.execute("SELECT * FROM deliveries WHERE source='agent-bus' ORDER BY id").fetchall()
+
+    def test_a_stuck_server_session_is_told_once_for_each_stop(self):
+        for m in (0, 4):
+            self.watch(m, PERMISSION)
+        self.assertEqual(self.told(), [])                           # not before the phone rings
+        for m in (6, 12, 400):
+            self.watch(m, PERMISSION)
+        row, = self.told()
+        self.assertEqual((row['session_id'], row['live_only'], row['done_at']), (B, 1, None))
+        self.assertIn('«Case Alpha» en el servidor (%s)' % A[:8], row['text'])
+        self.assertIn('pide permiso', row['text'])
+        self.assertIn('lo contesta el dueño, no tú', row['text'])
+        for m in (410, 416):
+            self.watch(m, PERMISSION.replace('build', 'dist'))      # another dialog
+        self.assertEqual(len(self.told()), 2)
+        self.watch(420, WORKING)
+        for m in (430, 436):
+            self.watch(m, PERMISSION)                               # the first dialog again: a new stop
+        self.assertEqual(len(self.told()), 3)
+
+    def test_a_stuck_laptop_session_is_told_once_from_the_server(self):
+        with self.c:
+            self.c.execute("UPDATE sessions SET host='local' WHERE session_id=?", (A,))
+        self.laptop(REAL)
+        for m in (1, 6, 30):
+            self.far_watch(m)
+        row, = self.told()
+        self.assertIn('en tu laptop', row['text'])
+
+    def test_the_leader_is_not_told_about_itself(self):
+        with mock.patch.object(bus, 'server_screens', lambda: {'task-lead': PERMISSION}):
+            rang = [bus.stuck_watch(self.c, self.t + m * 60) for m in (0, 6)]
+        self.assertEqual(rang, [[], [B]])                           # the phone still rings
+        self.assertEqual(self.told(), [])
+
+    def test_no_live_leader_gets_nothing_and_the_next_one_hears_it(self):
+        with self.c:
+            self.c.execute('UPDATE sessions SET parked_at=? WHERE session_id=?', (bus.now(), B))
+        for m in (0, 6):
+            self.watch(m, PERMISSION)
+        with self.c:
+            self.c.execute('UPDATE sessions SET parked_at=NULL, ended_at=? WHERE session_id=?', (bus.now(), B))
+        self.assertEqual(self.watch(7, PERMISSION), [A])
+        self.assertEqual(self.told(), [])
+        self.session(C, host=bus.SERVER_LABEL, tmux='task-new')
+        self.assertEqual(bus.lane_take(self.c, 'leader', C)[0], 0)
+        for m in (8, 9):
+            self.watch(m, PERMISSION)
+        self.assertEqual([r['session_id'] for r in self.told()], [C])
+
+    def test_a_notice_that_fails_does_not_stop_the_ring_and_goes_later(self):
+        with mock.patch.object(bus, 'delivery_add', side_effect=RuntimeError('x')):
+            self.assertEqual([self.watch(m, PERMISSION) for m in (0, 6)], [[], [A]])
+        self.assertEqual(self.told(), [])
+        self.watch(7, PERMISSION)
+        self.assertEqual(len(self.told()), 1)
+
+    def limit(self, minutes, *, agents=None, **scoped):
+        """One look of the laptop, `minutes` after NOW. scoped: session letter -> changes to its record, None = no record."""
+        rec = {sid(k): dict({'at': self.NOW, 'model': 'Fable', 'account': 'uno', 'until': self.NOW + 86400}, **v)
+               for k, v in scoped.items() if v is not None}
+        with open(self.acct, 'w') as fh:
+            json.dump({'current': 'uno', 'scoped': rec}, fh)
+        before = Path(self.acct).read_text()
+        live = {s: ('p1', 'blocked', True) for s in (A, C)} if agents is None else agents
+        with mock.patch.object(bus, 'laptop_agents', lambda: live):
+            out = bus.laptop_model_limits(self.c, self.NOW + minutes * 60)
+        self.assertEqual(Path(self.acct).read_text(), before)            # no other account, no other model
+        return out
+
+    def on_two_laptop_sessions(self):
+        self.session(A, host='local')
+        self.session(C, host='local', title='Otra tarea')
+
+    def test_a_model_limit_on_the_laptop_is_told_once_in_one_message(self):
+        self.on_two_laptop_sessions()
+        self.assertEqual(self.limit(9, a={}, c={}), [])
+        self.assertEqual(self.limit(11, a={}, c={}), [A, C])
+        self.assertEqual(self.limit(300, a={}, c={}), [])
+        row, = self.told()
+        self.assertEqual((row['session_id'], row['live_only']), (B, 1))
+        for words in ('2 sesión(es)', A[:8], C[:8], 'Fable de la cuenta uno', 'el bus no cambió de modelo ni de cuenta'):
+            self.assertIn(words, row['text'])
+        self.assertEqual(self.limit(310), [])                       # it worked again: the record is gone
+        self.assertEqual(self.limit(330, a={'at': self.NOW + 315 * 60}), [A])
+        self.assertEqual(len(self.told()), 2)
+
+    def test_a_session_that_works_is_closed_parked_or_past_its_reset_is_not_told(self):
+        self.on_two_laptop_sessions()
+        self.assertEqual(self.limit(11, a={}, agents={A: ('p1', bus.HERDR_WORKING, True)}), [])
+        self.assertEqual(self.limit(12, a={}, agents={}), [])
+        self.assertEqual(self.limit(13, a={'until': self.NOW + 60}), [])
+        with self.c:
+            self.c.execute('UPDATE sessions SET parked_at=? WHERE session_id=?', (bus.now(), A))
+        self.assertEqual(self.limit(14, a={}), [])
+        self.assertEqual(self.told(), [])
+
+    def test_a_model_limit_waits_for_a_live_leader(self):
+        self.on_two_laptop_sessions()
+        with self.c:
+            self.c.execute('UPDATE sessions SET parked_at=? WHERE session_id=?', (bus.now(), B))
+        self.assertEqual(self.limit(11, a={}), [])
+        with self.c:
+            self.c.execute('UPDATE sessions SET parked_at=NULL WHERE session_id=?', (B,))
+        self.assertEqual(self.limit(12, a={}), [A])
+
+    def test_no_state_file_or_an_odd_one_is_quiet(self):
+        with mock.patch.object(bus, 'laptop_agents', self.no_key):
+            self.assertEqual(bus.laptop_model_limits(self.c, self.NOW), [])
+            for text in ('', '[]', '{"scoped": null}', '{"scoped": {"x": 1}}'):
+                with open(self.acct, 'w') as fh:
+                    fh.write(text)
+                self.assertEqual(bus.laptop_model_limits(self.c, self.NOW), [], text)
+
+
 class LogChangeTest(Base):
     def test_same_message_is_logged_once_then_with_backoff(self):
         lines = []

@@ -13720,6 +13720,13 @@ def pull(c, max_n=5, budget=60.0):
             raise
         except Exception as e:
             log_line(f"laptop dialogs: {e}")
+        try:
+            if scan_due("laptop-model-limits", LAPTOP_SCAN_EVERY):
+                laptop_model_limits(c)
+        except BusOffline:
+            raise
+        except Exception as e:
+            log_line(f"laptop model limits: {e}")
     return out
 
 
@@ -14945,6 +14952,73 @@ def passkey_cli(c, sub):
     return {"id": k and k["id"], "origin": k and k["origin"], "laptop": None if not r else json.loads(r["result"])["result"] if r["done_at"] else "waiting"}
 
 
+def leader_notice(c, sids, ref, text):
+    """Queue one message for the live holder of the lane `leader`. False when nobody can read it now: no holder, a
+    parked one (not resumed for this), or the leader is one of `sids`, the sessions that the text is about."""
+    h = lane_holder(c, "leader")
+    if not h or h["parked"] or h["session_id"] in sids:
+        return False
+    delivery_add(c, h["session_id"], text, ref=ref, source="agent-bus", live_only=True)
+    return True
+
+
+def utc_minute(epoch):
+    return time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(epoch))
+
+
+def stuck_leader_text(c, sid, what, since, queued):
+    return (f"[interno] Aviso del bus: se atoró {push_name(c, sid)} ({sid[:8]}), desde {utc_minute(since)}: {what}. "
+            + (f"Hay {queued} mensaje(s) en espera para ella. " if queued else "")
+            + "El aviso al teléfono del dueño va aparte. Es solo un aviso, uno por cada vez que se atora: un permiso lo contesta el dueño, no tú.")
+
+
+MODEL_LIMIT_TELL_MIN = 10  # minutes: a session that goes on by itself after a model limit is not told
+
+
+def laptop_model_limits(c, now_s=None):
+    """The laptop: tell the leader, once for each stop, which sessions the limit of one model (Fable) stopped. The list
+    is the one claude-account keeps (`scoped` in its state file: it drops a session that worked again). Only a notice:
+    no key, no other model, no other account. model-limit-told.json = {session id: "model:until"}. Returns the ids told."""
+    now_s = time.time() if now_s is None else now_s
+    st = account_state()
+    stops = {sid: e for sid, e in (st.get("scoped") or {}).items() if isinstance(e, dict)}
+    path = os.path.join(state_dir(), "model-limit-told.json")
+    try:
+        with open(path) as fh:
+            told = json.load(fh)
+    except (OSError, ValueError):
+        told = {}
+    mark = lambda e: f"{e.get('model')}:{e.get('until')}"
+    keep = {sid: m for sid, m in told.items() if sid in stops}
+    due = {sid: e for sid, e in stops.items() if keep.get(sid) != mark(e)
+           and now_s - (e.get("at") or now_s) >= MODEL_LIMIT_TELL_MIN * 60 and (e.get("until") or now_s + 1) > now_s}
+    agents = laptop_agents() if due else {}
+    rows = []
+    for sid, e in sorted(due.items()):
+        if sid not in (agents or {}) or agents[sid][1] == HERDR_WORKING:
+            continue  # closed, not read, or it works again
+        if c.execute("SELECT 1 FROM sessions WHERE session_id=? AND COALESCE(host, 'local')='local' AND ended_at IS NULL "
+                     "AND parked_at IS NULL", (sid,)).fetchone():
+            rows.append((sid, e))
+    if rows:
+        lines = [f"- {sid[:8]} {push_name(c, sid)}: {e.get('model')} de la cuenta {e.get('account') or 'sin nombre'}, "
+                 f"desde {utc_minute(e['at'])}" + (f", vuelve {utc_minute(e['until'])}" if e.get("until") else "")
+                 for sid, e in rows]
+        ref = "model-limit:" + hashlib.sha1("\n".join(f"{sid}:{e['at']}" for sid, e in rows).encode()).hexdigest()[:16]
+        if leader_notice(c, {sid for sid, _ in rows}, ref, "\n".join(
+                [f"[interno] Aviso del bus: {len(rows)} sesión(es) de la laptop pararon porque se agotó un modelo."] + lines
+                + [f"Cuenta activa en la laptop: {st.get('current') or 'no se sabe'}. Es solo un aviso: el bus no cambió "
+                   "de modelo ni de cuenta."])):
+            keep.update((sid, mark(e)) for sid, e in rows)
+        else:
+            rows = []
+    if keep != told:
+        with open(path + ".tmp", "w") as fh:
+            json.dump(keep, fh)
+        os.replace(path + ".tmp", path)
+    return [sid for sid, _ in rows]
+
+
 def stuck_watch(c, now_s=None):
     """Ring the phone while a session waits for the owner at a dialog for DIALOG_MIN min, also with no message in its
     queue, and end its key when the screen moves on. The screens of the server are read here; the laptop reports its
@@ -14952,7 +15026,8 @@ def stuck_watch(c, now_s=None):
     person types there. Not for a parked session or one that waits on a Polar card, unless a message waits too
     (a resume that opened a menu). Presses no key and sends no card. stuck-watch.json = {session id: {since, sig}}:
     `sig` is the dialog's own text (open_dialog), so a clock or a counter around it changes nothing; another dialog is a
-    new stop with its own time. Returns the session ids that rang."""
+    new stop with its own time. The first ring of a stop also tells the live leader, once (`told`): the ring reaches only
+    the phone. Returns the session ids that rang."""
     now_s = time.time() if now_s is None else now_s
     screens = server_screens()  # None: not read. The laptop rows still count, and the others stay as they were
     path = os.path.join(state_dir(), "stuck-watch.json")
@@ -15012,6 +15087,13 @@ def stuck_watch(c, now_s=None):
             "Ese subagente espera hasta que contestes." if (what or "").startswith(SUBAGENT_WORDS)
             else "Está parada hasta que contestes.") if x), url=f"/permiso/{sid}" if "pide permiso" in (what or "") else None)
         rang.append(sid)
+        if not e.get("told"):
+            try:
+                if leader_notice(c, {sid}, f"stuck:{sid[:8]}:{sig}:{int(e['since'])}",
+                                 stuck_leader_text(c, sid, what, e["since"], queue["n"])):
+                    e["told"] = True
+            except Exception as x:  # the ring is out; the next look tries the notice again
+                log_line(f"stuck notice to the leader for {sid[:8]}: {type(x).__name__}")
     for sid, e in st.items():
         if sid not in new:
             end(sid)
