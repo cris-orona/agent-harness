@@ -54,7 +54,8 @@ default 2; 0 = no wait), AGENT_BUS_LANG (en or es: the owner-facing card text).
 The release desk's rehearsal cards are at least PROD_OP_REHEARSAL_HOURS apart: an open card is replaced at once;
 with no open card, a new one is refused until that long after the last one, and the time it opens is written to
 ~/.local/state/prod-op/rehearsal-due.json, for a watcher that wakes the desk then. `request script --urgent REASON`
-skips the wait and the card says why.
+skips the wait and the card says why; it is only for a rehearsal of the desk. A new card also does not wait when the
+owner asked for changes on the last one.
 
 Plugins: PROD_OP_PLUGINS=<dir>. prod-op imports each <dir>/*.py in name order and calls its `register(op)`.
 `op` is this module. A plugin adds one kind with
@@ -1319,13 +1320,14 @@ def space_rehearsals(spec, requester, urgent):
     `requester` and do not count."""
     if urgent or REHEARSAL_HOURS <= 0 or not is_desk_rehearsal(spec, requester):
         return
-    last = None
+    last, last_card = None, None
     for f in OPS.glob('*/op.json'):
         try:
             op = json.loads(f.read_text())
             if op.get('polar_id') and op['spec'].get('lane') not in ('A', 'S') and is_desk_rehearsal(op['spec'], op.get('requester')):
                 at = datetime.strptime(op['created_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
-                last = max(last or at, at)
+                if last is None or at > last:
+                    last, last_card = at, op['polar_id']
         except (OSError, ValueError, KeyError):
             continue
     if last is None:
@@ -1333,6 +1335,11 @@ def space_rehearsals(spec, requester, urgent):
     due = last + timedelta(hours=REHEARSAL_HOURS)
     if datetime.now(timezone.utc) >= due:
         return
+    try:
+        if polar(['status', last_card]).get('status') == 'revise':
+            return   # the owner asked for changes on the card: he waits for the corrected one
+    except (ValueError, Refuse):
+        pass
     REHEARSAL_DUE.write_text(json.dumps({'due': int(due.timestamp()), 'name': spec['name']}))
     raise Refuse(f'the last rehearsal card is less than {REHEARSAL_HOURS:g} h old. This one opens at '
                  f'{due.strftime("%Y-%m-%dT%H:%M:%SZ")}: go on with other work until then. '
@@ -1396,6 +1403,7 @@ def cmd_request(a):
     why = ' '.join((a.why or '').split())
     if not why:
         raise Refuse(txt('why_err'))
+    urgent = ' '.join((getattr(a, 'urgent', None) or '').split())
     op_id = uuid.uuid4().hex[:12]
     d = OPS / op_id
     d.mkdir(parents=True, exist_ok=False)
@@ -1432,12 +1440,13 @@ def cmd_request(a):
         context = (why if len(why) <= room else why[:room - 1] + '…') + '\n' + line2
         files = ', '.join(sorted(spec['files'])) if spec.get('files') else detail
         olds = open_rehearsals(spec, requester)
-        urgent = ' '.join((getattr(a, 'urgent', None) or '').split())
+        if urgent and not is_desk_rehearsal(spec, requester):
+            raise Refuse('--urgent is only for a rehearsal of the release desk (see PROD_OP_REHEARSAL_RE)')
         if not olds:
             space_rehearsals(spec, requester, urgent)
         if olds:   # one open rehearsal card: this one takes its place, with no second phone notice
             explain += '\n\n' + txt('replaces', n=REHEARSAL.fullmatch(olds[0][1]['spec']['name'])[1])
-        elif urgent and is_desk_rehearsal(spec, requester):
+        if urgent:
             explain += '\n\n' + txt('urgent', hours=f'{REHEARSAL_HOURS:g}', why=urgent)
         (d / 'card.md').write_text(card_text(explain, dry, files, op_id, rule, spec.get('standing')))
         card = polar(['ask', 'decision', '--text-file', str(d / 'card.md'), '--title', title, '--context', context, '--force-context',

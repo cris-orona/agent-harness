@@ -261,7 +261,8 @@ class ProdOpTest(unittest.TestCase):
         made = datetime.datetime.strptime(b['created_at'], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
         self.assertEqual(json.loads(due.read_text())['due'], int(made.timestamp()) + 7200)
         self.rehearsal(83, requester='bbbb laptop-tab')                    # a feature session does not wait
-        self.assertTrue(due.exists())
+        self.assertEqual(self.ask_rehearsal('82a').returncode, 2)          # and does not move the desk's time
+        self.assertEqual(json.loads(due.read_text())['due'], int(made.timestamp()) + 7200)
         for op in self.ops():                                              # two hours later
             op['created_at'] = (made - datetime.timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
             (self.home / f'.local/state/prod-op/ops/{op["id"]}/op.json').write_text(json.dumps(op))
@@ -277,6 +278,26 @@ class ProdOpTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn('Does not wait the 2 hours between rehearsals: the payments of today do not go out',
                       [c['text'] for c in self.cards().values()][-1])
+        p = self.ask_rehearsal(92, '--urgent', 'the incident goes on')     # it replaces the open card and says why too
+        self.assertEqual(p.returncode, 0, p.stderr)
+        text = [c['text'] for c in self.cards().values()][-1]
+        self.assertIn('Replaces the card of rehearsal #91', text)
+        self.assertIn('the incident goes on', text)
+
+    def test_urgent_is_only_for_desk_rehearsals(self):
+        self.make_script('seed-x')
+        p = self.run_tool('request', 'script', '--name', 'seed-x', '--why', 'x', '--requester', self.DESK, '--urgent', 'now')
+        self.assertEqual(p.returncode, 2)
+        self.assertIn('--urgent is only for', p.stderr)
+        self.assertFalse((self.home / 'polar.json').exists())              # no card went out
+        self.assertEqual(self.ops(), [])
+
+    def test_a_card_sent_back_for_changes_does_not_make_the_next_one_wait(self):
+        self.rehearsal_hours = '2'
+        a, _ = self.rehearsal(95)
+        self.set_status(a['polar_id'], 'revise', None)
+        p = self.ask_rehearsal(96)
+        self.assertEqual(p.returncode, 0, p.stderr)
 
     def test_older_open_rehearsal_cards_are_withdrawn(self):
         a, _ = self.rehearsal(60)
