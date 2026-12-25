@@ -122,12 +122,14 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus hook [--host server --tmux NAME --pane P] < hook-json   (Claude hooks; --host: replayed from server)
   --host server marks a session that runs on server (tmux). the task runner replays the server shim calls with it.
   agent-bus deliver <session id | router> --text-file - [--wait polar:<id>] [--ref KEY] [--from NAME] [--place P]
-                    [--if-live] [--channel NAME] [--kind slack|polar|router|task|other]
+                    [--once] [--if-live] [--channel NAME] [--kind slack|polar|router|task|other]
                     [--sender <Slack user id> --thread <ts>]   (with --ref slack:C:ts: remember the sender for `route`)
       hand a session one message: typed into its tmux (server) or Herdr pane (laptop), queued for the laptop,
       or (parked / closed) its wait met and the session resumed; nowhere to type -> the router inbox.
-      --ref: a second deliver with the same session and KEY does nothing. --place: the requester's pane or tmux,
-      used only when the bus has none for the session. --if-live: only type it; a parked or closed session is not
+      --ref: a retry with the same session, KEY and text does nothing («duplicate of …»); another text with that KEY
+      is another message and goes in too. --once (with --ref): one message for the KEY, whatever the text says, for an
+      automatic sender that writes its text again on each try; the line says when a text was not sent.
+      --place: the requester's pane or tmux, used only when the bus has none for the session. --if-live: only type it; a parked or closed session is not
       resumed (outcome «not delivered: …», no inbox line); a successor that starts within 30 min gets the message of
       another session, so do not send it again. Prints one outcome line.
   agent-bus router-log --outcome "sin dueño"|rechazado [--channel NAME] [--who NAME] --text <msg>
@@ -1962,7 +1964,7 @@ def overlap_tell(c, max_n=6):
         if n >= max_n:
             break
         ref = "overlap:" + ",".join(r["id"] for r, _ in ok) + f"@{int(time.time())}"
-        delivery_add(c, sid, overlap_text(c, ok), ref=ref, source="agent-bus", live_only=True)
+        delivery_add(c, sid, overlap_text(c, ok), ref=ref, source="agent-bus", live_only=True, once=True)
         with c:
             for r, _ in ok:
                 side = "a" if r["a"] == sid else "b"
@@ -2244,7 +2246,7 @@ def move_cleared(c, sid, p, host, place, t):
         return None
     w = c.execute("UPDATE waits SET session_id=?, waking_at=NULL WHERE session_id=? AND woken_at IS NULL "
                   "AND cancelled_at IS NULL", (sid, o)).rowcount
-    d = c.execute("UPDATE deliveries SET session_id=? WHERE session_id=? AND done_at IS NULL", (sid, o)).rowcount
+    d = deliveries_move(c, o, sid)
     f = c.execute("UPDATE followups SET session_id=? WHERE session_id=? AND delivered_at IS NULL AND cancelled_at IS NULL",
                   (sid, o)).rowcount
     overlap_move(c, o, sid)
@@ -6351,7 +6353,8 @@ def followups_due(c, release=None, ci_fn=None, ci_ttl=300, prod_fn=None, prod_tt
         if held and local.hour < FOLLOWUP_CARRY_HOUR:
             continue
         target = successor(c, r["session_id"])
-        did, _ = delivery_add(c, target, followup_text(r, held), ref=f"followup:{r['id']}", source="followup")
+        did, _ = delivery_add(c, target, followup_text(r, held), ref=f"followup:{r['id']}", source="followup",
+                              once=True)
         with c:
             c.execute("UPDATE followups SET delivered_at=?, delivered_to=?, delivery_id=? WHERE id=? "
                       "AND delivered_at IS NULL", (t, target, did, r["id"]))
@@ -9345,7 +9348,8 @@ def refused_restart_sweep(c, host=SERVER_LABEL):
             if not server:
                 close_exit_tab(c, sid, t_r)
             wake = OLD_LIMIT_WAKE_TEXT if refused_error(s) == "old_account_limit" else REFUSED_WAKE_TEXT
-            out = deliver(c, sid, wake + stopped_shells_text(c, sid, t_r), ref=f"refused-restart:{t_r}", source="agent-bus")
+            out = deliver(c, sid, wake + stopped_shells_text(c, sid, t_r), ref=f"refused-restart:{t_r}", source="agent-bus",
+                          once=True)
             resumed += 1
             mark(sid, "refused-restart", t_r, outcome=out[:300])
             done.append(label(sid, s) + ("" if "ok: " in out else " (reanudación en cola)"))
@@ -12784,26 +12788,71 @@ def router_log_add(c, channel, who, outcome, text):
                   (now(), (channel or "")[:80], (who or "")[:80], outcome, " ".join((text or "").split())[:200]))
 
 
+def ref_rows(c, sids, ref):
+    """The deliveries of these sessions with this ref, oldest first. The index (session_id, ref) is unique, so a row
+    with another text keeps the ref as `<ref>#<its own row id>`. A ref of a sender that ends in #<number>
+    (`pr:repo#12`) is another ref. `ref` may be one that a row holds with its suffix: give it without (ref_base)."""
+    return c.execute("SELECT id, session_id, text, ref FROM deliveries WHERE session_id IN (%s) AND "
+                     "(ref=? OR ref=? || '#' || id) ORDER BY id" % ",".join("?" * len(sids)),
+                     (*sids, ref, ref)).fetchall()
+
+
+def ref_base(d):
+    """The ref that the sender gave to row `d`: without the `#<its own row id>` of a second text."""
+    ref, own = d["ref"] or "", f"#{d['id']}"
+    return ref[:-len(own)] if ref.endswith(own) else ref
+
+
 def delivery_add(c, sid, text, ref=None, wait=None, source=None, place=None, live_only=False, channel=None, kind=None,
-                 sender=None):
-    """Queue one message for session `sid`. Returns (row id, new); new False: (sid, ref) is queued already."""
+                 sender=None, once=False):
+    """Queue one message for session `sid`. Returns (row id, new). new False: the row has this ref and this text (a
+    retry); with `once`, this ref and any text."""
     with c:
-        return delivery_insert(c, sid, text, ref, wait, source, place, live_only, channel, kind, sender)
+        return delivery_insert(c, sid, text, ref, wait, source, place, live_only, channel, kind, sender, once)
 
 
 def delivery_insert(c, sid, text, ref=None, wait=None, source=None, place=None, live_only=False, channel=None, kind=None,
-                    sender=None):
-    """delivery_add in the caller's transaction."""
+                    sender=None, once=False):
+    """delivery_add in the caller's transaction. A ref names what the message is about, not the message: two sessions
+    answer the same task with `task:<id>` (2026-12-24: the second answer was dropped as a duplicate). So a retry is the
+    same ref and the same text. once: for an automatic sender that writes the text again on each try."""
     s = c.execute("SELECT host FROM sessions WHERE session_id=?", (successor(c, sid),)).fetchone()
     host = (s["host"] if s else None) or "local"
-    cur = c.execute("INSERT OR IGNORE INTO deliveries(session_id, host, text, ref, wait, source, created_at, place, "
+    ref, rows = ref or None, []
+    if ref:
+        # A write first: it takes the write lock, so two senders with this ref are served one by one.
+        c.execute("UPDATE deliveries SET ref=ref WHERE 0")
+        rows = ref_rows(c, [sid], ref)
+        same = [r["id"] for r in rows if r["text"] == text]
+        if once and not same:  # after a handoff the first one is with the successor
+            same = [r["id"] for r in rows or ref_rows(c, [successor(c, sid)], ref)]
+        if same:
+            return same[0], False
+    did = c.execute("INSERT INTO deliveries(session_id, host, text, ref, wait, source, created_at, place, "
                     "live_only, channel, kind, sender_sid) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (sid, host, text, ref, wait, source, now(), place, 1 if live_only else 0,
-                     (channel or None) and channel[:80], delivery_kind(source, ref, kind), sender or None))
-    if cur.rowcount == 1:
-        return cur.lastrowid, True
-    row = c.execute("SELECT id FROM deliveries WHERE session_id=? AND ref=?", (sid, ref)).fetchone()
-    return row["id"], False
+                    (sid, host, text, None if rows else ref, wait, source, now(), place, 1 if live_only else 0,
+                     (channel or None) and channel[:80], delivery_kind(source, ref, kind), sender or None)).lastrowid
+    if rows:
+        c.execute("UPDATE deliveries SET ref=? WHERE id=?", (f"{ref}#{did}", did))
+    return did, True
+
+
+def deliveries_move(c, old, new):
+    """Give the open rows of session `old` to `new` (a /clear), in the caller's transaction; how many. `new` may have a
+    row with the same ref: a row with the same text closes as its duplicate, one with another text keeps the ref as
+    `<ref>#<row id>`."""
+    rows = c.execute("SELECT id, text, ref FROM deliveries WHERE session_id=? AND done_at IS NULL ORDER BY id",
+                     (old,)).fetchall()
+    for d in rows:
+        there = ref_rows(c, [new], ref_base(d)) if d["ref"] else []
+        same = [t["id"] for t in there if t["text"] == d["text"]]
+        if same:
+            c.execute("UPDATE deliveries SET done_at=?, outcome=? WHERE id=?",
+                      (now(), f"duplicate of {same[0]}: {new[:8]} has this text with the same ref", d["id"]))
+        else:
+            c.execute("UPDATE deliveries SET session_id=?, ref=? WHERE id=?",
+                      (new, f"{ref_base(d)}#{d['id']}" if there else d["ref"], d["id"]))
+    return len(rows)
 
 
 def delivery_made(c, did, wait=None, park=None):
@@ -12913,7 +12962,7 @@ def slack_waits(c, sid, ref):
     """The met waits of `sid` (or of a session it continues) that this Slack message met (match-slack), when `ref`
     is slack:<channel>:<ts>, or that this mail met, when `ref` is mail:<gmail message id>. The caller checks that a
     resume carries it."""
-    ref = re.sub(r"#\d+$", "", ref or "")  # retarget_delivery
+    ref = re.sub(r"#\d+$", "", ref or "")  # the suffix of a second text (ref_rows)
     m = re.fullmatch(r"slack:([^:]+):([0-9]+\.[0-9]+)", ref or "")
     mail = re.fullmatch(r"mail:([\w-]+)", ref or "")
     if not m and not mail:
@@ -12977,15 +13026,14 @@ def retarget_delivery(c, d):
     s = c.execute("SELECT host FROM sessions WHERE session_id=?", (sid,)).fetchone()
     host = (s["host"] if s else None) or d.get("host") or "local"
     ref = d.get("ref")
-    twins = c.execute("SELECT id, text FROM deliveries WHERE session_id=? AND id<>? AND (ref=? OR substr(ref, 1, ?)=?) "
-                      "ORDER BY id", (sid, d["id"], ref, len(ref) + 1, ref + "#")).fetchall() if ref else []
+    twins = [t for t in ref_rows(c, [sid], ref_base(d)) if t["id"] != d["id"]] if ref else []
     same = [t["id"] for t in twins if t["text"] == d["text"]]
     if same:
         d["twin"] = same[0]
         return sid
     with c:
         n = c.execute("UPDATE deliveries SET session_id=?, host=?, retargeted_at=?, ref=? WHERE id=? AND done_at IS NULL",
-                      (sid, host, now(), f"{ref}#{d['id']}" if twins else ref, d["id"])).rowcount
+                      (sid, host, now(), f"{ref_base(d)}#{d['id']}" if twins else ref, d["id"])).rowcount
     if n == 1:
         log_line(f"delivery {d['id']}: re-targeted {d['session_id'][:8]} -> {sid[:8]} (handoff successor)")
         d["session_id"], d["host"], d["retargeted_at"] = sid, host, now()
@@ -13178,20 +13226,25 @@ def _delivery_try(c, d, again=False):
 
 
 def deliver(c, sid, text, ref=None, wait=None, source=None, place=None, live_only=False, channel=None, kind=None,
-            sender=None):
+            sender=None, once=False):
     """Queue a message for a session (or the router: sid '') and try it now. Returns the outcome line.
     Older open rows of the same session go first, so one session gets its messages in order.
     sender: the session that sends it (it may cancel the row: `deliveries cancel`).
-    live_only: type it into a live session only; a parked or closed session is not resumed for it."""
+    live_only: type it into a live session only; a parked or closed session is not resumed for it.
+    once: one message for the ref, whatever its text (delivery_insert). The line says when a text was not sent."""
     text = text.rstrip("\n")
     if wait:
         parse_wait(wait)  # a bad spec fails before anything is queued
     if not sid:
         return router_note(c, text)
-    did, new = delivery_add(c, sid, text, ref, wait, source, place, live_only, channel, kind, sender)
+    did, new = delivery_add(c, sid, text, ref, wait, source, place, live_only, channel, kind, sender, once)
     if not new:
-        row = c.execute("SELECT outcome FROM deliveries WHERE id=?", (did,)).fetchone()
-        return f"duplicate of {did}: " + ((row["outcome"] if row else None) or "queued")
+        row = c.execute("SELECT outcome, text FROM deliveries WHERE id=?", (did,)).fetchone()
+        return (f"duplicate of {did}: " + ((row["outcome"] if row else None) or "queued")
+                + ("" if not row or row["text"] == text else
+                   " (one message for each ref with --once: this other text was NOT sent)"))
+    others = [r["id"] for r in ref_rows(c, [sid], ref) if r["id"] < did] if ref else []
+    note = f" (delivery {others[0]} has another text with this ref; both count)" if others else ""
     rows = [dict(r) for r in c.execute("SELECT * FROM deliveries WHERE session_id=? AND done_at IS NULL AND id<=? "
                                        "ORDER BY id", (sid, did))]
     outcome = f"queued {did}"
@@ -13203,7 +13256,7 @@ def deliver(c, sid, text, ref=None, wait=None, source=None, place=None, live_onl
             outcome = f"queued {did}: after {d['id']} ({line})"
         if not done:
             break
-    return outcome
+    return outcome + note
 
 
 def redeliver(c, did):
@@ -14923,7 +14976,7 @@ def leader_notice(c, sids, ref, text):
     h = lane_holder(c, "leader")
     if not h or h["parked"] or h["session_id"] in sids:
         return 0
-    return delivery_add(c, h["session_id"], text, ref=ref, source="agent-bus", live_only=True)[0]
+    return delivery_add(c, h["session_id"], text, ref=ref, source="agent-bus", live_only=True, once=True)[0]
 
 
 def leader_notice_lost(c, did):
@@ -16673,7 +16726,7 @@ def cli(argv):
         target = "" if pos[0] == "router" else resolve_session(c, pos[0])
         out = deliver(c, target, text, flag(args, "--ref"), flag(args, "--wait"), flag(args, "--from"),
                       flag(args, "--place"), "--if-live" in args, flag(args, "--channel"), flag(args, "--kind"),
-                      sender=caller_session(c))
+                      sender=caller_session(c), once="--once" in args)
         print(out)
         if not str(out).startswith(("not delivered", "router inbox")):  # --sender/--thread: the same-person memory
             route_remember(c, successor(c, target) if target else "", flag(args, "--ref"), flag(args, "--sender"),
