@@ -13153,7 +13153,7 @@ def _delivery_try(c, d, again=False):
     # 5 (or any other code): no Claude Code input box on screen. A menu or a question goes away; a gone place does not.
     alive = place_alive(host, place)
     key = (answer_limit_screen(host, place, ctx={"sweep": "delivery", "sid": sid, "name": s["tmux"] or s["title"] or place})
-           if alive else "")
+           if alive and not (d["ref"] or "").startswith(LEADER_NOTICE_REFS) else "")  # a notice changes no model
     if alive and not key:
         cancel_exit_menu(c, sid, host, place, did)  # Escape once; the code below runs as before
     if key == "model":
@@ -14952,14 +14952,22 @@ def passkey_cli(c, sub):
     return {"id": k and k["id"], "origin": k and k["origin"], "laptop": None if not r else json.loads(r["result"])["result"] if r["done_at"] else "waiting"}
 
 
+LEADER_NOTICE_REFS = ("stuck:", "model-limit:")  # the refs of leader_notice
+
+
 def leader_notice(c, sids, ref, text):
-    """Queue one message for the live holder of the lane `leader`. False when nobody can read it now: no holder, a
-    parked one (not resumed for this), or the leader is one of `sids`, the sessions that the text is about."""
+    """Queue one message for the live holder of the lane `leader`; its row id. 0 when nobody can read it now: no
+    holder, a parked one (not resumed for this), or the leader is one of `sids`, the sessions that the text is about."""
     h = lane_holder(c, "leader")
     if not h or h["parked"] or h["session_id"] in sids:
-        return False
-    delivery_add(c, h["session_id"], text, ref=ref, source="agent-bus", live_only=True)
-    return True
+        return 0
+    return delivery_add(c, h["session_id"], text, ref=ref, source="agent-bus", live_only=True)[0]
+
+
+def leader_notice_lost(c, did):
+    """True when the leader parked or closed before notice `did` was typed: the leader of now gets it."""
+    r = c.execute("SELECT outcome FROM deliveries WHERE id=? AND done_at IS NOT NULL", (did,)).fetchone()
+    return bool(r and (r["outcome"] or "").startswith("not delivered"))
 
 
 def utc_minute(epoch):
@@ -14978,7 +14986,7 @@ MODEL_LIMIT_TELL_MIN = 10  # minutes: a session that goes on by itself after a m
 def laptop_model_limits(c, now_s=None):
     """The laptop: tell the leader, once for each stop, which sessions the limit of one model (Fable) stopped. The list
     is the one claude-account keeps (`scoped` in its state file: it drops a session that worked again). Only a notice:
-    no key, no other model, no other account. model-limit-told.json = {session id: "model:until"}. Returns the ids told."""
+    no key, no other model, no other account. model-limit-told.json = {session id: [mark of the stop, delivery id]}. Returns the ids told."""
     now_s = time.time() if now_s is None else now_s
     st = account_state()
     stops = {sid: e for sid, e in (st.get("scoped") or {}).items() if isinstance(e, dict)}
@@ -14988,9 +14996,13 @@ def laptop_model_limits(c, now_s=None):
             told = json.load(fh)
     except (OSError, ValueError):
         told = {}
-    mark = lambda e: f"{e.get('model')}:{e.get('until')}"
-    keep = {sid: m for sid, m in told.items() if sid in stops}
-    due = {sid: e for sid, e in stops.items() if keep.get(sid) != mark(e)
+    # Not `at`: a session that tries again and stops at the same limit is the same stop. Another account is a new one.
+    mark = lambda e: f"{e.get('model')}:{e.get('account')}:{e.get('until')}"
+    keep = {sid: m for sid, m in told.items() if sid in stops and m[0] == mark(stops[sid])}
+    lost = {did for did in {m[1] for m in keep.values()} if leader_notice_lost(c, did)}
+    keep = {sid: m for sid, m in keep.items() if m[1] not in lost}
+    leader = (lane_holder(c, "leader") or {}).get("session_id")
+    due = {sid: e for sid, e in stops.items() if sid not in keep and sid != leader
            and now_s - (e.get("at") or now_s) >= MODEL_LIMIT_TELL_MIN * 60 and (e.get("until") or now_s + 1) > now_s}
     agents = laptop_agents() if due else {}
     rows = []
@@ -15004,12 +15016,14 @@ def laptop_model_limits(c, now_s=None):
         lines = [f"- {sid[:8]} {push_name(c, sid)}: {e.get('model')} de la cuenta {e.get('account') or 'sin nombre'}, "
                  f"desde {utc_minute(e['at'])}" + (f", vuelve {utc_minute(e['until'])}" if e.get("until") else "")
                  for sid, e in rows]
-        ref = "model-limit:" + hashlib.sha1("\n".join(f"{sid}:{e['at']}" for sid, e in rows).encode()).hexdigest()[:16]
-        if leader_notice(c, {sid for sid, _ in rows}, ref, "\n".join(
+        ref = "model-limit:" + hashlib.sha1("\n".join(f"{sid}:{e['at']}" for sid, e in rows).encode()
+                                            + repr(sorted(lost)).encode()).hexdigest()[:16]
+        did = leader_notice(c, {sid for sid, _ in rows}, ref, "\n".join(
                 [f"[interno] Aviso del bus: {len(rows)} sesión(es) de la laptop pararon porque se agotó un modelo."] + lines
                 + [f"Cuenta activa en la laptop: {st.get('current') or 'no se sabe'}. Es solo un aviso: el bus no cambió "
-                   "de modelo ni de cuenta."])):
-            keep.update((sid, mark(e)) for sid, e in rows)
+                   "de modelo ni de cuenta."]))
+        if did:
+            keep.update((sid, [mark(e), did]) for sid, e in rows)
         else:
             rows = []
     if keep != told:
@@ -15048,6 +15062,9 @@ def stuck_watch(c, now_s=None):
             continue
         if not there:
             out, seen = screens.get(s["tmux"] or "task-w" + sid[:8]), now_s
+            if out is not None and not out.strip() and "sig" in (st.get(sid) or {}):
+                new[sid] = st[sid]  # an empty capture is a failed read, not a dialog that closed
+                continue
             hit = screen_stop(out) if out else None
             own = open_dialog(out) or "" if hit and hit[0] != "draft" else ""  # a draft that grows is the same draft
             sig = hit and hashlib.sha1(f"{hit[0]}\n{own}".encode()).hexdigest()[:16]
@@ -15087,13 +15104,14 @@ def stuck_watch(c, now_s=None):
             "Ese subagente espera hasta que contestes." if (what or "").startswith(SUBAGENT_WORDS)
             else "Está parada hasta que contestes.") if x), url=f"/permiso/{sid}" if "pide permiso" in (what or "") else None)
         rang.append(sid)
-        if not e.get("told"):
-            try:
-                if leader_notice(c, {sid}, f"stuck:{sid[:8]}:{sig}:{int(e['since'])}",
-                                 stuck_leader_text(c, sid, what, e["since"], queue["n"])):
-                    e["told"] = True
-            except Exception as x:  # the ring is out; the next look tries the notice again
-                log_line(f"stuck notice to the leader for {sid[:8]}: {type(x).__name__}")
+        try:
+            again = bool(e.get("told")) and leader_notice_lost(c, e["told"])
+            if again or not e.get("told"):
+                e["told"] = leader_notice(c, {sid}, f"stuck:{sid[:8]}:{sig}:{int(e['since'])}"
+                                          + (f":{e['told']}" if again else ""),
+                                          stuck_leader_text(c, sid, what, e["since"], queue["n"])) or e.get("told") or 0
+        except Exception as x:  # the ring is out; the next look tries the notice again
+            log_line(f"stuck notice to the leader for {sid[:8]}: {type(x).__name__}")
     for sid, e in st.items():
         if sid not in new:
             end(sid)

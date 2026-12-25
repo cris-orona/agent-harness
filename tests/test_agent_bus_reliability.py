@@ -830,6 +830,73 @@ class LeaderNoticeTest(Base):
             self.c.execute('UPDATE sessions SET parked_at=NULL WHERE session_id=?', (B,))
         self.assertEqual(self.limit(12, a={}), [A])
 
+    def test_the_same_limit_after_a_new_try_is_quiet_and_another_account_is_a_new_stop(self):
+        self.on_two_laptop_sessions()
+        self.limit(11, a={})
+        self.assertEqual(self.limit(60, a={'at': self.NOW + 40 * 60}), [])
+        self.assertEqual(self.limit(80, a={'at': self.NOW + 65 * 60, 'account': 'dos'}), [A])
+
+    def test_a_leader_that_is_stopped_too_does_not_hold_back_the_others(self):
+        self.on_two_laptop_sessions()
+        self.session(B, host='local')
+        self.assertEqual(self.limit(11, a={}, b={}, agents={s: ('p1', 'blocked', True) for s in (A, B)}), [A])
+        self.assertNotIn(B[:8], self.told()[0]['text'])
+
+    def test_a_notice_that_the_leader_did_not_get_goes_to_the_next_one(self):
+        self.on_two_laptop_sessions()
+        self.limit(11, c={})
+        self.session(A, host=bus.SERVER_LABEL)
+        for m in (0, 6):
+            self.watch(m, PERMISSION)
+        self.assertEqual(len(self.told()), 2)
+        with self.c:                                                # typed: nothing more, also with another leader
+            self.c.execute("UPDATE deliveries SET done_at=?, outcome='delivered to x'", (bus.now(),))
+        self.watch(7, PERMISSION)
+        self.assertEqual(self.limit(12, c={}), [])
+        with self.c:
+            self.c.execute("UPDATE sessions SET ended_at=? WHERE session_id=?", (bus.now(), B))
+            self.c.execute("UPDATE deliveries SET outcome=?", (f'not delivered: {B[:8]} is closed (--if-live: no resume)',))
+        self.session(D, host=bus.SERVER_LABEL, tmux='task-new')
+        self.assertEqual(bus.lane_take(self.c, 'leader', D)[0], 0)
+        for m in (8, 9):
+            self.watch(m, PERMISSION)
+        self.assertEqual([self.limit(m, c={}) for m in (13, 14)], [[C], []])
+        self.assertEqual([r['session_id'] for r in self.told()], [B, B, D, D])
+
+    def test_an_empty_capture_is_not_the_end_of_a_stop(self):
+        for m in (0, 6):
+            self.watch(m, PERMISSION)
+        self.watch(8, '')
+        for m in (9, 15, 20):
+            self.watch(m, PERMISSION)
+        self.assertEqual(len(self.told()), 1)
+        self.assertEqual(len(self.ring.rang), 1)
+
+    def test_typing_the_notice_presses_no_key_on_a_limit_menu_of_the_leader(self):
+        for m in (0, 6):
+            self.watch(m, PERMISSION)
+        calls = []
+        with mock.patch.object(bus, 'place_alive', lambda *a: True), \
+                mock.patch.object(bus, 'deliver_tmux', lambda *a, **k: 5), \
+                mock.patch.object(bus, 'question_here', lambda *a, **k: ('', '')), \
+                mock.patch.object(bus, 'cancel_exit_menu', lambda *a, **k: None), \
+                mock.patch.object(bus, 'answer_limit_screen', lambda *a, **k: calls.append(a) or ''):
+            d, = self.told()
+            bus._delivery_try(self.c, dict(d))
+            self.assertEqual(calls, [])
+            bus._delivery_try(self.c, dict(d, ref='other'))         # the control: another message does look at the menu
+            self.assertEqual(len(calls), 1)
+
+    def test_the_laptop_pull_looks_for_model_limits(self):
+        seen = []
+        with mock.patch.object(bus, 'bus_role', lambda: 'client'), \
+                mock.patch.object(bus, 'laptop_model_limits', lambda c: seen.append(1)), \
+                mock.patch.object(bus, 'laptop_old_limit_sweep', lambda c: []), \
+                mock.patch.object(bus, 'refused_restart_sweep', lambda *a: []), \
+                mock.patch.object(bus, 'laptop_dialogs', lambda c: []):
+            bus.pull(self.c)
+        self.assertEqual(seen, [1])
+
     def test_no_state_file_or_an_odd_one_is_quiet(self):
         with mock.patch.object(bus, 'laptop_agents', self.no_key):
             self.assertEqual(bus.laptop_model_limits(self.c, self.NOW), [])
