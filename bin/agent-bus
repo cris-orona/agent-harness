@@ -128,7 +128,8 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
       or (parked / closed) its wait met and the session resumed; nowhere to type -> the router inbox.
       --ref: a second deliver with the same session and KEY does nothing. --place: the requester's pane or tmux,
       used only when the bus has none for the session. --if-live: only type it; a parked or closed session is not
-      resumed (outcome «not delivered: …», no inbox line). Prints one outcome line.
+      resumed (outcome «not delivered: …», no inbox line); a successor that starts within 30 min gets the message of
+      another session, so do not send it again. Prints one outcome line.
   agent-bus router-log --outcome "sin dueño"|rechazado [--channel NAME] [--who NAME] --text <msg>
       note a message the router did not hand to a session (a dashboard can show it; kept 7 days).
       `notmine` writes a «no es mío» line itself.
@@ -2012,6 +2013,29 @@ def overlap_move(c, old, new):
         c.execute("DELETE FROM overlaps WHERE id=?", (r["id"],))
 
 
+MISSED_MOVE_MIN = 30  # a live-only message older than this is stale news for the successor
+
+
+def missed_move(c, old, new):
+    """A live-only message (--if-live) that another session sent to `old` while it was closed or parked is queued once
+    more for its successor `new` (its successor can start minutes later). Automatic
+    senders (no sender_sid) and lane_tell (its text is in the bus note too) stay out. In the caller's transaction."""
+    if old == new:
+        return 0
+    since = ago_s(MISSED_MOVE_MIN * 60)
+    n = 0
+    for d in c.execute("SELECT * FROM deliveries WHERE session_id=? AND live_only=1 AND COALESCE(sender_sid, '')!='' "
+                       "AND COALESCE(source, '')!='lane' AND done_at>=? AND (outcome LIKE 'not delivered: % is closed (--if-live%' OR "
+                       "outcome LIKE 'not delivered: % is parked (--if-live%')", (old, since)).fetchall():
+        host = c.execute("SELECT host FROM sessions WHERE session_id=?", (new,)).fetchone()
+        text = f"(Sent {d['created_at']} to {old[:8]}, the session before you, while it was closed or parked.)\n{d['text']}"
+        n += c.execute("INSERT OR IGNORE INTO deliveries(session_id, host, text, ref, source, created_at, live_only, "
+                       "channel, kind, sender_sid) VALUES(?,?,?,?,?,?,1,?,?,?)",
+                       (new, (host["host"] if host else None) or "local", text, f"missed:{d['id']}", d["source"],
+                        now(), d["channel"], d["kind"], d["sender_sid"])).rowcount
+    return n
+
+
 def overlap_view(c, r):
     """One overlap row as a dict for the CLI: paths as a list, plus the about line and state of both sessions."""
     d = dict(r)
@@ -2224,6 +2248,7 @@ def move_cleared(c, sid, p, host, place, t):
     f = c.execute("UPDATE followups SET session_id=? WHERE session_id=? AND delivered_at IS NULL AND cancelled_at IS NULL",
                   (sid, o)).rowcount
     overlap_move(c, o, sid)
+    missed_move(c, o, sid)
     item_holder_move(c, o, sid)
     if p["source"] == "clear":  # not on compact: `o` can be another session that ended here a moment ago
         c.execute("UPDATE claims SET session_id=? WHERE session_id=? AND kind IN ('lane', 'initiative') AND released_at IS NULL",
@@ -5155,6 +5180,7 @@ def handoff(c, sid, about, note, new_sid=None, allow_dirty=False, spawn=True):
                   (new, t, t, sid))
         nc = c.execute("UPDATE claims SET session_id=? WHERE session_id=? AND released_at IS NULL", (new, sid)).rowcount
         overlap_move(c, sid, new)
+        missed_move(c, sid, new)
         item_holder_move(c, sid, new)
         pin_follow(c, sid, new)
         nw = c.execute("UPDATE waits SET session_id=? WHERE session_id=? AND met_at IS NULL AND cancelled_at IS NULL", (new, sid)).rowcount
@@ -10455,6 +10481,7 @@ def fresh_finish(c, sid, new, used_ids, parked_s, msg, sets=None):
         cc.execute("UPDATE sessions SET handoff_from=?, ended_at=CASE WHEN parked_at IS NULL AND ended_at=started_at "
                    "THEN NULL ELSE ended_at END WHERE session_id=?", (sid, new))
         overlap_move(cc, sid, new)
+        missed_move(cc, sid, new)
         item_holder_move(cc, sid, new)
         pin_follow(cc, sid, new)
         for k, v in (sets or {}).items():
