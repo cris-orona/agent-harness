@@ -225,6 +225,12 @@ class StuckBoxTest(Base):
         self.assertEqual(bus.stuck_sweep(self.c), [])  # one card
         self.assertEqual(len(self.cards), 1)
 
+    def test_a_message_that_came_just_now_gets_no_card_yet(self):
+        self.notices(self.NOTICE)
+        self.add('Continúa donde ibas', 1)
+        self.assertEqual(bus.stuck_sweep(self.c), [])
+        self.assertEqual((self.cards, [r['text'] for r in self.open_rows()]), ([], ['Continúa donde ibas']))
+
     def test_a_notice_the_session_waits_for_keeps_its_card(self):
         self.notices(self.NOTICE)
         with self.c:

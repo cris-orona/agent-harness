@@ -15163,8 +15163,10 @@ def close_notices(c, sid, ds):
     if asks_owner_waits():
         return ds
     closed = set()
-    own = {(r["key"] or "").split("/")[-1] for r in c.execute(  # met too: a live session is not told that it was met
-        "SELECT key FROM waits WHERE session_id=? AND kind='prod' AND cancelled_at IS NULL", (sid,))}
+    chain = handoff_chain(c, sid)  # a handoff moves only the unmet waits
+    own = {r["key"] for r in c.execute(  # met too: a live session is not told that it was met
+        "SELECT key FROM waits WHERE session_id IN (%s) AND kind='prod' AND cancelled_at IS NULL AND woken_at IS NULL"
+        % ",".join("?" * len(chain)), chain)}
     with c:
         for d in ds:
             if own & set(re.findall(r"[\w.-]+#\d+", d["text"] or "")):
@@ -15224,6 +15226,8 @@ def stuck_sweep(c, limit=2):
         if not ds:
             continue
         first = ds[0]  # the card is for what is left, in this tick: later, delivery_alarm would send its own card too
+        if not older_than(first["created_at"], STUCK_MIN * 60):
+            continue  # it came just now: it gets its own STUCK_MIN
         name = clip_text(flat(s["title"] or sid[:8], 60), 60)
         shown = [l.rstrip() for l in strip_secrets(out).splitlines() if l.strip()][-STUCK_SCREEN_LINES:]
         msgs = "\n".join(f"- «{flat(strip_secrets(d['text'] or ''), 200)}»" for d in ds[:8])
