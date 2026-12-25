@@ -440,6 +440,8 @@ CREATE TABLE IF NOT EXISTS claims(kind TEXT, key TEXT, session_id TEXT, role TEX
 CREATE INDEX IF NOT EXISTS claims_key ON claims(kind, key);
 CREATE TABLE IF NOT EXISTS events(at TEXT, session_id TEXT, type TEXT, data TEXT);
 CREATE INDEX IF NOT EXISTS events_refused_exit ON events(at) WHERE type='refused-exit';
+CREATE INDEX IF NOT EXISTS events_dialog ON events(session_id) WHERE type IN ('dialog-open', 'dialog-over');
+CREATE INDEX IF NOT EXISTS events_cleared ON events(session_id, at) WHERE type='cleared-from';
 CREATE INDEX IF NOT EXISTS events_restart ON events(session_id, at) WHERE type IN ('refused-restart', 'start');
 CREATE TABLE IF NOT EXISTS waits(id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, kind TEXT, key TEXT, about TEXT,
   created_at TEXT, met_at TEXT, met_by TEXT, cancelled_at TEXT, woken_at TEXT, deferred_at TEXT);
@@ -8855,7 +8857,8 @@ def laptop_old_limit_sweep(c):
         return []
     marks = ",".join("?" * len(idle))
     rows = c.execute(f"SELECT * FROM sessions WHERE session_id IN ({marks}) AND COALESCE(host, 'local')='local' "
-                     "AND ended_at IS NULL AND parked_at IS NULL AND started_at<?",
+                     "AND ended_at IS NULL AND parked_at IS NULL AND (started_at<? OR EXISTS (SELECT 1 FROM events e "
+                     "WHERE e.session_id=sessions.session_id AND e.type='cleared-from'))",  # a /clear: see last_start
                      tuple(idle) + (switch_at,)).fetchall()
     lines, acted = [], 0
     current = account_state().get("current")
@@ -8958,9 +8961,26 @@ def account_switch():
 
 def last_start(c, sid, s):
     """When the claude process of `sid` started: its newest «start» event (SessionStart startup or resume), else
-    started_at."""
-    r = c.execute("SELECT MAX(at) AS at FROM events WHERE session_id=? AND type='start'", (sid,)).fetchone()
-    return max([x for x in ((r["at"] if r else None), s["started_at"]) if x] or [""])
+    started_at. A /clear gives the same process a new id and no «start» event: then the id before it tells, with what
+    happened up to that /clear (the old id may be resumed elsewhere later). An id with a «start» of its own is never
+    followed: `cleared-from` is also written at a /compact, and can then name another session of that pane."""
+    until = ""  # the time of the /clear that is followed
+    for _ in range(50):
+        by, arg = (" AND at<=?", (until,)) if until else ("", ())
+        # both types: the text of the index events_restart
+        at = c.execute("SELECT MAX(at) FROM events WHERE session_id=? AND type IN ('refused-restart', 'start') "
+                       "AND type='start'" + by, (sid, *arg)).fetchone()[0]
+        born = s["started_at"] if not until or (s["started_at"] or "") <= until else None
+        if at:
+            return max(at, born or "")
+        r = c.execute("SELECT at, data FROM events WHERE session_id=? AND type='cleared-from'" + by +
+                      " ORDER BY at DESC LIMIT 1", (sid, *arg)).fetchone()
+        old = c.execute("SELECT * FROM sessions WHERE session_id=?",
+                        (json.loads(r["data"] or "{}").get("from"),)).fetchone() if r else None
+        if not old:
+            break
+        sid, s, until = old["session_id"], old, r["at"]
+    return born or until
 
 
 def refused_marks(c, sid):
@@ -13483,6 +13503,13 @@ def pull(c, max_n=5, budget=60.0):
         except Exception as e:
             log_line(f"laptop refused restart sweep: {e}")
             sweep_error("refused-restart", e)
+        try:
+            if scan_due("laptop-dialogs", LAPTOP_SCAN_EVERY):
+                laptop_dialogs(c)
+        except BusOffline:
+            raise
+        except Exception as e:
+            log_line(f"laptop dialogs: {e}")
     return out
 
 
@@ -14096,13 +14123,17 @@ def _alarm_deliver_now(c, sid, card):
 #   esperar   no new card for STUCK_WAIT_H hours
 # A known Claude Code prompt (trust, start question, model limit menu) keeps its own card: the sweep skips it.
 STUCK_MIN = 10
+DIALOG_MIN = 5  # a dialog (a permission, a question) rings the phone after this many minutes
+LAPTOP_STALE_MIN = 40  # a dialog of a laptop that is away rings only until this age
 STUCK_WAIT_H = 6
 STUCK_SCREEN_LINES = 15
 SECRET_RX = re.compile(
     r"(sk-[A-Za-z0-9_-]{8,}|xox[a-z]-[\w-]+|gh[pousr]_\w{20,}|github_pat_\w{20,}|AKIA[0-9A-Z]{12,}|"
     r"eyJ[\w-]{15,}\.[\w.-]+|postgres(?:ql)?://[^\s:@/]+:[^\s@]+@\S*|[a-z][a-z0-9+.-]*://[^\s:@/]+:[^\s@/]+@\S*|"
     r"(?i:authorization\s*[=:]\s*\S+(?:\s+\S+)?)|(?i:bearer\s+\S+)|"
-    r"(?i:(?:token|password|passwd|secret|api[_-]?key)\s*[=:]\s*\S+))")
+    r"(?i:--(?:token|password|passwd|secret|api-?key)\s+\S+)|(?:(?<=\s-u\s)|(?<=--user\s))[^\s:]+:\S+|"
+    r"(?i:(?:token|password|passwd|secret|(?:api|access|role|private)[_-]?key)[\w-]*[\"']?\s*[=:]\s*"
+    r"(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)))")
 STUCK_OPTIONS = (("esperar", "Esperar"), ("nueva", "Entregar a una sesión nueva"),
                  ("descartar", "Descartar los mensajes"))
 
@@ -14243,6 +14274,52 @@ def screen_stop(out):
 
 
 STUCK_WORDS = {"question": "espera una respuesta tuya", "draft": "hay un borrador sin enviar en su caja"}
+ASKS_PERMISSION = re.compile(r"do you want to (?:proceed|make this edit|create|overwrite|allow)|"
+                             r"^(?:bash command|tool use|fetch|edit file|write file|read file)$", re.I | re.M)
+
+
+DIALOG_TOOL = {x.lower(): x for x in ("Bash command", "Tool use", "Fetch", "Edit file", "Write file", "Create file",
+                                      "Read file")}  # the known titles of a permission dialog
+SUBAGENT_ASKS = re.compile(r" · from the [\w.: -]+ agent$")  # after the title, when a subagent asks: the rest goes on
+SUBAGENT_WORDS = "un subagente"
+
+
+def dialog_words(own):
+    """(what, ask) for the phone from the own text of a dialog (open_dialog): what the session waits for, with the
+    tool, and what it asks. Of a permission only the description that Claude wrote, the file or the MCP tool goes out,
+    never the command or the arguments: no pattern finds every secret in a command. A command can hold a frame line
+    or a numbered list, so text goes out only under a known title or in a question of Claude («☐»); in doubt, none.
+    The options are left out: the phone cannot press them."""
+    lines = [l for l in strip_secrets(own).splitlines() if l.strip("─╭╮╰╯ ")]
+    first = max((i for i, l in enumerate(lines) if (m := MENU_ROW.match(l)) and int(m.group(2)) == 1), default=len(lines))
+    ask = lines[:first]  # the options are the last list: an earlier one is part of the command
+    if not ask:
+        return STUCK_WORDS["question"], ""
+    head = SUBAGENT_ASKS.sub("", ask[0])
+    title = re.match(r"([a-z ]+?)(?: \([^()]*\))?$", head, re.I)
+    tool = DIALOG_TOOL.get(title.group(1).lower(), "") if title else ""
+    last = ask[-1] if re.match(r"do you want to\b", ask[-1], re.I) else ""
+    if not (tool or last or ASKS_PERMISSION.search("\n".join(ask))):
+        say = [l.lstrip("☐ ") for l in ask if l.strip("╌ ")] if "☐" in ask[0] else []
+        return STUCK_WORDS["question"], clip_text(" · ".join(say), 220)
+    rules = [i for i, l in enumerate(ask) if l.startswith("╌")]  # the command or the diff is between two of them
+    rule = rules[0] if len(rules) > 1 else 0
+    say = []
+    second = ask[1] if len(ask) > 1 else ""
+    if tool == "Tool use" and re.match(r"[\w.: -]+ - [\w.-]+\(", second):
+        say = [second.split("(")[0].strip()]
+    elif tool == "Tool use" and (mcp := re.match(r"([\w.: -]+ — [\w.,' -]+?) Tool: \(MCP\)$", second)):
+        say = [mcp.group(1)]  # the server and the title of its tool; the arguments are on the next lines
+    elif rule > 1 and tool == "Bash command":
+        say = ask[1:rule]
+    elif rule > 1 and tool.endswith(" file"):
+        say = ask[1:2]
+    if last and tool and not re.match("do you want to proceed", last, re.I):
+        say.append(last)
+    who = SUBAGENT_WORDS + " " if tool and head != ask[0] else ""
+    return who + "pide permiso" + (f" ({tool})" if tool else ""), clip_text(" · ".join(say), 220)
+
+
 STUCK_WATCH_EVERY = 60  # s between two looks at every server screen
 SCREEN_MARK = "@@agent-bus-screen "
 
@@ -14257,17 +14334,77 @@ def server_screens():
     return {p[0].strip(): plain_screen(p[1] if len(p) > 1 else "") for p in parts}
 
 
+def laptop_dialogs(c):
+    """The laptop: write in the bus which of its sessions wait at a dialog (`dialog-open` {sig, kind, what, ask}: the
+    words of dialog_words, never the command) and which moved on (`dialog-over`). Only a change is written. The server rings the phone from these rows (stuck_watch),
+    so the notice goes out also when the laptop sleeps or loses its link after the dialog opened. Presses no key.
+    Herdr's own «blocked» is not enough (it can miss a popup): each pane that does not work is read.
+    laptop-dialogs.json = {session id: sig}. Returns the session ids that changed."""
+    agents = laptop_agents()
+    if agents is None:
+        return []  # Herdr did not answer: that is not «the dialog closed»
+    path = os.path.join(state_dir(), "laptop-dialogs.json")
+    try:
+        with open(path) as fh:
+            st = json.load(fh)
+    except (OSError, ValueError):
+        st = None
+    if not isinstance(st, dict):  # a lost file: take the open rows of the bus, else a closed dialog stays open there
+        st = {sid: d.get("sig") for sid, d in laptop_stops(c).items()}
+    new, rows = {}, []
+    for sid, (pane, status, _) in agents.items():
+        if status == HERDR_WORKING:
+            continue
+        out = stop_screen("local", pane)
+        if not out.strip():
+            if sid in st:
+                new[sid] = st[sid]  # the read failed: no change
+            continue
+        hit = screen_stop(out)
+        if not hit or hit[0] == "draft":
+            continue
+        own = open_dialog(out) or ""
+        new[sid] = hashlib.sha1(f"{hit[0]}\n{own}".encode()).hexdigest()[:16]
+        if st.get(sid) != new[sid]:
+            what, ask = dialog_words(own) if hit[0] == "question" else (hit[1], "")
+            rows.append((sid, "dialog-open", {"sig": new[sid], "kind": hit[0], "what": what, "ask": ask}))
+    rows += [(sid, "dialog-over", {}) for sid in st if sid not in new]
+    if rows:
+        with c:
+            for r in rows:
+                event(c, *r)
+    if rows or new != st:
+        with open(path + ".tmp", "w") as fh:  # after the bus has the rows: with a lost link the next look writes them
+            json.dump(new, fh)
+        os.replace(path + ".tmp", path)
+    return [r[0] for r in rows]
+
+
+def laptop_stops(c):
+    """{session id: its open `dialog-open` data, with `at`} of the live laptop sessions (laptop_dialogs wrote them)."""
+    out = {}
+    for r in c.execute("SELECT e.session_id sid, e.type, e.at, e.data FROM sessions s CROSS JOIN events e ON "  # CROSS: the
+                       "e.session_id=s.session_id WHERE e.type IN ('dialog-open', 'dialog-over') AND "  # sessions first
+                       "COALESCE(s.host, 'local')='local' AND s.ended_at IS NULL ORDER BY e.rowid").fetchall():
+        out.pop(r["sid"], None)
+        if r["type"] == "dialog-open":
+            try:
+                out[r["sid"]] = dict(json.loads(r["data"] or "{}"), at=r["at"])
+            except ValueError:
+                continue
+    return out
+
+
 def stuck_watch(c, now_s=None):
-    """Ring the phone while a server session waits for the owner at a dialog for STUCK_MIN min, also with no message
-    in its queue, and end its key when the screen moves on. A draft counts only with a message that waits: with none, a
+    """Ring the phone while a session waits for the owner at a dialog for DIALOG_MIN min, also with no message in its
+    queue, and end its key when the screen moves on. The screens of the server are read here; the laptop reports its
+    own dialogs (laptop_dialogs). A draft counts only with a message that waits: with none, a
     person types there. Not for a parked session or one that waits on a Polar card, unless a message waits too
     (a resume that opened a menu). Presses no key and sends no card. stuck-watch.json = {session id: {since, sig}}:
     `sig` is the dialog's own text (open_dialog), so a clock or a counter around it changes nothing; another dialog is a
     new stop with its own time. Returns the session ids that rang."""
     now_s = time.time() if now_s is None else now_s
-    screens = server_screens()
-    if screens is None:
-        return []
+    screens = server_screens()  # None: not read. The laptop rows still count, and the others stay as they were
     path = os.path.join(state_dir(), "stuck-watch.json")
     try:
         with open(path) as fh:
@@ -14275,11 +14412,26 @@ def stuck_watch(c, now_s=None):
     except (OSError, ValueError):
         st = {}
     end = lambda sid: harness_alarm("agent-bus:stuck:" + sid[:8], wait=False, end=True)
-    new, rang = {}, []
-    for s in c.execute("SELECT * FROM sessions WHERE host=? AND ended_at IS NULL", (SERVER_LABEL,)).fetchall():
+    new, rang, far, away = {}, [], laptop_stops(c), laptop_away(c)
+    for s in c.execute("SELECT * FROM sessions WHERE COALESCE(host, 'local') IN (?, 'local') AND ended_at IS NULL",
+                       (SERVER_LABEL,)).fetchall():
         sid = s["session_id"]
-        out = screens.get(s["tmux"] or "task-w" + sid[:8])
-        hit = screen_stop(out) if out else None
+        there = s["host"] != SERVER_LABEL
+        if not there and screens is None:
+            if sid in st:
+                new[sid] = st[sid]
+            continue
+        if not there:
+            out, seen = screens.get(s["tmux"] or "task-w" + sid[:8]), now_s
+            hit = screen_stop(out) if out else None
+            own = open_dialog(out) or "" if hit and hit[0] != "draft" else ""  # a draft that grows is the same draft
+            sig = hit and hashlib.sha1(f"{hit[0]}\n{own}".encode()).hexdigest()[:16]
+            what, ask = dialog_words(own) if hit and hit[0] == "question" else (hit and hit[1], "")
+        else:
+            d = far.get(sid) or {}
+            sig, what, ask = d.get("sig"), d.get("what"), d.get("ask")
+            hit = (d["kind"], what) if sig else None
+            seen = min(now_s, _ts_epoch(d.get("at")) or now_s)
         if not hit:
             continue
         queue = c.execute("SELECT count(*) n, min(created_at) at FROM deliveries WHERE session_id=? AND done_at IS NULL",
@@ -14291,22 +14443,24 @@ def stuck_watch(c, now_s=None):
                                             "AND cancelled_at IS NULL", (sid,)).fetchone()
         if waits and not late(DELIVERY_ALARM_MIN):
             continue
-        own = "" if hit[0] == "draft" else open_dialog(out) or ""  # a draft that grows is the same draft
-        sig = hashlib.sha1(f"{hit[0]}\n{own}".encode()).hexdigest()[:16]
         e = st.get(sid) or {}
         if e.get("sig") != sig:
             if "sig" in e:
                 end(sid)  # he answered, and the next dialog opened
-            e = {"since": now_s, "sig": sig}
+            e = {"since": seen, "sig": sig}
         new[sid] = e
-        if now_s - e["since"] < STUCK_MIN * 60:
+        if now_s - e["since"] < (STUCK_MIN if hit[0] == "draft" else DIALOG_MIN) * 60:
             continue
         said = c.execute("SELECT at, data FROM events WHERE session_id=? AND type='stuck-answer' ORDER BY rowid DESC LIMIT 1",
                          (sid,)).fetchone()
         if said and '"esperar"' in (said["data"] or "") and not older_than(said["at"], STUCK_WAIT_H * 3600):
             continue  # he chose «Esperar»: 6 h of quiet
-        stuck_push(c, sid, hit[1], f"Hay {queue['n']} mensaje(s) en espera. Ábrela y contesta." if queue["n"] else
-                   "Está parada hasta que contestes. Ábrela y contesta.")
+        if there and away and now_s - e["since"] > LAPTOP_STALE_MIN * 60:
+            continue  # the laptop cannot say that he answered: it rang once, and does not repeat until it is back
+        stuck_push(c, sid, what, " ".join(x for x in (
+            ask and ask.rstrip(". ") + ".", f"Hay {queue['n']} mensaje(s) en espera." if queue["n"] else "",
+            "Ese subagente espera hasta que contestes." if (what or "").startswith(SUBAGENT_WORDS)
+            else "Está parada hasta que contestes.") if x))
         rang.append(sid)
     for sid, e in st.items():
         if sid not in new:

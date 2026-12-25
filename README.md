@@ -157,6 +157,13 @@ that exits 3 held the alarm back, and the next call tries again. `HARNESS_ALARM=
 harness-alarm --key polar-down --title "Polar is down" --text "polar list failed 3 times" --repeat-min 60
 ```
 
+A session that waits at a dialog (a permission, a question) rings the owner's phone after 5 minutes (`DIALOG_MIN`
+in `agent-bus`), with the session, the tool and the description that Claude wrote (never the command: it can hold a
+secret). A forgotten draft rings after 10 (`STUCK_MIN`). The server reads its tmux screens. The laptop reads its
+Herdr panes and writes the events `dialog-open` and `dialog-over`; the server rings from them, so a laptop that
+sleeps after that still rings; while it is away the ring does not repeat. When a subagent asks, the notice says so:
+the rest of the session goes on. No agent answers the dialog.
+
 ### harness-canary
 An hourly end-to-end test of the whole chain (run it on the server from cron or launchd). It plays a session in
 tmux, asks a 2-option card with `polar ask decision --canary`, answers it through the approval app's web API, and

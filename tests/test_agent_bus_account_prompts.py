@@ -204,6 +204,21 @@ class OldLimitSweepTest(T.DeliverBase):
         bus.old_limit_sweep(self.c)
         self.assertEqual(self.refused(), [])
 
+    def test_a_clear_after_the_switch_is_not_a_process_start(self):
+        # 2026-12-23: a /clear 51 s after the switch gave the process a new id, and the bus did not restart it.
+        old = '99999999-9999-4999-8999-999999999999'
+        with self.c:
+            self.c.execute('INSERT INTO sessions(session_id, host, started_at, ended_at) SELECT ?, host, ?, ? FROM sessions '
+                           'WHERE session_id=?', (old, bus.ago_s(9000), bus.ago_s(600), A))
+        self.set_session(started_at=bus.ago_s(600))
+        self.add_event('cleared-from', {'from': old}, at=bus.ago_s(600))
+        self.add_event('refused', {'error': 'old_account_limit', 'tmux': 'task-wa'}, at=bus.ago_s(100))
+        bus.refused_restart_sweep(self.c)
+        self.assertEqual(self.tmux_calls, [('task-wa', '/exit')])
+        self.add_event('start', {'source': 'resume'}, at=bus.ago_s(50))   # a real start after the /clear counts
+        s = self.c.execute('SELECT * FROM sessions WHERE session_id=?', (A,)).fetchone()
+        self.assertEqual(bus.last_start(self.c, A, s), max(bus.ago_s(50), s['started_at']))
+
     def test_no_event_when_the_live_account_is_blocked_or_no_switch(self):
         self.switch = [bus.ago_s(3600), False]
         bus.old_limit_sweep(self.c)
@@ -401,8 +416,33 @@ class LaptopOldLimitTest(T.DeliverBase):
         self.set_session(started_at=bus.ago_s(600))
         bus.laptop_old_limit_sweep(self.c)
         self.assertEqual(self.reads, [])  # the row's start alone rules it out: no pane read
+        self.add_event('cleared-from', {'from': 'no-such-id'}, at=bus.ago_s(600))
+        bus.laptop_old_limit_sweep(self.c)
+        self.assertEqual(self.events('refused'), [])
         self.set_session(started_at=bus.ago_s(7200))
         self.add_event('start', {'source': 'resume'}, at=bus.ago_s(300))
+        bus.laptop_old_limit_sweep(self.c)
+        self.assertEqual(self.events('refused'), [])
+
+    def test_scan_sees_a_clear_after_the_switch(self):
+        # the switch 3600 s ago, the process before it, a /clear after it, and no `refused` event of the hook
+        old = '99999999-9999-4999-8999-999999999999'
+        with self.c:
+            self.c.execute("INSERT INTO sessions(session_id, host, started_at, ended_at) VALUES(?, 'local', ?, ?)",
+                           (old, bus.ago_s(9000), bus.ago_s(3500)))
+            self.c.execute('INSERT INTO events VALUES(?,?,?,?)', (bus.ago_s(60), old, 'start', '{}'))  # resumed elsewhere
+        self.set_session(started_at=bus.ago_s(3500), last_seen=bus.ago_s(3000))
+        self.add_event('cleared-from', {'from': old}, at=bus.ago_s(3500))
+        bus.laptop_old_limit_sweep(self.c)
+        self.assertEqual(self.events('refused'), [{'error': 'old_account_limit', 'pane': PANE, 'source': 'scan'}])
+
+    def test_a_compact_does_not_take_the_start_of_another_session(self):
+        old = '99999999-9999-4999-8999-999999999999'
+        with self.c:
+            self.c.execute("INSERT INTO sessions(session_id, host, started_at) VALUES(?, 'local', ?)", (old, bus.ago_s(9000)))
+        self.set_session(started_at=bus.ago_s(9500))
+        self.add_event('start', {'source': 'resume'}, at=bus.ago_s(300))
+        self.add_event('cleared-from', {'from': old}, at=bus.ago_s(200))
         bus.laptop_old_limit_sweep(self.c)
         self.assertEqual(self.events('refused'), [])
 

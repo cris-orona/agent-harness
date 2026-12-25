@@ -146,6 +146,9 @@ DRAFT = f"some output\n{BOX}\n❯ half a sentence typed\n{BOX}\n  ? for shortcut
 GHOST = f"some output\n{BOX}\n\x1b[39m❯\xa0\x1b[2mDecide the extra hour\x1b[0m\n{BOX}\n  auto mode on\n"  # a real capture, -e
 GHOST_PLAIN = GHOST.replace('\x1b[39m', '').replace('\x1b[2m', '').replace('\x1b[0m', '')
 PERMISSION = f"{BOX}\nBash command\n  rm -rf build\nDo you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n"
+REAL = (f"⏺ Creating the file\n{BOX}\n Bash command\n Create empty probe file\n{'╌' * 30}\n touch /tmp/x\n{'╌' * 30}\n"
+        " Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow access to /tmp from this project\n   3. No\n"
+        " tab to amend · esc to cancel\n")  # Claude Code 2.1.358
 WORKING = "Thinking…\n✻ Working (12s · esc to interrupt)\n"
 
 
@@ -262,14 +265,138 @@ class StuckBoxTest(Base):
         with self.c:
             self.c.execute('UPDATE deliveries SET done_at=?', (bus.now(),))
 
-    def test_a_dialog_with_an_empty_queue_rings_after_10_minutes(self):
+    def test_a_dialog_with_an_empty_queue_rings_after_5_minutes(self):
         phone = self.phone()
         self.close_rows()
-        self.assertEqual([self.watch(m, PERMISSION) for m in (0, 5, 9)], [[], [], []])
+        self.assertEqual([self.watch(m, PERMISSION) for m in (0, 2, 4)], [[], [], []])
         self.assertEqual(phone.rang, [])
-        self.assertEqual([self.watch(m, PERMISSION) for m in (11, 12, 200)], [[A]] * 3)
+        self.assertEqual([self.watch(m, PERMISSION) for m in (6, 12, 200)], [[A]] * 3)
         self.assertEqual([r[:2] for r in phone.rang],
-                         [(self.KEY, 'Se atoró «Case Alpha» en el servidor: espera una respuesta tuya')])
+                         [(self.KEY, 'Se atoró «Case Alpha» en el servidor: pide permiso (Bash command)')])
+
+    def laptop(self, screen, status='blocked'):
+        """One look of the laptop. None: Herdr does not answer. 'gone': the pane is closed."""
+        agents = None if screen is None else {} if screen == 'gone' else {A: ('p1', status, True)}
+        self.screen = screen or ''
+        with mock.patch.object(bus, 'laptop_agents', lambda: agents):
+            return bus.laptop_dialogs(self.c)
+
+    def far_watch(self, minutes):
+        """One look of the server, this many minutes from now, with no screen of its own."""
+        self.t = bus.time.time() + minutes * 60
+        with mock.patch.object(bus, 'server_screens', lambda: {}):
+            return bus.stuck_watch(self.c, self.t)
+
+    def on_laptop(self):
+        self.close_rows()
+        with self.c:
+            self.c.execute("UPDATE sessions SET host='local'")
+        return self.phone()
+
+    def test_a_laptop_dialog_rings_from_the_server_with_the_tool_and_the_request(self):
+        phone, texts = self.on_laptop(), []
+        fake = bus.harness_alarm
+        with mock.patch.object(bus, 'harness_alarm', lambda k, t='', x='', **kw: texts.append(x) or fake(k, t, x, **kw)):
+            self.assertEqual(self.laptop(REAL), [A])
+            self.assertEqual(self.laptop(REAL), [])                 # a second look writes nothing
+            self.assertEqual([self.far_watch(m) for m in (1, 4)], [[], []])
+            self.assertEqual([self.far_watch(m) for m in (6, 30)], [[A]] * 2)   # the laptop sleeps: no more looks
+        self.assertEqual([r[:2] for r in phone.rang],
+                         [(self.KEY, 'Se atoró «Case Alpha» en tu laptop: pide permiso (Bash command)')])
+        self.assertEqual(texts[0], 'Create empty probe file. Está parada hasta que contestes.')   # never the command
+
+    def test_a_subagent_that_asks_is_named_and_the_session_is_not_called_stopped(self):
+        self.on_laptop()
+        texts = []
+        with mock.patch.object(bus, 'harness_alarm', lambda k, t='', x='', **kw: texts.append((t, x))):
+            self.laptop(REAL.replace('Bash command', 'Bash command · from the general-purpose agent'))
+            self.far_watch(6)
+        self.assertEqual(texts, [('Se atoró «Case Alpha» en tu laptop: un subagente pide permiso (Bash command)',
+                                  'Create empty probe file. Ese subagente espera hasta que contestes.')])
+
+    def test_a_laptop_dialog_that_closed_does_not_ring(self):
+        phone = self.on_laptop()
+        for after in (WORKING, 'gone'):
+            self.laptop(PERMISSION)
+            self.assertEqual(self.laptop(None), [])                 # Herdr did not answer: nothing changes
+            self.assertEqual(self.laptop(''), [])                   # nor when the pane was not read
+            self.assertEqual(self.laptop(after), [A])
+            self.assertEqual(self.far_watch(30), [])
+        self.laptop(PERMISSION)
+        os.remove(os.path.join(self.tmp.name, 'laptop-dialogs.json'))
+        self.assertEqual(self.laptop(WORKING), [A])                 # a lost file leaves no open row
+        self.laptop(PERMISSION)
+        with self.c:
+            self.c.execute('UPDATE sessions SET ended_at=?', (bus.now(),))
+        self.assertEqual(self.far_watch(30), [])
+        self.assertEqual(phone.rang, [])
+
+    def test_a_laptop_draft_or_a_pane_that_works_writes_nothing(self):
+        self.on_laptop()
+        self.assertEqual(self.laptop(DRAFT), [])
+        self.assertEqual(self.laptop(PERMISSION, status='working'), [])
+        self.assertEqual(bus.laptop_stops(self.c), {})
+
+    def test_the_bus_keeps_no_secret_of_a_laptop_dialog(self):
+        self.on_laptop()
+        for screen in (PERMISSION.replace('rm -rf build', 'deploy --as abc123xyz'), REAL.replace('touch /tmp/x', 'deploy abc123xyz')):
+            self.laptop(screen)
+            rows = [r[0] for r in self.c.execute("SELECT data FROM events WHERE type='dialog-open'")]
+            self.assertIn('pide permiso', rows[-1])
+            self.assertNotIn('abc123xyz', ''.join(rows))
+
+    def test_an_answered_dialog_of_a_laptop_that_is_away_stops_ringing(self):
+        self.on_laptop()
+        self.laptop(REAL)
+        with mock.patch.object(bus, 'laptop_away', lambda c, after=None: True):
+            self.assertEqual([self.far_watch(m) for m in (6, 60, 400)], [[A], [], []])
+        self.assertEqual(self.far_watch(401), [A])                  # it is back and the dialog is still open
+
+    def test_a_failed_read_of_the_server_does_not_stop_the_laptop_rings(self):
+        self.on_laptop()
+        self.laptop(REAL)
+        self.t = bus.time.time() + 360
+        with mock.patch.object(bus, 'server_screens', lambda: None):
+            self.assertEqual(bus.stuck_watch(self.c, self.t), [A])
+            with self.c:
+                self.c.execute("UPDATE sessions SET host=?", (bus.SERVER_LABEL,))
+            before = json.loads(Path(self.tmp.name, 'stuck-watch.json').read_text())
+            self.assertEqual(bus.stuck_watch(self.c, self.t), [])
+            self.assertEqual(json.loads(Path(self.tmp.name, 'stuck-watch.json').read_text()), before)
+
+    def test_dialog_words(self):
+        mcp = 'claude-artifacts - read_all_comments(slug: "x") (MCP)'
+        for own, want in (
+                (f'Tool use\n{mcp}\nDo you want to proceed?\n1. Yes\n2. No', ('pide permiso (Tool use)', 'claude-artifacts - read_all_comments')),
+                ('Tool use · from the general-purpose agent\nClaude Artifacts — Read this artifact Tool: (MCP)\nslug "D9"\n'
+                 'Do you want to proceed?\n1. Yes\n2. No',
+                 ('un subagente pide permiso (Tool use)', 'Claude Artifacts — Read this artifact')),
+                ('Do you want to proceed?\n1. Yes\n2. No', ('pide permiso', '')),
+                ('Edit file\nsrc/a.py\n╌╌╌╌\n1 KEY=x\n╌╌╌╌\nDo you want to make this edit to a.py?\n1. Yes\n2. No',
+                 ('pide permiso (Edit file)', 'src/a.py · Do you want to make this edit to a.py?')),
+                ('☐ Color\nWhich color?\n1. Red\n2. Blue', ('espera una respuesta tuya', 'Color · Which color?')),
+                ('', ('espera una respuesta tuya', ''))):
+            self.assertEqual(bus.dialog_words(own), want)
+
+    def test_no_part_of_a_command_reaches_the_phone(self):
+        # a command with a frame line, a numbered list or a question of its own; a title with a suffix; arguments
+        end, rule, ask = '\n❯ 1. Yes\n  2. No\nEsc to cancel\n', '╌' * 20, 'Do you want to proceed?'
+        for body in (f'Bash command\nWrite notes\n{rule}\ncat <<E\n{BOX}\npin HUNTERX\n1. first\nE\n{rule}\n{ask}',
+                     f'Bash command\nWrite notes\n{rule}\ncat <<E\npin HUNTERX\n1. HUNTERX\n2. HUNTERX\nE\n{rule}\n{ask}',
+                     f'Bash command (unsandboxed)\nmysql -pHUNTERX db <<E\n1. first\n{ask}',
+                     f'Create file\nnotes.md\n{rule}\npin HUNTERX\n1. first\n{rule}\nDo you want to create notes.md?',
+                     f'Bash command\nGet it\n{rule}\n{BOX}\nfetch HUNTERX\n{rule}\n{ask}',
+                     f'Tool use\nsrv - call(pin: "HUNTERX")\npin: HUNTERX\n{rule}\n{ask}',
+                     f'Fetch\nhttps://x.test/?k=HUNTERX\n{rule}\nDo you want to allow Claude to fetch this content?',
+                     f'Tool use\ntail -f x -pHUNTERX\nWatch log\n{ask}',
+                     f'Bash command\nmysql -pHUNTERX\n{rule}\nDesc\n{ask}',
+                     f'Tool use · from the x agent\nA b — Read it HUNTERX: (MCP)\npin: HUNTERX\n{ask}',
+                     f'Bash command · from the x agent\nmysql -pHUNTERX\n{rule}\nDesc\n{ask}',
+                     f'New title\nHUNTERX\n{ask}', 'HUNTERX\nContinue?'):
+            with self.subTest(body):
+                own = bus.open_dialog(f'{BOX}\n{body}{end}')
+                self.assertTrue(own)
+                self.assertNotIn('HUNTERX', ' '.join(bus.dialog_words(own)))
 
     def test_the_next_stop_rings_again_after_the_screen_moved(self):
         phone = self.phone()
@@ -290,13 +417,13 @@ class StuckBoxTest(Base):
         for m in (0, 11):
             self.watch(m, PERMISSION)
         other = PERMISSION.replace('build', 'dist')
-        for m in (50, 51, 55):
+        for m in (50, 51, 54):
             self.watch(m, other)
-        self.assertEqual(len(phone.rang), 1)                        # the new one waits its own 10 minutes
+        self.assertEqual(len(phone.rang), 1)                        # the new one waits its own 5 minutes
         self.watch(61, other)
         self.assertEqual(len(phone.rang), 2)
 
-    def test_a_dialog_with_changing_lines_around_it_rings_once_at_10_minutes(self):
+    def test_a_dialog_with_changing_lines_around_it_rings_once_at_5_minutes(self):
         self.close_rows()
         for name, dialog in (('ruled', PERMISSION), ('no rule', PERMISSION.split('\n', 1)[1])):
             with self.subTest(name):
@@ -304,11 +431,11 @@ class StuckBoxTest(Base):
                 p = os.path.join(self.tmp.name, 'stuck-watch.json')
                 if os.path.exists(p):
                     os.remove(p)
-                looks = [0, 2, 4, 9] + list(range(10, 360, 3))
+                looks = [0, 2, 3, 4] + list(range(5, 360, 3))
                 for m in looks:  # a spinner and a counter above, a clock below, and the cursor on another row
                     moved = dialog if m % 2 else dialog.replace('❯ 1.', '  1.').replace('  2.', '❯ 2.')
                     self.watch(m, f'✻ Crunched {m}s · {m * 7} tokens\n{moved}\n{m} min\n')
-                    self.assertEqual(len(phone.rang), 0 if m < 10 else 1, m)
+                    self.assertEqual(len(phone.rang), 0 if m < 5 else 1, m)
                 self.assertFalse([c for c in phone.calls if c[3]])      # the episode did not end
                 self.watch(372, dialog)
                 self.assertEqual(len(phone.rang), 2)                # still there after 6 h: again
@@ -404,7 +531,9 @@ class StuckBoxTest(Base):
 
     def test_secret_forms_are_stripped(self):
         for raw in ('postgresql://u:pw123@db.x/y', 'AKIA' + 'A1' * 8, 'Authorization: Basic abc123xyz',
-                    'Bearer abc.def.ghi', 'xoxb-12345-abcdef', 'ghp_' + 'a' * 30, 'sk-abcdefghij12', 'password=hunter2'):
+                    'Bearer abc.def.ghi', 'xoxb-12345-abcdef', 'ghp_' + 'a' * 30, 'sk-abcdefghij12', 'password=hunter2',
+                    'AWS_SECRET_ACCESS_KEY=zzz9', 'SERVICE_ROLE_KEY=zzz9', '{"password": "zzz9"}', '--password zzz9',
+                    'curl -u me:zzz9'):
             self.assertNotIn(raw.split()[-1], bus.strip_secrets(f'x {raw} y'), raw)
 
     def test_no_card_when_working_young_known_prompt_or_empty_box(self):
