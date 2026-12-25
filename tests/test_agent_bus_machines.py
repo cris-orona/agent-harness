@@ -27,7 +27,7 @@ def make_repo(root, content):
     return repo, head.stdout.strip()
 
 
-class Machines(unittest.TestCase):
+class MachinesBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -48,6 +48,8 @@ class Machines(unittest.TestCase):
             self.c.execute("INSERT OR REPLACE INTO machines(name, seen, data) VALUES(?,?,?)",
                            (name, seen or bus.now(), json.dumps(d)))
 
+
+class Machines(MachinesBase):
     def test_matches_the_repo_blob(self):
         with open(PATH, "rb") as f:
             repo, head = make_repo(self.tmp.name, f.read())
@@ -182,6 +184,173 @@ class Machines(unittest.TestCase):
         data = json.loads(self.run_cli("--json"))
         self.assertEqual([m["name"] for m in data], [bus.SERVER_TICK_NAME, "laptop"])
         self.assertFalse(data[1]["same_as_server"])
+
+
+GOOD_ROOM = {"free_gb": 6.0, "swap_pct": 40.0, "pressure": 1, "load1": 3.9, "ncpu": 10, "lid_closed": False,
+             "on_battery": False, "battery_pct": 80, "polar_tasks": 2, "polar_limit": 8}
+
+
+def fake_tools(**over):
+    """room_out with the real output format of each tool; over: tool name -> text."""
+    out = {"sysctl": "kern.memorystatus_vm_pressure_level: 1\n"
+                     "vm.swapusage: total = 6144.00M  used = 5349.00M  free = 795.00M  (encrypted)\n"
+                     "vm.loadavg: { 3.89 4.55 4.80 }\nhw.ncpu: 10\n",
+           "vm_stat": "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                      "Pages free:                              131072.\nPages active:                            500000.\n"
+                      "Pages inactive:                          196608.\nPages speculative:                        65536.\n",
+           "pmset": "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t70%; charging; 1:10 remaining present: true\n",
+           "ioreg": '+-o IOPMrootDomain  <class IOPMrootDomain>\n    {\n      "AppleClamshellCausesSleep" = Yes\n'
+                    '      "AppleClamshellState" = No\n    }\n'}
+    out.update(over)
+    return lambda *argv: out[os.path.basename(argv[0])]
+
+
+class LaptopRoom(MachinesBase):
+    """`agent-bus laptop-room`: may Polar put a new task on the laptop by itself?"""
+    def setUp(self):
+        super().setUp()
+        self.state = os.path.join(self.tmp.name, "server-tasks.json")
+        with open(self.state, "w") as fh:
+            json.dump({"laptop": {"a": {"sid": "1"}, "c": {"sid": "3", "done": True}},
+                       "laptop_starting": {"b": {"sid": "2", "stage": "starting"}}}, fh)
+        for k, v in (("SERVER_TASKS_STATE", self.state), ("room_out", fake_tools())):
+            p = mock.patch.object(bus, k, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def beat(self, age=5, present=3600, measured=None, drop=(), **room):
+        r = {**GOOD_ROOM, "measured_at": bus.ago_s(age if measured is None else measured), **room}
+        for k in drop:
+            r.pop(k)
+        d = {"room": r}
+        if present is not None:
+            d["present_since"] = bus.ago_s(present)
+        with self.c:
+            self.c.execute("INSERT OR REPLACE INTO machines(name, seen, data) VALUES('laptop',?,?)",
+                           (bus.ago_s(age), json.dumps(d)))
+
+    def code(self, **kw):
+        self.beat(**kw)
+        r = bus.laptop_room(self.c)
+        self.assertEqual(r["available"], r["code"] == "free")
+        self.assertEqual(set(r), {"available", "code", "why", "room", "at"})
+        return r["code"]
+
+    def test_free(self):
+        self.assertEqual(self.code(), "free")
+        self.assertEqual(bus.laptop_room(self.c)["why"], "laptop libre")
+
+    def test_rule_table(self):
+        for want, kw in (
+                ("away", {"age": 90}), ("free", {"age": 45}), ("away", {"age": -300}),
+                ("recent", {"present": 14 * 60}), ("free", {"present": 16 * 60}), ("unknown", {"present": None}),
+                ("lid_closed", {"lid_closed": True}), ("lid_closed", {"lid_closed": True, "on_battery": True}),
+                ("pressure", {"pressure": 2}), ("pressure", {"pressure": 4}),
+                ("memory", {"free_gb": 2.9}), ("free", {"free_gb": 3.0}),
+                ("load", {"load1": 15.1}), ("free", {"load1": 15.0}),
+                ("full", {"polar_tasks": 8}), ("free", {"polar_tasks": 7}), ("full", {"polar_tasks": 0, "polar_limit": 0}),
+                ("battery", {"on_battery": True, "battery_pct": 29}), ("free", {"on_battery": True, "battery_pct": 30}),
+                ("free", {"battery_pct": 5}), ("free", {"battery_pct": None})):  # on power the charge does not matter
+            with self.subTest(kw):
+                self.assertEqual(self.code(**kw), want)
+
+    def test_high_swap_alone_does_not_block(self):
+        # measured 2026-12-25: swap at 87% with pressure 1 and 48% of the memory free
+        self.assertEqual(self.code(swap_pct=87.0), "free")
+        self.assertEqual(self.code(swap_pct=None), "free")
+
+    def test_a_needed_value_that_is_missing_or_odd_blocks(self):
+        for k in ("free_gb", "pressure", "load1", "ncpu", "lid_closed", "on_battery", "polar_tasks", "polar_limit"):
+            for kw in ({k: None}, {"drop": (k,)}, {k: "x"}):
+                with self.subTest(kw):
+                    self.assertEqual(self.code(**kw), "unknown")
+        self.assertEqual(self.code(ncpu=0), "unknown")
+        self.assertEqual(self.code(on_battery=True, battery_pct=None), "unknown")
+
+    def test_no_row_and_old_client(self):
+        self.assertEqual(bus.laptop_room(self.c)["code"], "no_beat")
+        with self.c:  # a beat of a client that knows no `room`
+            self.c.execute("INSERT INTO machines(name, seen, data) VALUES('laptop',?,?)",
+                           (bus.now(), json.dumps({"present_since": bus.ago_s(9999)})))
+        r = bus.laptop_room(self.c)
+        self.assertEqual((r["code"], r["room"]), ("unknown", {}))
+        for bad in ("[]", "nope", None, '{"room": 3, "present_since": 4}'):
+            with self.c:
+                self.c.execute("UPDATE machines SET data=?", (bad,))
+            self.assertEqual(bus.laptop_room(self.c)["code"], "unknown", bad)
+
+    def test_old_client_after_a_rollback_leaves_an_old_measure(self):
+        # an old client copies the unknown keys of the row: the beat is fresh and the room is not
+        self.assertEqual(self.code(age=5, measured=600), "unknown")
+
+    def test_measure(self):
+        r = bus.laptop_room_measure()
+        self.assertTrue(r.pop("measured_at"))
+        self.assertEqual(r, {"free_gb": 6.0, "swap_pct": 87.1, "pressure": 1, "load1": 3.89, "ncpu": 10,
+                             "lid_closed": False, "on_battery": False, "battery_pct": 70, "polar_tasks": 2, "polar_limit": 8})
+
+    def test_measure_reads_strictly(self):
+        for text, want in (('"AppleClamshellState" = Yes', True), ('"AppleClamshellState" = No', False),
+                           ('"AppleClamshellState" = Maybe', None), ('"AppleClamshellCausesSleep" = No', None), ("", None)):
+            with mock.patch.object(bus, "room_out", fake_tools(ioreg=text)):
+                self.assertIs(bus.laptop_room_measure()["lid_closed"], want, text)
+        with mock.patch.object(bus, "room_out", fake_tools(pmset="Now drawing from 'Battery Power'\n x\t29%; discharging")):
+            r = bus.laptop_room_measure()
+            self.assertEqual((r["on_battery"], r["battery_pct"]), (True, 29))
+
+    def test_measure_that_fails_gives_nulls_and_the_beat_goes_on(self):
+        self.beat()
+        with mock.patch.object(bus, "room_out", lambda *a: ""), mock.patch.object(bus, "SERVER_TASKS_STATE", "/nonexistent"):
+            r = bus.laptop_room_measure()
+            self.assertEqual({v for k, v in r.items() if k not in ("measured_at", "polar_limit")}, {None})
+            bus.laptop_heartbeat(self.c)
+        self.assertEqual(bus.laptop_room(self.c)["code"], "unknown")
+        self.beat()
+        with mock.patch.object(bus, "laptop_room_measure", side_effect=RuntimeError("x")):
+            bus.laptop_heartbeat(self.c)
+        seen, d = self.row("laptop")
+        self.assertEqual(d["room"], {})  # not the measure of an earlier beat
+        self.assertGreaterEqual(seen, bus.ago_s(5))
+
+    def test_beat_carries_the_room_and_keeps_the_other_keys(self):
+        self.beat()
+        bus.laptop_heartbeat(self.c, [{"agent": "claude", "agent_status": "idle", "agent_session": {"value": "s"}}])
+        d = self.row("laptop")[1]
+        self.assertEqual(d["room"]["free_gb"], 6.0)
+        self.assertEqual(d["status"], {"s": "idle"})
+        self.assertEqual(bus.laptop_room(self.c)["code"], "free")
+
+    def test_limits_from_the_environment(self):
+        with mock.patch.dict(os.environ, {"LAPTOP_TASK_MAX": "2"}):
+            self.assertEqual(bus.laptop_room_measure()["polar_limit"], 2)
+        with mock.patch.dict(os.environ, {"AGENT_BUS_LAPTOP_ROOM_FREE_GB": "7"}):
+            self.assertEqual(self.code(), "memory")
+
+    def cli(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            bus.cli(["laptop-room", *argv])
+        return out.getvalue()
+
+    def test_command(self):
+        self.beat()
+        r = json.loads(self.cli("--json"))
+        self.assertEqual((r["available"], r["code"]), (True, "free"))
+        self.assertIn("laptop libre", self.cli())
+
+    def test_here_measures_this_machine_now(self):
+        self.beat(age=90, free_gb=1.0)  # a long slack-watch run: the last beat is old, but this machine is awake
+        self.assertEqual(json.loads(self.cli("--here", "--json"))["code"], "free")
+        with mock.patch.object(bus, "room_out", fake_tools(ioreg='"AppleClamshellState" = Yes')):
+            self.assertEqual(json.loads(self.cli("--here", "--json"))["code"], "lid_closed")
+        self.beat(age=1200)  # back from sleep and no beat yet: the presence starts again
+        self.assertEqual(json.loads(self.cli("--here", "--json"))["code"], "recent")
+
+    def test_bus_error_is_not_an_answer(self):
+        env = {**os.environ, "AGENT_BUS_DB": "/nonexistent/dir/bus.db"}
+        r = subprocess.run([sys.executable, PATH, "laptop-room", "--json"], capture_output=True, text=True, env=env)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(r.stdout, "")
 
 
 if __name__ == "__main__":

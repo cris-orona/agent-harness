@@ -11,6 +11,7 @@ os.environ['AGENT_BUS_BIN'] = str(Path(__file__).resolve().parents[1] / "bin/age
 DEFAULT_DB = os.path.join(tempfile.mkdtemp(prefix='bus-test-'), 'bus.db')
 os.environ.setdefault('AGENT_BUS_DB', DEFAULT_DB)
 os.environ.setdefault('AGENT_BUS_CLIENT_DIR', os.path.join(os.path.dirname(DEFAULT_DB), 'client'))  # never the real laptop state (follow stamp, harness-sync)
+os.environ.setdefault('SERVER_TASKS_STATE', os.path.join(os.path.dirname(DEFAULT_DB), 'server-tasks.json'))  # never the real task-runner state
 os.environ['AGENT_BUS_HARNESS_LISTEN'] = '0'  # a pull in a test never opens the real link to the server
 os.environ.setdefault('AGENT_BUS_PARKED_DIR', os.path.join(os.path.dirname(DEFAULT_DB), 'parked'))
 os.environ.setdefault('AGENT_BUS_INBOX', os.path.join(os.path.dirname(DEFAULT_DB), 'inbox.md'))  # never the router's

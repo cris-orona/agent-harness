@@ -140,6 +140,8 @@ Hook mode (`agent-bus hook`) reads one hook payload on stdin and always exits 0.
   agent-bus deliveries cancel <id> [--force --why T]   (close a message that is not delivered yet; only its sender
       may, without --force; exit 3 = done already, being typed now, or not yours)
   agent-bus machines [--json]   (each machine: harness commit, installed agent-bus, same or different from the server)
+  agent-bus laptop-room [--here] [--json]   (may Polar put a new task on the laptop by itself? {available, code, why,
+      room, at}; from the last laptop heartbeat, or --here: measured now on this machine. Read-only)
   agent-bus full-text wait|delivery <id>   (the whole text of a met wait or a delivery; a cut text names this command)
   agent-bus limit-log [--since 24h|7d|ISO] [--session ID|NAME] [--json] [--all] [-n 200]   (what the limit sweeps did
       and why they did not act: lines of limit-sweeps.jsonl in the state folder of this machine; `.1` is read first;
@@ -10989,11 +10991,132 @@ def harness_version(old=None, now_t=None):
         return old or {"bus": None, "commit": None, "repo_bus": None, "at": t}
 
 
+# ---- laptop-room: may Polar put a new task on the laptop by itself? ------------------------------------------------
+# The heartbeat carries `room`, a measure of the laptop; `laptop-room` applies these limits (env AGENT_BUS_<name>).
+# A value that is missing means «no»: the task goes to the server. Measured on a laptop, 18 to 25 December 2026.
+LAPTOP_ROOM_BEAT_S = 60        # s: three heartbeats (20 s each); an older one may be a laptop that sleeps
+LAPTOP_ROOM_PRESENT_S = 900    # s since it came back: 61% of the first 5 minutes had a drop within 30 min, 9% after 15 min
+LAPTOP_ROOM_PRESSURE = 1       # kernel memory pressure (no env): it was 2 at each overload, and 1 when all was well
+LAPTOP_ROOM_FREE_GB = 3.0      # GB: the 2.0 of the task runner plus one more session
+LAPTOP_ROOM_LOAD = 1.5         # load1 for each CPU: 7 sessions gave 0.4
+LAPTOP_ROOM_BATTERY = 30       # % on battery (power has no minimum): it once ran down to 1% and slept
+# Lid closed is always «no»: closing the lid is what puts it to sleep (20 times on battery, 1 on power); with the lid
+# open it never slept from idleness. The swap does not count: it is 73 to 95% also when the memory is fine.
+
+
+def room_out(*argv):
+    """stdout of a measuring tool, also when its exit code is not 0; '' when it did not run. Tests replace this."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=3).stdout or ""
+    except Exception:
+        return ""
+
+
+def laptop_room_measure():
+    """This machine now, for the heartbeat. A value that cannot be read is None."""
+    def find(pat, text, conv):
+        m = re.search(pat, text, re.M)
+        try:
+            return conv(m.group(1)) if m else None
+        except ValueError:
+            return None
+    sy = room_out("/usr/sbin/sysctl", "kern.memorystatus_vm_pressure_level", "vm.swapusage", "vm.loadavg", "hw.ncpu")
+    vm = room_out("/usr/bin/vm_stat")
+    pm = room_out("/usr/bin/pmset", "-g", "batt")
+    lid = room_out("/usr/sbin/ioreg", "-r", "-k", "AppleClamshellState", "-d", "4")
+    size = find(r"page size of (\d+)", vm, int)
+    pages = [find(rf"^Pages {k}:\s+(\d+)", vm, int) for k in ("free", "inactive", "speculative")]
+    total, used = (find(rf"^vm\.swapusage:.*\b{k} = ([\d.]+)M", sy, float) for k in ("total", "used"))
+    power = find(r"drawing from '([^']+)'", pm, str)
+    try:  # the tasks that the laptop task runner holds (its state file is on the laptop)
+        with open(SERVER_TASKS_STATE) as fh:
+            held = json.load(fh)
+        tasks = sum(1 for k in ("laptop", "laptop_starting") for r in (held.get(k) or {}).values() if not r.get("done"))
+    except Exception:
+        tasks = None
+    try:
+        limit = int(float(os.environ.get("LAPTOP_TASK_MAX") or 8))  # the same limit as the laptop task runner
+    except (ValueError, OverflowError):
+        limit = 8
+    return {"free_gb": round(sum(pages) * size / 1024 ** 3, 2) if size and None not in pages else None,
+            "swap_pct": round(100 * used / total, 1) if total and used is not None else None,
+            "pressure": find(r"^kern\.memorystatus_vm_pressure_level:\s*(\d+)", sy, int),
+            "load1": find(r"^vm\.loadavg:\s*\{\s*([\d.]+)", sy, float),
+            "ncpu": find(r"^hw\.ncpu:\s*(\d+)", sy, int),
+            "lid_closed": {"Yes": True, "No": False}.get(find(r'"AppleClamshellState" = (\w+)', lid, str)),
+            "on_battery": {"Battery Power": True, "AC Power": False}.get(power),
+            "battery_pct": find(r"(\d+)%", pm, int),
+            "polar_tasks": tasks, "polar_limit": limit, "measured_at": now()}
+
+
+def laptop_room(c, here=False):
+    """{available, code, why, room, at}: the rule of `agent-bus laptop-room`. `here`: this machine is the laptop and
+    is awake, so it is measured now, and only the time since its return comes from the heartbeat."""
+    r = c.execute("SELECT seen, data FROM machines WHERE name='laptop'").fetchone()
+    try:
+        d = json.loads(r["data"] or "{}") if r else {}
+    except ValueError:
+        d = {}
+    d = d if isinstance(d, dict) else {}
+    room = laptop_room_measure() if here else d.get("room")
+    room = room if isinstance(room, dict) else {}
+    seen, since, t = r["seen"] if r else None, d.get("present_since"), time.time()
+
+    def answer(code, why):
+        return {"available": code == "free", "code": code, "why": why, "room": room,
+                "at": room.get("measured_at") if here else seen}
+
+    def num(k):
+        v = room.get(k)
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    beat_s = overload_num("LAPTOP_ROOM_BEAT_S")
+    if not seen:
+        return answer("no_beat", "laptop sin conexión")
+    if not here and abs(t - _ts_epoch(seen)) > beat_s:
+        return answer("away", "laptop sin conexión")
+    if room.get("lid_closed") is True:
+        return answer("lid_closed", "laptop cerrada")
+    if not _ts_epoch(since):
+        return answer("unknown", "laptop sin datos de conexión")
+    if t - _ts_epoch(since) < overload_num("LAPTOP_ROOM_PRESENT_S") or t - _ts_epoch(seen) > LAPTOP_AWAY_S:
+        return answer("recent", "laptop recién conectada")
+    # An old client copies the keys it does not know, so a fresh heartbeat can hold an old measure.
+    if abs(t - _ts_epoch(room.get("measured_at"))) > beat_s:
+        return answer("unknown", "laptop sin datos de uso")
+    pressure, free, load, cpus, tasks, limit = map(num, ("pressure", "free_gb", "load1", "ncpu", "polar_tasks", "polar_limit"))
+    if room.get("lid_closed") is not False:
+        return answer("unknown", "laptop sin datos de la tapa")
+    if pressure is None or free is None:
+        return answer("unknown", "laptop sin datos de memoria")
+    if load is None or not cpus:
+        return answer("unknown", "laptop sin datos de carga")
+    if tasks is None or limit is None:
+        return answer("unknown", "laptop sin datos de tareas")
+    if room.get("on_battery") not in (True, False) or (room["on_battery"] and num("battery_pct") is None):
+        return answer("unknown", "laptop sin datos de batería")
+    if pressure != LAPTOP_ROOM_PRESSURE:
+        return answer("pressure", "laptop con poca memoria")
+    if free < overload_num("LAPTOP_ROOM_FREE_GB"):
+        return answer("memory", "laptop con poca memoria")
+    if load / cpus > overload_num("LAPTOP_ROOM_LOAD"):
+        return answer("load", "laptop muy ocupada")
+    if tasks >= limit:
+        return answer("full", f"laptop llena ({tasks} de {limit} tareas)")
+    if room["on_battery"] and num("battery_pct") < overload_num("LAPTOP_ROOM_BATTERY"):
+        return answer("battery", f"laptop con poca batería ({num('battery_pct')}%)")
+    return answer("free", "laptop libre")
+
+
 def laptop_heartbeat(c, agents=None):
     """Laptop pull: the heartbeat, with the Herdr status of each Claude session at this time (data: {at, status}).
     A lost-laptop takeover moves only a session that was working at the last heartbeat."""
     st = {(a.get("agent_session") or {}).get("value"): a.get("agent_status") for a in agents or []
           if a.get("agent") == "claude" and (a.get("agent_session") or {}).get("value")}
+    try:
+        room = laptop_room_measure()  # before the row is read: the tools can take seconds
+    except Exception:
+        room = {}
     t = now()
     # present_since: when the laptop came back (the heartbeat before this one was older than LAPTOP_AWAY_S, or there
     # was none). The delivery alarm counts a laptop row's wait only from then (2026-12-08 audit: half of the cards
@@ -11010,6 +11133,7 @@ def laptop_heartbeat(c, agents=None):
         old, since = {}, t
     data = dict(old)
     data["present_since"] = since
+    data["room"] = room  # laptop-room reads it
     data["harness"] = harness_version(old.get("harness"))
     sy = harness_sync_summary(harness_sync_state())  # the file is the source: a row write that was lost heals here
     if sy:
@@ -16785,6 +16909,9 @@ def cli(argv):
     elif cmd == "machines":
         rows = machine_versions(c)
         print(json.dumps(rows, ensure_ascii=False) if "--json" in args else machines_text(rows))
+    elif cmd == "laptop-room":
+        r = laptop_room(c, here="--here" in args)
+        print(json.dumps(r, ensure_ascii=False) if "--json" in args else f"{r['code']}: {r['why']}")
     elif cmd == "due":
         n = due(c)
         try:

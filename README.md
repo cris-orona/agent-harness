@@ -90,6 +90,15 @@ Every `claude` the bus starts or resumes (starter, handoff, wake; laptop and ser
 right after the session id (`PERMISSION_FLAG`): nobody watches these sessions, so they do not depend on Claude Code's
 default mode. A resumed session takes this mode too, also when its mode was changed by hand before.
 
+Room on the laptop (client role): each laptop heartbeat also writes `room` in its `machines` row: free memory, memory
+pressure, swap, load, CPUs, lid, battery and the tasks a laptop task runner holds (its state file `SERVER_TASKS_STATE`,
+limit `LAPTOP_TASK_MAX`), null for a value it could not read (the measure uses macOS tools). `agent-bus laptop-room
+[--json]` answers if a new task may go to the laptop by itself: `{"available", "code", "why", "room", "at"}`. It says
+no when the last beat is old, the laptop just came back, the lid is closed, a value is missing, or memory, load, tasks
+or battery is past its limit (the `LAPTOP_ROOM_*` constants of `agent-bus`, each with its reason; env
+`AGENT_BUS_LAPTOP_ROOM_<name>` changes one). `--here` measures now, on the laptop itself. It changes nothing. The task
+runner is not included here, so with no state file the answer is «no data».
+
 ### prod-op
 A production step is pinned (a copy of its script folder plus file hashes), sent as an approval card, and run
 exactly once after the owner chooses Go. The card title carries the hash. Changing the pinned files after the card
