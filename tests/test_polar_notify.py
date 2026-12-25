@@ -297,6 +297,45 @@ class RescueReviseTest(NotifyStubBase):
         self.assertIn('cambios, otra vez', sent[0][1])
         self.assertIn(CARD, st['rescued'])
 
+    def test_an_answer_in_the_transcript_of_a_session_that_stayed_up_is_not_sent_again(self):
+        """Polar typed it (no bus row): the idle close of the finished session must not bring it back."""
+        old = notify.PROJECTS
+        self.addCleanup(setattr, notify, 'PROJECTS', old)
+        notify.PROJECTS = self.tmp.name
+        os.makedirs(os.path.join(self.tmp.name, 'p'))
+        text = f'Polar (cambios): the owner asks you to change your card {CARD} «x»: otro'
+        reqs = [card(status='revise', instructions='otro', created_at='2026-11-19T09:00:00Z',
+                     decided_at='2026-11-19T10:00:00Z')]
+
+        def prompt(at='10:01:00', content=text, typ='user', **more):
+            return dict({'type': typ, 'timestamp': f'2026-11-19T{at}.123Z', 'message': {'content': content}}, **more)
+        reply = {'type': 'assistant', 'timestamp': '2026-11-19T10:02:00.123Z', 'message': {'content': []}}
+        limit = dict(reply, isApiErrorMessage=True, error='rate_limit')
+        for name, lines, sent in (
+                ('read, worked, 29 min up', [prompt(), reply], 0),
+                ('typed by Polar', [prompt(content=f'Polar: tarjeta {CARD} «x» → pide cambios: otro. Escribe'), reply], 0),
+                ('a follow-up typed by Polar',
+                 [prompt(content=f'Polar: tarjeta {CARD} «x» → el dueño inició tu seguimiento: a'), reply], 0),
+                ('the web note', [prompt(content=f'Polar (respuesta): on card {CARD} «x» the owner started: 1) a'), reply], 0),
+                ('in a resume prompt', [prompt(content=[{'type': 'text', 'text': 'You were parked.\n' + text}]), reply], 0),
+                ('no reply after it', [reply, prompt()], 1),
+                ('the turn died at a usage limit', [prompt(), reply, limit], 1),
+                ('it worked again after the limit', [prompt(), limit, reply], 0),
+                ('ended 2 min after it', [prompt('10:28:00'), reply], 1),
+                ('before the answer', [prompt('09:50:00'), reply], 1),
+                ('another card', [prompt(content=text.replace(CARD, 'e' * 12)), reply], 1),
+                ('only named in another text', [prompt(content=f'Polar (info): your request {CARD} «x»'), reply], 1),
+                ('queued, never taken', [prompt(typ='queue-operation'), reply], 1),
+                ('a summary quotes it', [prompt(isCompactSummary=True), reply], 1),
+                ('only in a tool result', [prompt(content=[{'type': 'tool_result', 'content': text}]), reply], 1)):
+            with self.subTest(name):
+                self.fake.calls.clear()
+                with open(os.path.join(self.tmp.name, 'p', UUID + '.jsonl'), 'w') as f:
+                    f.write('not json\n' + ''.join(json.dumps(l, ensure_ascii=False) + '\n' for l in lines))
+                _, st = self.run_rescue(reqs)
+                self.assertEqual(len(self.fake.named('deliver')), sent)
+                self.assertIn(CARD, st['rescued'])
+
     def test_a_later_card_from_the_session_is_its_answer(self):
         reqs = [card(status='revise', instructions='otro', created_at='2026-11-19T09:00:00Z'),
                 card(id='new000000001', kind='report', status='noted', created_at='2026-11-19T10:20:00Z')]

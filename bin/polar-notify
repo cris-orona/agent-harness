@@ -16,7 +16,7 @@ Safety net (`rescue_revise`): a card still in `revise` whose session ended after
 instructions delivered once more (agent-bus resumes the session), so the change is not lost.
 State: ~/.local/state/polar-notify/state.json.
 """
-import json, os, re, shutil, subprocess, sys, time
+import glob, json, os, re, shutil, subprocess, sys, time
 from datetime import datetime, timedelta, timezone
 
 
@@ -427,6 +427,55 @@ def typed_and_stayed(card_id, sid, row, lin=None):
     return False
 
 
+PROJECTS = os.path.expanduser("~/.claude/projects")
+# The prompts that carry the owner's answer to card %s: line() and the web note of Polar, and outcome_line of Polar, which
+# types into its own task tmux (polar/tasks.py).
+ANSWER_TEXT = (r"Polar \((?:cambios|seguimiento|respuesta)[^)]*\): [^«]{0,120}\b%s\b"
+               r"|Polar: tarjeta %s «.*?» → (?:pide cambios|el dueño inició)")
+
+
+def prompt_text(d):
+    """The text the session got in transcript entry `d` ('' for a tool result, a summary or another entry)."""
+    if d.get("type") != "user" or d.get("isCompactSummary"):
+        return ""
+    m = (d.get("message") or {}).get("content")
+    if isinstance(m, list):
+        m = "\n".join(x.get("text") or "" for x in m if isinstance(x, dict) and x.get("type") == "text")
+    return m if isinstance(m, str) else ""
+
+
+def read_and_stayed(r, sid, ended):
+    """True when the transcript of `sid` on this machine has the owner's answer to card `r` as a prompt, the session
+    worked after it (its last reply is not an API error: a usage limit, a refused login), and it ended at least
+    TYPED_STAY s later. The bus has no «delivered» row for a text that Polar typed into its own task tmux or that came
+    in a resume prompt. Without this check the idle close of a finished session (a task runner on the server) would bring it back once
+    with work that it already did. Any doubt gives False: the rescue sends the text again."""
+    now = datetime.now(timezone.utc)
+    end, text = iso_age(ended, now), re.compile(ANSWER_TEXT.replace("%s", re.escape(r["id"])), re.S)
+    for path in glob.glob(os.path.join(PROJECTS, "*", sid + ".jsonl")):
+        got, worked = None, False  # the age of the answer; the last reply after it is real work
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for l in f:
+                    if not (got is not None and '"assistant"' in l) and r["id"] not in l:
+                        continue
+                    try:
+                        d = json.loads(l)
+                    except ValueError:
+                        continue
+                    if got is not None and d.get("type") == "assistant":
+                        worked = not d.get("isApiErrorMessage")
+                    elif got is None and text.search(prompt_text(d)):
+                        at = str(d.get("timestamp") or "")[:19] + "Z"
+                        if at >= (r.get("decided_at") or "~"):
+                            got = iso_age(at, now)
+        except OSError:
+            continue
+        if worked and end is not None and got - end >= TYPED_STAY:
+            return True
+    return False
+
+
 def rescue_revise(reqs, st, now=None):
     """Safety net for «Pedir cambios». A card in `revise` waits for its session to write a new card (--replaces). When
     that session ended after the owner's answer (/exit, idle close, a crash, a handoff whose successor also ended)
@@ -483,6 +532,9 @@ def rescue_revise(reqs, st, now=None):
         ended = row.get("ended_at") or ""
         if row.get("parked_at") or not ended or ended < r["decided_at"]:
             continue  # live, parked, or it ended before the answer (the first delivery resumes it)
+        if read_and_stayed(r, parts[0], ended):
+            done[r["id"]] = stamp
+            continue
         age = iso_age(ended, now)
         if age is None or age < RESCUE_GRACE:
             continue
