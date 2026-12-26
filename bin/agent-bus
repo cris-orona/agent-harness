@@ -2524,6 +2524,28 @@ SAID_APP, SAID_APP_LINE = said_app_patterns(os.environ.get("AGENT_BUS_SAID_APPS"
 SAID_TAG = re.compile(r"</?pasted_content\b[^>]*>")
 SAID_PASTED = re.compile(r"<pasted_content\b([^>]*)>.*?(?:</pasted_content\1>|\Z)", re.S)  # his words between two stay
 
+# The owner types passwords in plain words, and SECRET_RX knows only fixed forms. A text that names a secret is not kept at all:
+# the leader sees SAID_HIDDEN and can ask. «tokens» is not in the list: the owner uses it for the use of the models.
+SAID_HIDDEN = "[not kept: it may hold a secret]"
+SAID_SECRET = re.compile(
+    r"(?<![^\W\d_])(?:contrase|(?:claves?|llaves?|passwords?|passwd|pwd|passcode|passphrase|token|pin|nip|cvv|otp|"
+    r"secret[oa]?s?|api[ _-]?keys?|credencial(?:es)?|credentials?)(?![^\W\d_])|pass\s*(?:[:=]|(?:is|es)\b|\S*\d)|"
+    r"key\s*(?:[:=]|(?:is|es)\b)|(?:c[oó]digos?|codes?)\b[^\n]{0,40}?(?<!\d)\d{6,8}(?!\d))", re.I)
+# One word that looks like a secret with no name near it: a digit, a letter and a symbol, or 20 characters with no
+# break. Not a path or URL, a PR (repo#1110), an amount ($12,000MXN) or a session id.
+SAID_ODD = re.compile(
+    r"(?<!\S)(?!\S*/)(?!\w[\w.-]*#\d+\W*(?!\S))(?!\W*\$[\d.,]+[A-Za-z]*\W*(?!\S))"
+    r"(?!\W*[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\W*(?!\S))"
+    r"(?=\S*\d)(?=\S*[^\W\d_])(?:(?=\S*[!@#$%^&*])\S{8,}|[\w+=-]{20,}\W*)(?!\S)")
+
+
+def said_safe(own):
+    """`own` with no secret in it: SAID_HIDDEN when it names one, or when it is only one word with a digit (a password or
+    a code alone)."""
+    if SAID_SECRET.search(own) or re.fullmatch(r"(?=\S*\d)[^\s/]{4,}", own.strip()):
+        return SAID_HIDDEN
+    return SAID_ODD.sub("[hidden]", strip_secrets(look_scrub(own)))
+
 
 def headless_run():
     """This hook runs in `claude -p` or the SDK: a program wrote the prompt."""
@@ -2531,10 +2553,12 @@ def headless_run():
 
 
 def said_delivered(c, text):
-    """True when the bus typed this text: a delivery of the last day, to any session (a handoff changes the id)."""
-    key = lambda t: " ".join(SAID_TAG.sub(" ", t or "").split())[:160]
-    k = key(text[:2000])
-    return any(k == key(r["t"]) for r in c.execute(
+    """True when the bus typed this text, or a part of it (two prompts that waited can arrive as one): a delivery of the
+    last day, to any session (a handoff changes the id)."""
+    key = lambda t: " ".join(SAID_TAG.sub(" ", t or "").split())
+    k = key(text)
+    typed = lambda t: k[:160] == t or len(t) >= 40 and t in k  # a short one can be in the own words of the owner
+    return any(typed(key(r["t"])[:160]) for r in c.execute(
         "SELECT substr(text, 1, 2000) t FROM deliveries WHERE done_at IS NULL OR done_at>=?", (ago(1),)))
 
 
@@ -2552,7 +2576,7 @@ def said_words(c, p):
         if not own or own.startswith(LOOK_SKIP_PROMPT) or SAID_MACHINE.match(own) or SAID_BUS_TALK.search(own) \
                 or said_delivered(c, text):
             return ""
-    return clip_text(strip_secrets(look_scrub(own)), SAID_CHARS)
+    return clip_text(said_safe(own), SAID_CHARS)
 
 
 SAID_SQL = ("SELECT e.rowid n, e.at, e.session_id, e.data, s.title FROM events e LEFT JOIN sessions s ON "
@@ -15429,6 +15453,12 @@ def laptop_phone_asks(c):
             elif r["kind"] == "view":
                 res = permission_card(sid, place_screen("local", pane))
             elif r["kind"] == "unstick":
+                # Taken before the key: when the link breaks after it, the next pull must not press again. The caller
+                # goes on to wait, and says that the laptop did not answer.
+                with c:
+                    if not c.execute("UPDATE phone_asks SET done_at=?, result=? WHERE id=? AND done_at IS NULL",
+                                     (now(), json.dumps({"state": "asking", "ask": r["id"]}), r["id"])).rowcount:
+                        continue
                 res = dict(zip(("result", "text"), unstick_press(c, sid, "local", pane, data)), state="result")
             else:
                 res = {"state": "result", "result": permission_record(c, sid, data, press_permission(sid, "local", pane, data))}
@@ -15744,6 +15774,15 @@ def hung_long(hung, now_s):
     return f"{m // 60} h {m % 60} min" if m >= 60 else f"{m} min"
 
 
+def place_taken(c, sid, host, place):
+    """True when another live session was seen later in this tmux: `sid` died there with no SessionEnd, its row still
+    looks live, and the screen is not its own. (On the laptop Herdr gives the pane of the session itself.)"""
+    return host == SERVER_LABEL and c.execute(
+        "SELECT 1 FROM sessions o JOIN sessions s ON s.session_id=? WHERE o.session_id<>s.session_id AND o.host=? AND "
+        "COALESCE(NULLIF(o.tmux, ''), 'task-w' || substr(o.session_id, 1, 8))=? AND o.ended_at IS NULL AND "
+        "(o.started_at>s.started_at OR o.last_seen>s.last_seen)", (sid, host, place)).fetchone() is not None
+
+
 def hung_tools(c, now_s=None):
     """Tell the live leader, once for each call, which sessions of this machine hang in a tool call (hung_call). A session
     at a dialog has its own notice (stuck_watch), and the leader is not told about itself. Presses no key.
@@ -15758,7 +15797,9 @@ def hung_tools(c, now_s=None):
     if here == SERVER_LABEL:
         places = {s["session_id"]: s["tmux"] or "task-w" + s["session_id"][:8] for s in rows}
     else:
-        agents = laptop_agents() or {}
+        agents = laptop_agents()
+        if agents is None:  # Herdr did not answer: an empty list here would forget what was told
+            return []
         places = {s["session_id"]: agents[s["session_id"]][0] for s in rows if s["session_id"] in agents}
     path = os.path.join(state_dir(), "hung-told.json")
     try:
@@ -15769,7 +15810,7 @@ def hung_tools(c, now_s=None):
     keep, new = {sid: e for sid, e in told.items() if sid in places}, []
     for sid, place in places.items():
         hung = hung_call(sid, now_s) if sid != leader["session_id"] else None
-        if not hung:
+        if not hung or place_taken(c, sid, here, place):
             continue
         call, did = keep.get(sid) or ("", 0)
         again = call == hung["id"] and leader_notice_lost(c, did)
@@ -15804,6 +15845,10 @@ def unstick_press(c, sid, host, place, data, wait=0.5):
     hung = hung_call(sid, quick=False)
     if not hung:
         return "refused", "no tool call of it hangs now"
+    if data.get("asked") and hung["since"] > data["asked"]:  # the laptop took the request late
+        return "refused", "the call that hung then is over; another one hangs now"
+    if place_taken(c, sid, host, place):
+        return "refused", "a newer session has its tmux now"
     screen = call_screen(stop_screen(host, place))
     if screen != "busy":
         return "refused", {"dialog": "a dialog is open, or its input box is not on the screen: Escape could answer it",
@@ -15854,7 +15899,7 @@ def unstick_cli(c, args):
     elif laptop_away(c):
         die2("agent-bus: the laptop is away. Nothing was pressed.")
     else:
-        ask, end = phone_ask(c, sid, "unstick", data), time.time() + UNSTICK_WAIT_S
+        ask, end = phone_ask(c, sid, "unstick", dict(data, asked=time.time())), time.time() + UNSTICK_WAIT_S
         r = phone_ask_result(c, ask)
         while r["state"] == "asking" and time.time() < end:
             time.sleep(2)

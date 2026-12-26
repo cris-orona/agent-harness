@@ -104,6 +104,16 @@ class HungToolTest(Signals):
                 self.assertEqual(bus.hung_tools(self.c), [])
         self.assertEqual(self.told(), [])
 
+    def test_a_dead_session_whose_tmux_has_a_newer_one(self):
+        self.rows((60, self.use()))
+        self.session(A, last_seen=bus.ago_s(3600))
+        self.session(C, host=self.HOST, tmux='task-wa', last_seen=bus.now())
+        self.assertEqual(bus.hung_tools(self.c), [])
+        self.assertEqual(bus.unstick_press(self.c, A, self.HOST, 'task-wa', {})[0], 'refused')
+        self.assertEqual(self.keys, [])
+        self.session(C, ended_at=bus.now())  # it closed: the tmux is of A again
+        self.assertEqual(bus.hung_tools(self.c), [A])
+
     def test_a_dialog_a_free_screen_and_an_unread_one_are_not_told(self):
         self.rows((60, self.use('Bash', command='x')))
         for self.screen in (REAL, FREE, '', 'me@host ~ % '):
@@ -154,6 +164,11 @@ class HungLaptopTest(Signals):
             with mock.patch.object(bus.time, 'time', lambda t=self.t0 + 100: t):
                 self.assertEqual(bus.hung_tools(self.c), [A])
         self.assertIn('en tu laptop', self.told()[0]['text'])
+        path = os.path.join(bus.state_dir(), 'hung-told.json')
+        with mock.patch.object(bus, 'laptop_agents', lambda: None):  # no answer of Herdr forgets nothing
+            self.assertEqual(bus.hung_tools(self.c), [])
+        with open(path) as fh:
+            self.assertIn(A, json.load(fh))
 
 
 class UnstickTest(Signals):
@@ -248,6 +263,30 @@ class UnstickTest(Signals):
         with mock.patch.object(bus, 'laptop_away', lambda c, after=None: 'since 10:00'):
             self.assertEqual(self.unstick(A)[0], 2)
 
+    def laptop_pull(self):
+        with mock.patch.object(bus, 'laptop_agents', lambda: {A: ('w1:p1', 'working', False)}):
+            return bus.laptop_phone_asks(self.c)
+
+    def test_a_link_cut_after_the_key_never_gives_a_second_key(self):
+        self.session(A, host='local')
+        self.rows((60, self.use()))
+        self.after = BUSY
+        ask = bus.phone_ask(self.c, A, 'unstick', {'by': B, 'asked': time.time()})
+        with mock.patch.object(bus, 'open_calls', side_effect=[bus.open_calls(A), OSError('link cut')]):
+            self.assertRaises(OSError, self.laptop_pull)
+        self.assertEqual(len(self.keys), 1)
+        self.assertEqual(self.laptop_pull(), [])
+        self.assertEqual(len(self.keys), 1)
+        self.assertEqual(bus.phone_ask_result(self.c, ask)['state'], 'asking')
+
+    def test_a_late_laptop_does_not_cut_another_call(self):
+        self.session(A, host='local')
+        self.rows((60, self.use()))
+        ask = bus.phone_ask(self.c, A, 'unstick', {'by': B, 'asked': self.t0 - 70 * 60})
+        self.laptop_pull()
+        self.assertIn('is over', bus.phone_ask_result(self.c, ask)['text'])
+        self.assertEqual(self.keys, [])
+
     def test_a_server_session_from_the_laptop(self):
         self.HOST = 'local'
         calls = []
@@ -298,6 +337,37 @@ class SaidTest(Signals):
         with mock.patch.multiple(bus, **dict(zip(('SAID_APP', 'SAID_APP_LINE'), bus.said_app_patterns('')))):
             self.prompt('[Desde Chat] esto va primero')
         self.assertEqual(self.said(), ['[Desde Chat] esto va primero'])
+
+    def test_a_text_with_a_secret_is_not_kept(self):
+        hexa = 'a1b2c3d4' * 4
+        for text in ('la clave es hunter2xyz', 'mi password de laptop es Hunter2!x', 'usuario ana contraseña Hunter22x',
+                     'usuario ana contrasen\u0303a Hunter22x', 'el token es ' + hexa, 'pass: Hunter22', 'PIN 4821',
+                     'Hunter22!', '482913', 'el código es 482913', 'DB_PASSWORD=abc', 'la llave: abcdef', 'the key is abcdef'):
+            with self.subTest(text):
+                self.assertEqual(bus.said_safe(text), bus.SAID_HIDDEN)
+        for text, want in (('entra con Hunter22! por favor', 'entra con [hidden] por favor'),
+                           ('usa ' + hexa + ', luego me dices', 'usa [hidden] luego me dices')):
+            self.assertEqual(bus.said_safe(text), want)
+        self.prompt('mi password de laptop es Hunter2!x')
+        self.assertEqual(self.said(), [bus.SAID_HIDDEN])
+        self.assertNotIn('Hunter2', self.prompt('hola', sid=B)['additionalContext'])
+
+    def test_ordinary_words_stay(self):
+        for text in ('usa menos tokens', 'qué pasó con repo#1110?', 'revisa el PR 1110', 'son $12,000MXN en total',
+                     'mira la sesión c981fec2-e972-4f5f-839a-d2478699dffd', 'haz que las pruebas pasen', 'sí', '2', 'B2',
+                     'the tests pass now', 'https://github.com/your-org/repo/pull/1110', 'el código del PR 1110 ya está',
+                     'primero lo de Globex, el 2026-12-26 a las 10:30'):
+            with self.subTest(text):
+                self.assertEqual(bus.said_safe(text), text)
+
+    def test_two_prompts_that_arrive_as_one_are_not_his(self):
+        sent = 'Ana contestó en el hilo de datos: ya quedó el cambio de la conexión'
+        bus.delivery_add(self.c, A, sent, source='router')
+        bus.delivery_add(self.c, A, 'ya quedó', source='router')
+        self.prompt('sigue\n' + sent)
+        self.assertEqual(self.said(), [])
+        self.prompt('creo que ya quedó lo de Acme')  # a short delivery can be in his own words
+        self.assertEqual(self.said(), ['creo que ya quedó lo de Acme'])
 
     def test_what_a_tool_typed_is_not_his(self):
         bus.delivery_add(self.c, A, 'Ana contestó en el hilo: ya quedó el cambio', source='router')
