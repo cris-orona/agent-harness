@@ -15706,9 +15706,22 @@ HUNG_LAPTOP_S = 90  # s: a laptop that wakes finds old calls that fail by themse
 def open_calls(sid):
     """[{id, name, tool, since, limit}] of the main thread's tool calls with no result yet, from the end of the transcript
     on this machine. `since`: when the call ran (`call-started`, after a permission), else when it was asked. Never the
-    arguments. A later answer of the model closes the calls before it (one can stay open after a crash)."""
+    arguments. Claude Code writes the `tool_use` line of most calls only when the call ends (12-25: 5,733 of 6,901), so
+    `call-started` alone opens a call. A later answer of the model closes the calls before it (one can stay open after a
+    crash); a call that started after the first line of that answer is its own."""
     path = look_transcript_path(sid)
     calls, ran, turn = {}, {}, None
+
+    def one(i, name, given, since):
+        name, limit = str(name or "?"), HUNG_TOOL_MIN * 60
+        own = given.get("timeout") if name == "Bash" and isinstance(given, dict) else None
+        if isinstance(own, (int, float)):
+            limit = max(limit, own / 1000 + HUNG_GRACE_S)
+        mcp = re.fullmatch(r"mcp__(.+?)__(.+)", name)
+        tool = f"{mcp.group(2)} ({mcp.group(1)})" if mcp else name
+        return {"id": str(i), "name": name, "since": since, "limit": limit,
+                "tool": clean(re.sub(r"[^\w .:()-]", "", tool), 90)}
+
     for l in look_tail_lines(path, LOOK_TAIL_START)[0] if path else []:
         try:
             d = json.loads(l)
@@ -15720,28 +15733,24 @@ def open_calls(sid):
             at = datetime.fromisoformat(str(d.get("timestamp")).replace("Z", "+00:00")).timestamp()
         except ValueError:
             at = None
-        if d.get("type") == "call-started":
-            ran[d.get("toolUseId")] = at
+        if d.get("type") == "call-started" and at and d.get("toolUseId"):
+            i = d["toolUseId"]
+            ran[i] = at
+            if i in calls or d.get("name"):
+                calls[i] = dict(calls[i], since=at) if i in calls else one(i, d["name"], d.get("input"), at)
         m = d.get("message")
         if not isinstance(m, dict):
             continue
         if d.get("type") == "assistant" and m.get("id") != turn:
-            turn, calls = m.get("id"), {}
+            turn, calls = m.get("id"), {i: x for i, x in calls.items() if at and i in ran and x["since"] >= at}
         for b in m["content"] if isinstance(m.get("content"), list) else []:
             if not isinstance(b, dict):
                 continue
             if b.get("type") == "tool_result":
                 calls.pop(b.get("tool_use_id"), None)
             elif b.get("type") == "tool_use" and at:
-                name, limit = str(b.get("name") or "?"), HUNG_TOOL_MIN * 60
-                own = b["input"].get("timeout") if name == "Bash" and isinstance(b.get("input"), dict) else None
-                if isinstance(own, (int, float)):
-                    limit = max(limit, own / 1000 + HUNG_GRACE_S)
-                mcp = re.fullmatch(r"mcp__(.+?)__(.+)", name)
-                tool = f"{mcp.group(2)} ({mcp.group(1)})" if mcp else name
-                calls[b.get("id")] = {"id": str(b.get("id")), "name": name, "since": at, "limit": limit,
-                                      "tool": clean(re.sub(r"[^\w .:()-]", "", tool), 90)}
-    return [dict(x, since=ran.get(i) or x["since"]) for i, x in calls.items()]
+                calls[b.get("id")] = one(b.get("id"), b.get("name"), b.get("input"), ran.get(b.get("id")) or at)
+    return list(calls.values())
 
 
 def hung_call(sid, now_s=None, quick=True):

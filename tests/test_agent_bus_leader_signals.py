@@ -104,6 +104,34 @@ class HungToolTest(Signals):
                 self.assertEqual(bus.hung_tools(self.c), [])
         self.assertEqual(self.told(), [])
 
+    def test_a_call_whose_own_line_is_not_written_yet(self):
+        # Claude Code 2.1.358 writes the tool_use line of most calls only when they end
+        def started(i='toolu_1', name=MCP, **inp):
+            return {'type': 'call-started', 'toolUseId': i, 'name': name, 'input': inp}
+        old, talk = self.use('Bash', 'toolu_0', 'm0'), {'type': 'assistant', 'message': {'id': 'm1', 'content': [
+            {'type': 'text', 'text': 'voy'}]}}
+        later = {'type': 'assistant', 'message': {'id': 'm2', 'content': [{'type': 'text', 'text': 'listo'}]}}
+        cases = [('alone', [(90, old), (89, self.result('toolu_0')), (60, started(url='https://secret.example/x'))], ['toolu_1']),
+                 ('after the text of its answer', [(61, talk), (60, started())], ['toolu_1']),
+                 ('the text of its answer comes late', [(61, started('toolu_0')), (60, started()), (62, talk)],
+                  ['toolu_0', 'toolu_1']),
+                 ('one of two ended', [(61, started('toolu_0')), (60, started()), (62, self.use(i='toolu_0')),
+                                       (59, self.result('toolu_0'))], ['toolu_1']),
+                 ('its line and its result came', [(60, started()), (61, self.use()), (59, self.result())], []),
+                 ('a crash, then a later answer', [(60, started()), (30, later)], []),
+                 ('it waits by design', [(60, started(name='Agent'))], ['toolu_1'])]
+        for what, rows, want in cases:
+            with self.subTest(what):
+                self.rows(*rows)
+                self.assertEqual([x['id'] for x in bus.open_calls(A)], want)
+        self.assertIsNone(bus.hung_call(A))  # Agent
+        self.rows((11, started(name='Bash', timeout=600000)), age=30)
+        self.assertEqual(bus.open_calls(A)[0]['limit'], 720)
+        self.assertIsNone(bus.hung_call(A))
+        self.rows((60, started(url='https://secret.example/x')))
+        self.assertEqual(bus.hung_tools(self.c), [A])
+        self.assertNotIn('secret', self.told()[0]['text'])
+
     def test_a_dead_session_whose_tmux_has_a_newer_one(self):
         self.rows((60, self.use()))
         self.session(A, last_seen=bus.ago_s(3600))
