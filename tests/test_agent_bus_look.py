@@ -208,6 +208,48 @@ class Look(unittest.TestCase):
         self.assertIn("sessions", out.split("cut by --max-chars:")[1])
         self.assertIn("r1 ", out)
 
+    def priorities(self, text):
+        path = os.path.join(self.tmp.name, ".local/share/agent-tasks/owner-priorities.md")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        at = self.bus.utc_dt("2026-12-23T16:00:00Z").timestamp()
+        os.utime(path, (at, at))
+
+    def test_priorities_begin_the_picture(self):
+        head = "== the owner's priorities (~/.local/share/agent-tasks/owner-priorities.md"
+        self.assertEqual(self.look().splitlines()[1:4], [head + ")", "none written yet", "== initiatives (bus initiatives and items)"])
+        self.priorities("2026-12-23 Acme primero\n2026-12-22 Globex, clave " + FAKE_TOKEN + "\n")
+        lines = self.look().splitlines()
+        self.assertEqual(lines[1:3], [head + ", changed 2h ago)", "2026-12-23 Acme primero"])
+        self.assertNotIn(FAKE_TOKEN, "\n".join(lines))
+        d = json.loads(self.look("--json"))["priorities"]
+        self.assertEqual(d["changed"], "2026-12-23T16:00:00Z")
+        self.assertTrue(d["text"].startswith("2026-12-23 Acme primero\n2026-12-22 Globex"))
+
+    def test_max_chars_never_cuts_the_priorities(self):
+        for i in range(60):
+            self.session(f"eeeeeeee-0000-4000-8000-{i:012d}", title="a long session title " * 3)
+        self.priorities("p" * 3000)
+        out = self.look("--max-chars", "3500")
+        self.assertLessEqual(len(out.rstrip("\n")), 3500)
+        self.assertIn("\n" + "p" * 2493 + " …[cut]\n", out)
+        self.assertIn("cut by --max-chars:", out)
+
+    def test_the_laptop_reads_the_priorities_of_the_server(self):
+        self.priorities("Acme primero")
+        answer, calls = self.look("--priorities-only"), []
+        self.priorities("the file of the laptop")
+        self.bus.bus_role = lambda: "client"
+        self.bus.ssh = lambda cmd, **k: calls.append(cmd) or (0, answer, "")
+        self.assertEqual(self.bus.look_priorities()[0]["text"], "Acme primero")
+        self.assertIn("look --priorities-only --json", calls[0])
+        for rc, words in ((None, "did not answer"), (1, "no `look` yet")):  # away, or an older agent-bus
+            self.bus.ssh = lambda *a, **k: (rc, "", "")
+            got, why = self.bus.look_priorities()
+            self.assertIsNone(got)
+            self.assertIn(words, why)
+
     def wait(self, sid, key, about="", met=None):
         with self.c:
             self.c.execute("INSERT INTO waits(session_id, kind, key, about, created_at, met_at) VALUES(?,'person',?,?,?,?)",
@@ -282,7 +324,7 @@ class Look(unittest.TestCase):
             names = [r[0] for r in self.c.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
             return {n: [tuple(r) for r in self.c.execute(f"SELECT * FROM {n}")] for n in names}
         before = dump()
-        for args in ((), ("--json",), (NEW,), (NEW, "--json"), ("--cards-only",), ("--transcript-only", NEW)):
+        for args in ((), ("--json",), (NEW,), (NEW, "--json"), ("--cards-only",), ("--transcript-only", NEW), ("--priorities-only",)):
             self.look(*args)
         self.assertEqual(dump(), before)
 

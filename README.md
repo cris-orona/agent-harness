@@ -248,6 +248,7 @@ POLAR_BIN=~/polar/bin/polar
 | `AGENT_BUS_GH_ORG` | GitHub org or user whose PRs the hook tracks | `your-org` |
 | `AGENT_BUS_GH_EXTRA_REPOS` | comma separated `owner/repo` names outside that org whose PRs the hook also tracks | empty |
 | `AGENT_BUS_OWNER_NAMES` | comma list of the owner's chat names or ids (not treated as "another person") | `owner` |
+| `AGENT_BUS_SAID_APPS` | comma list of chat apps that put a `[Desde <name>]` mark before the owner's text (`agent-bus said` drops the mark and the app's own lines) | empty |
 | `AGENT_BUS_OVERLAP` | `0` turns off the same-file record and notice between sessions | on |
 | `AGENT_TASK_MODEL` | model for sessions the bus starts | `opus` |
 | `POLAR_BIN` | approval app CLI (agent-bus, polar-notify and prod-op) | `polar` |
